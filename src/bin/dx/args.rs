@@ -400,7 +400,7 @@ pub fn guess_kind(link: &str) -> Kind {
     if l.starts_with("magnet:") || (l.len() == 40 && l.chars().all(|c| c.is_ascii_hexdigit())) {
         return Kind::Torrent;
     }
-    if l.starts_with("ytsearch") {
+    if l.starts_with("ytsearch") || l.starts_with("lbry://") {
         return Kind::Site;
     }
     if path.ends_with(".torrent") {
@@ -481,6 +481,8 @@ mod tests {
         assert_eq!(guess_kind("https://cdn.x/v/master.m3u8?t=1"), Kind::Stream);
         assert_eq!(guess_kind("https://x.org/file.zip"), Kind::File);
         assert_eq!(guess_kind("https://www.youtube.com/watch?v=dQw4w9WgXcQ"), Kind::Site);
+        assert_eq!(guess_kind("lbry://@BrodieRobertson#5/apple-is-tracking-everything-you-do-on#e"), Kind::Site);
+        assert_eq!(guess_kind("https://cdn.jwplayer.com/v2/media/nPripu9l"), Kind::Site);
         assert_eq!(guess_kind("https://blog.example/post/12"), Kind::Site);
         assert_eq!(guess_kind("ftp://ftp.example/a.iso"), Kind::Ftp);
         assert_eq!(guess_kind("ftps://ftp.example/a.iso"), Kind::Ftp);
