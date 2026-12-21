@@ -1,7 +1,7 @@
 //! `dx serve`: an aria2c-compatible JSON-RPC server, so the tools that drive aria2c (AriaNg, browser extensions,
 //! download managers, scripts) drive dx: `aria2.addUri`, `addTorrent`, `addMetalink`, `tellStatus`, `tellActive`,
 //! `tellWaiting`, `tellStopped`, `pause`, `unpause`, `remove`, `getGlobalStat`, `system.multicall` and the rest of
-//! the common set. Everything dx downloads goes in: files, torrents, streams, FTP, and video site pages (an
+//! the common set. Everything dx downloads goes in: files, torrents, streams, FTP/FTPS, SFTP, and video site pages (an
 //! `addUri` of a YouTube link downloads the video, and a playlist adds one download per entry).
 //!
 //! HTTP POST (or aria2's GET form) on `/jsonrpc`, port 6800 by default, localhost unless `--rpc-listen-all`,
@@ -127,7 +127,8 @@ fn opts_for(base: &Opts, options: &Value) -> Result<Opts, RpcError> {
     for (k, v) in m {
         let val = s(v);
         match k.as_str() {
-            "dir" => o.dir = Some(PathBuf::from(val)),
+            // An empty or null `dir` keeps the server's folder (it would otherwise mean the current directory).
+            "dir" if !val.is_empty() => o.dir = Some(PathBuf::from(val)),
             "out" => o.output = Some(val),
             "split" | "max-connection-per-server" => o.segments = val.parse().ok().or(o.segments),
             "max-download-limit" => o.limit_bps = parse_rate(&val).ok().filter(|b| *b > 0),
@@ -431,7 +432,7 @@ impl Server {
                 let job = Self::find(&mut st, &gid)?;
                 let (Some(id), None) = (job.id.clone(), &job.result) else { return err(format!("GID#{gid} cannot be paused now")) };
                 if id.starts_with("ftp_") {
-                    return err("pausing an FTP download is not supported; remove it and add it again to resume");
+                    return err("pausing an FTP or SFTP download is not supported; remove it and add it again to resume");
                 }
                 job.paused = true;
                 pause_engine(&engine, &id, job.torrent);
@@ -527,7 +528,7 @@ impl Server {
             }
             "aria2.getVersion" => Ok(json!({
                 "version": ARIA2_VERSION,
-                "enabledFeatures": ["Async DNS", "BitTorrent", "GZip", "HTTPS", "Metalink", "FTP"],
+                "enabledFeatures": ["Async DNS", "BitTorrent", "GZip", "HTTPS", "Metalink", "FTP", "SFTP"],
                 "dx": env!("CARGO_PKG_VERSION"),
             })),
             "aria2.getSessionInfo" => Ok(json!({"sessionId": self.session})),

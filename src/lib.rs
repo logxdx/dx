@@ -22,6 +22,7 @@ pub mod file_health;
 pub mod extract;
 pub mod filters;
 pub mod ftp;
+pub mod sftp;
 pub mod http_dl;
 pub mod lyrics_tags;
 pub mod meta;

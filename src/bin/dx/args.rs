@@ -10,6 +10,7 @@ pub enum Kind {
     Stream,
     Site,
     Ftp,
+    Sftp,
     Metalink,
 }
 
@@ -21,6 +22,7 @@ impl Kind {
             Kind::Stream => "stream",
             Kind::Site => "site",
             Kind::Ftp => "ftp",
+            Kind::Sftp => "sftp",
             Kind::Metalink => "metalink",
         }
     }
@@ -71,6 +73,9 @@ pub struct Opts {
     pub trackers: Vec<String>,
     pub listen_port: Option<u16>,
     pub upnp: bool,
+    /// FTPS: extra trusted CAs (PEM), or no certificate check at all.
+    pub ca_certificate: Option<PathBuf>,
+    pub insecure: bool,
     // Site extraction.
     pub playlist_items: Option<String>,
     pub playlist_start: Option<usize>,
@@ -100,22 +105,24 @@ pub struct Opts {
 }
 
 pub const USAGE: &str = "\
-dx: download anything. Torrents, magnets, file links (HTTP/FTP, mirrors, Metalink), HLS/DASH streams and
-video sites, in Rust. Every call prints one JSON object on stdout.
+dx: download anything. Torrents, magnets, file links (HTTP, FTP/FTPS, SFTP, mirrors, Metalink), HLS/DASH streams
+and video sites, in Rust. Every call prints one JSON object on stdout.
 
 USAGE
   dx [get] <link>... [options]    Download and wait until done
   dx info  <link> [options]       What a link holds: torrent files, stream qualities, a site's formats
-  dx serve [--rpc-listen-port N]  aria2-compatible JSON-RPC server (aria2.addUri, tellStatus, ...)
+  dx serve [--rpc-listen-port N]  aria2-compatible JSON-RPC server, HTTP and WebSocket (aria2.addUri, ...)
   dx mux <video> <audio> <out>    Join a video and an audio file without re-encoding (mp4 or webm)
   dx mux <in.ts> <out.mp4>        Rewrap an MPEG-TS stream (H.264 + AAC) into MP4 without re-encoding
   dx extractors | version
 
 LINKS
-  magnet:, 40-hex hash, .torrent path or URL -> torrent   .meta4/.metalink -> metalink   ftp:// -> FTP
+  magnet:, 40-hex hash, .torrent path or URL -> torrent   .meta4/.metalink -> metalink
+  ftp:// -> FTP   ftps:// -> FTPS (implicit TLS on 990, AUTH TLS on any other port)   ftpes:// -> explicit FTPS
+  sftp://[user[:pass]@]host[:port]/path -> SFTP (password, ~/.ssh/id_* keys or ssh-agent; checks known_hosts)
   .m3u8/.mpd -> stream   a page on a video site (YouTube, ...) or any page with a video -> site
   ytsearchN:query -> the first N YouTube results       any other URL -> file
-  --as torrent|file|stream|site overrides the guess.
+  --as torrent|file|stream|site|ftp|sftp|metalink overrides the guess.
 
 WHERE
   -d, --dir, -P, --paths DIR   Folder (default: current)
@@ -146,9 +153,12 @@ NETWORK
   --cookies FILE               Netscape cookies.txt
   -U, --user-agent UA          --referer URL     --header 'Name: value' (repeatable)
   -r, --limit-rate, --max-download-limit RATE   e.g. 500K, 4M (bytes/s)
+  --ca-certificate FILE        FTPS: also trust the CA certificates in FILE (PEM)
+  --check-certificate=false    FTPS: don't check the server's certificate (also --no-check-certificate)
 
 SPEED
-  -x N, --max-connection-per-server N, -s, --split, --segments N   Connections per file link (default 8)
+  -x N, --max-connection-per-server N, -s, --split, --segments N   Connections per file link (default 8;
+                                 FTP/SFTP default 4: connections, or SFTP handles on one SSH connection)
   -N, --concurrent-fragments N   Stream segments in flight
   --jobs, --max-concurrent-downloads N   Downloads at once (default 5)
 
@@ -163,6 +173,7 @@ CONTROL
 
 SERVER (dx serve)
   --rpc-listen-port N (default 6800)   --rpc-listen-all   --rpc-secret TOKEN
+  http://host:N/jsonrpc and ws://host:N/jsonrpc; WebSocket clients also get aria2.onDownloadStart/Complete/...
 
 EXIT CODES
   0 done   1 failed   2 bad usage   3 timed out
@@ -239,9 +250,10 @@ pub fn parse_args(args: &[String]) -> Result<Opts, String> {
                     "file" | "link" | "http" => Kind::File,
                     "stream" | "hls" | "dash" => Kind::Stream,
                     "site" | "page" | "video" => Kind::Site,
-                    "ftp" => Kind::Ftp,
+                    "ftp" | "ftps" => Kind::Ftp,
+                    "sftp" => Kind::Sftp,
                     "metalink" => Kind::Metalink,
-                    k => return Err(format!("--as takes torrent, file, stream, site, ftp or metalink, got `{k}`")),
+                    k => return Err(format!("--as takes torrent, file, stream, site, ftp, sftp or metalink, got `{k}`")),
                 })
             }
             "--files" | "--select-file" => o.files = Some(parse_index_list(&val(&mut it)?, &flag)?),
@@ -286,6 +298,16 @@ pub fn parse_args(args: &[String]) -> Result<Opts, String> {
             "--bt-tracker" => o.trackers.extend(val(&mut it)?.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty())),
             "--listen-port" => o.listen_port = Some(num(&val(&mut it)?, &flag)?),
             "--enable-upnp" => o.upnp = true,
+            "--ca-certificate" => o.ca_certificate = Some(PathBuf::from(val(&mut it)?)),
+            // aria2's `--check-certificate[=true|false]` (the bare flag means true), and wget/yt-dlp's negative form.
+            "--check-certificate" => {
+                o.insecure = match inline.as_deref().map(str::to_ascii_lowercase).as_deref() {
+                    None | Some("true") => false,
+                    Some("false") => true,
+                    Some(v) => return Err(format!("--check-certificate takes true or false, got `{v}`")),
+                }
+            }
+            "--no-check-certificate" | "--no-check-certificates" => o.insecure = true,
             "-I" | "--playlist-items" => o.playlist_items = Some(val(&mut it)?),
             "--playlist-start" => o.playlist_start = Some(num(&val(&mut it)?, &flag)?),
             "--playlist-end" => o.playlist_end = Some(num(&val(&mut it)?, &flag)?),
@@ -386,8 +408,11 @@ pub fn guess_kind(link: &str) -> Kind {
     if path.ends_with(".meta4") || path.ends_with(".metalink") {
         return Kind::Metalink;
     }
-    if l.starts_with("ftp://") || l.starts_with("ftps://") {
+    if l.starts_with("ftp://") || l.starts_with("ftps://") || l.starts_with("ftpes://") {
         return Kind::Ftp;
+    }
+    if l.starts_with("sftp://") {
+        return Kind::Sftp;
     }
     if l.starts_with("http://") || l.starts_with("https://") {
         if path.ends_with(".m3u8") || path.ends_with(".mpd") {
@@ -430,6 +455,11 @@ mod tests {
         assert!(parse_args(&args(&["get", "a", "--bogus"])).is_err());
         let o = parse_args(&args(&["a", "--files", "0,2-4"])).unwrap();
         assert_eq!(o.files, Some(vec![0, 2, 3, 4]));
+        let o = parse_args(&args(&["ftps://h/a", "--check-certificate=false", "--ca-certificate", "/tmp/ca.pem"])).unwrap();
+        assert!(o.insecure);
+        assert_eq!(o.ca_certificate, Some(PathBuf::from("/tmp/ca.pem")));
+        assert!(!parse_args(&args(&["ftps://h/a", "--check-certificate", "x"])).unwrap().insecure);
+        assert!(parse_args(&args(&["ftps://h/a", "--no-check-certificate"])).unwrap().insecure);
     }
 
     #[test]
@@ -452,6 +482,9 @@ mod tests {
         assert_eq!(guess_kind("https://www.youtube.com/watch?v=dQw4w9WgXcQ"), Kind::Site);
         assert_eq!(guess_kind("https://blog.example/post/12"), Kind::Site);
         assert_eq!(guess_kind("ftp://ftp.example/a.iso"), Kind::Ftp);
+        assert_eq!(guess_kind("ftps://ftp.example/a.iso"), Kind::Ftp);
+        assert_eq!(guess_kind("FTPES://ftp.example/a.iso"), Kind::Ftp);
+        assert_eq!(guess_kind("sftp://me@host:2222/srv/a.iso"), Kind::Sftp);
         assert_eq!(guess_kind("https://x.org/a.meta4"), Kind::Metalink);
         assert_eq!(guess_kind("ytsearch3:rust lang"), Kind::Site);
         assert_eq!(parse_rate("1.5M").unwrap(), 1_572_864);

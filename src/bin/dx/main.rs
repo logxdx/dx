@@ -356,9 +356,9 @@ fn produce(ctx: &mut Ctx, engine: &Arc<MaglevEngine>, p: Pending) -> Option<Prod
                     })
                 }
                 Kind::File => Some(file_job(ctx, input, folder)),
-                Kind::Ftp => {
+                Kind::Ftp | Kind::Sftp => {
                     if printing(o) {
-                        return Some(Produced::Done(json!({"ok":true,"input":input.link,"kind":"ftp","skipped":"printing mode"})));
+                        return Some(Produced::Done(json!({"ok":true,"input":input.link,"kind":kind.as_str(),"skipped":"printing mode"})));
                     }
                     let name = input.out.clone().or_else(|| if o.inputs.len() == 1 { output_name(o) } else { None });
                     Some(Produced::Job {
@@ -677,7 +677,7 @@ fn info(o: &Opts) -> Outcome {
             site::expand_streams(&engine, &http, o, &mut m);
             Outcome::ok(json!({"kind": "stream", "info": m}))
         }
-        Kind::Ftp | Kind::Metalink => Outcome::fail(1, "UNSUPPORTED", format!("{} is not supported yet", kind.as_str())),
+        Kind::Ftp | Kind::Sftp | Kind::Metalink => Outcome::fail(1, "UNSUPPORTED", format!("{} is not supported yet", kind.as_str())),
         Kind::Site => {
             let rt = runtime();
             match rt.block_on(extract::extract(&http, &input.link)) {

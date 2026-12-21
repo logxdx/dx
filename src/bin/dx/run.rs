@@ -35,7 +35,8 @@ pub enum JobSpec {
         checksum: Option<String>,
         kind: Kind,
     },
-    /// An `ftp://` file, fetched by dx's own FTP client (the engine has none).
+    /// An `ftp://`, `ftps://`/`ftpes://` or `sftp://` file, fetched by dx's own FTP or SFTP client (the engine has
+    /// neither).
     Ftp {
         url: String,
         folder: PathBuf,
@@ -44,10 +45,13 @@ pub enum JobSpec {
     },
 }
 
-/// A running FTP job: its live counters, its thread, and the last speed reading.
+/// What an FTP or SFTP thread ends with: the file and extra result fields, or an error code and message.
+type FtpResult = Result<(PathBuf, Extra), (&'static str, String)>;
+
+/// A running FTP or SFTP job: its live counters, its thread, and the last speed reading.
 struct FtpRun {
     prog: Arc<dx_core::ftp::FtpProgress>,
-    handle: std::thread::JoinHandle<Result<PathBuf, String>>,
+    handle: std::thread::JoinHandle<FtpResult>,
     name: String,
     folder: PathBuf,
     last: (u64, Instant),
@@ -81,8 +85,39 @@ impl Tracked {
         match &self.spec {
             JobSpec::Torrent { .. } => Kind::Torrent,
             JobSpec::Link { kind, .. } => *kind,
+            JobSpec::Ftp { url, .. } if is_sftp(url) => Kind::Sftp,
             JobSpec::Ftp { .. } => Kind::Ftp,
         }
+    }
+}
+
+fn is_sftp(url: &str) -> bool {
+    url.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("sftp://"))
+}
+
+/// The result code for an FTP client error.
+fn ftp_code(e: &str) -> &'static str {
+    if e.contains("no such file") {
+        "NOT_FOUND"
+    } else if e.contains("login refused") {
+        "LOGIN_REQUIRED"
+    } else if e.contains("certificate") {
+        "TLS_CERTIFICATE"
+    } else {
+        "FTP_FAILED"
+    }
+}
+
+/// Runs one FTP or SFTP download on the calling thread.
+fn run_ftp(job: &dx_core::ftp::FtpJob, prog: &Arc<dx_core::ftp::FtpProgress>) -> FtpResult {
+    if is_sftp(&job.url) {
+        let done = dx_core::sftp::download(job, prog).map_err(|e| (e.code, e.message))?;
+        let mut extra = Extra::new();
+        extra.insert("host_key".into(), json!(done.host_key.as_str()));
+        extra.insert("host_key_fingerprint".into(), json!(done.fingerprint));
+        Ok((done.path, extra))
+    } else {
+        dx_core::ftp::download(job, prog).map(|p| (p, Extra::new())).map_err(|e| (ftp_code(&e), e))
     }
 }
 
@@ -181,7 +216,7 @@ fn add(engine: &Arc<MaglevEngine>, o: &Opts, spec: &JobSpec) -> Result<(String, 
                 Err(e) => Err(err(e)),
             }
         }
-        JobSpec::Ftp { .. } => Err(json!({"ok":false,"code":"INTERNAL","message":"an FTP job doesn't go to the engine"})),
+        JobSpec::Ftp { .. } => Err(json!({"ok":false,"code":"INTERNAL","message":"an FTP or SFTP job doesn't go to the engine"})),
     }
 }
 
@@ -351,7 +386,7 @@ impl Runner {
         }
     }
 
-    /// Starts an FTP job on its own thread.
+    /// Starts an FTP or SFTP job on its own thread.
     fn submit_ftp(&mut self, spec: JobSpec, extra: Extra, input: String) -> String {
         let JobSpec::Ftp { url, folder, name, .. } = &spec else { unreachable!() };
         self.ftp_n += 1;
@@ -362,10 +397,12 @@ impl Runner {
             folder: folder.clone(),
             name: name.clone(),
             connections: self.o.segments.unwrap_or(4).clamp(1, 16),
+            tls: dx_core::ftp::TlsOptions { ca_file: self.o.ca_certificate.clone(), insecure: self.o.insecure },
         };
-        let shown = name.clone().or_else(|| dx_core::ftp::default_name(url)).unwrap_or_default();
+        let default_name = if is_sftp(url) { dx_core::sftp::default_name(url) } else { dx_core::ftp::default_name(url) };
+        let shown = name.clone().or(default_name).unwrap_or_default();
         let p2 = prog.clone();
-        let handle = std::thread::spawn(move || dx_core::ftp::download(&job, &p2));
+        let handle = std::thread::spawn(move || run_ftp(&job, &p2));
         self.ftp.insert(id.clone(), FtpRun { prog, handle, name: shown, folder: folder.clone(), last: (0, Instant::now()), bps: 0.0 });
         self.active.push(Tracked {
             id: id.clone(),
@@ -423,10 +460,10 @@ impl Runner {
                 continue;
             }
             let run = self.ftp.remove(&t.id).unwrap();
-            let res = run.handle.join().unwrap_or_else(|_| Err("the FTP download crashed".into()));
+            let res = run.handle.join().unwrap_or_else(|_| Err(("INTERNAL", "the download thread crashed".into())));
             let v = match res {
-                Err(e) => failure(t, if e.contains("no such file") { "NOT_FOUND" } else { "FTP_FAILED" }, e),
-                Ok(path) => {
+                Err((code, e)) => failure(t, code, e),
+                Ok((path, found)) => {
                     let checksum = match &t.spec {
                         JobSpec::Ftp { checksum, .. } => checksum.clone(),
                         _ => None,
@@ -439,12 +476,12 @@ impl Runner {
                         }
                         _ => {
                             let mut v = json!({
-                                "ok": true, "kind": "ftp", "id": t.id, "input": t.input,
+                                "ok": true, "kind": t.kind().as_str(), "id": t.id, "input": t.input,
                                 "name": path.file_name().map(|n| n.to_string_lossy().into_owned()),
                                 "folder": run.folder.to_string_lossy(), "files": [path.to_string_lossy()],
                                 "bytes": std::fs::metadata(&path).map(|m| m.len()).ok(), "secs": started.elapsed().as_secs(),
                             });
-                            for (k, x) in &t.extra {
+                            for (k, x) in found.iter().chain(&t.extra) {
                                 v.as_object_mut().unwrap().entry(k.clone()).or_insert(x.clone());
                             }
                             v

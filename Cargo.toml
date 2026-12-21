@@ -45,10 +45,19 @@ adblock = { version = "=0.13.6", default-features = false, features = ["embedded
 arc-swap = "1"
 mp3lame-sys = "=0.2.0"
 sha1w = { package = "librqbit-sha1-wrapper", version = "=9.1.0", default-features = false }
+# FTPS: the rustls that reqwest already brings (aws-lc-rs provider), checked against the bundled Mozilla roots.
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12", "aws_lc_rs"] }
+webpki-roots = "1"
+# SFTP: pure-Rust SSH on the same aws-lc-rs crypto, no OpenSSL.
+russh = "0.66"
+russh-sftp = "4"
 
 [dev-dependencies]
 librqbit-dualstack-sockets = "0.7"
 librqbit-utp = "0.7"
+# Test certificates for the in-process FTPS server.
+rcgen = "0.14"
 
 # Vendored from Maglev:
 # - librqbit adds `ManagedTorrent::set_file_priority_order` and `set_ratelimits` (vendor/librqbit/MAGLEV_PATCH.md).
