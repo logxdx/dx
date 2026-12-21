@@ -161,6 +161,9 @@ CONTROL
   --timeout SECS   --progress SECS (stderr NDJSON, default 5, 0 = off)
   --state DIR   --keep-state   --as KIND
 
+SERVER (dx serve)
+  --rpc-listen-port N (default 6800)   --rpc-listen-all   --rpc-secret TOKEN
+
 EXIT CODES
   0 done   1 failed   2 bad usage   3 timed out
 ";
