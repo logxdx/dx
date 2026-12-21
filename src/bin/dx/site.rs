@@ -143,6 +143,28 @@ pub fn choose(o: &Opts, media: &Media) -> Result<Pick, String> {
             }
         }
     }
+    // A plain file and a manifest variant can't be joined (the engine joins two files, or two variants of one
+    // manifest): join the file with a plain audio file instead, or take one format.
+    if let Pick::Merge { video, audio } = pick {
+        let plain = |i: usize| media.formats[i].protocol == Protocol::Https;
+        if plain(video) != plain(audio) {
+            if plain(video) {
+                let mut alts: Vec<usize> = (0..media.formats.len())
+                    .filter(|&i| plain(i) && media.formats[i].is_audio_only() && media.formats[i].preference.unwrap_or(0) > -100)
+                    .collect();
+                alts.sort_by(|&x, &y| select::compare(&media.formats[x], &media.formats[y], true));
+                if let Some(&a) = alts.last() {
+                    return Ok(Pick::Merge { video, audio: a });
+                }
+            }
+            if media.formats[video].acodec.as_deref() != Some("none") {
+                return Ok(Pick::One(video));
+            }
+            if let Ok(p @ Pick::One(_)) = select::select(&media.formats, "b", false) {
+                return Ok(p);
+            }
+        }
+    }
     Ok(pick)
 }
 

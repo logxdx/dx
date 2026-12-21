@@ -120,6 +120,10 @@ impl Http {
         let r = rb.send().await.map_err(|e| ExtractError::new("NETWORK", format!("{url}: {}", short_err(&e))))?;
         let status = r.status();
         if !status.is_success() {
+            // Cloudflare's "Just a moment..." page: a JavaScript challenge dx doesn't solve.
+            if r.headers().get("cf-mitigated").and_then(|v| v.to_str().ok()) == Some("challenge") {
+                return Err(ExtractError::blocked(&host_of(url)));
+            }
             let code = match status.as_u16() {
                 401 | 403 => "HTTP_FORBIDDEN",
                 404 | 410 => "NOT_FOUND",
@@ -176,6 +180,27 @@ impl Http {
         serde_json::from_str(&body).map_err(|e| ExtractError::parse(format!("{url}: not JSON ({e})")))
     }
 
+    /// GET JSON whatever the status, for APIs that explain a refusal in a JSON body. Returns (status, body).
+    pub async fn get_json_status(&self, url: &str, headers: &[(&str, &str)]) -> Result<(u16, Value)> {
+        let r = self
+            .client
+            .get(url)
+            .headers(self.headers_for(url, headers))
+            .send()
+            .await
+            .map_err(|e| ExtractError::new("NETWORK", format!("{url}: {}", short_err(&e))))?;
+        if r.headers().get("cf-mitigated").and_then(|v| v.to_str().ok()) == Some("challenge") {
+            return Err(ExtractError::blocked(&host_of(url)));
+        }
+        let status = r.status().as_u16();
+        let text = r.text().await.map_err(|e| ExtractError::new("NETWORK", short_err(&e)))?;
+        match serde_json::from_str(&text) {
+            Ok(v) => Ok((status, v)),
+            Err(_) if status >= 400 => Err(ExtractError::new("HTTP_STATUS", format!("{url} answered {status}"))),
+            Err(e) => Err(ExtractError::parse(format!("{url}: not JSON ({e})"))),
+        }
+    }
+
     pub async fn post_json(&self, url: &str, body: &Value, headers: &[(&str, &str)]) -> Result<Value> {
         let mut h = self.headers_for(url, headers);
         h.insert(reqwest::header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -205,6 +230,10 @@ impl Http {
             .map(|s| s.to_ascii_lowercase());
         Ok((r.url().to_string(), ct, r.content_length()))
     }
+}
+
+fn host_of(url: &str) -> String {
+    url::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_else(|| url.to_string())
 }
 
 fn short_err(e: &reqwest::Error) -> String {

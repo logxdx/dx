@@ -3,7 +3,7 @@
 //! HLS master (and progressive files when the owner allows them). An embed-only video is read straight from the player
 //! config; pass `--referer` with the page that embeds it if Vimeo asks for one.
 
-use crate::extract::util::{date_from_unix, host, jnum, jstr, path_parts, query_param, unix_from_iso};
+use crate::extract::util::{date_from_unix, host, jnum, jstr, path_parts, query_param, unix_from_iso, unsmuggle_referer};
 use crate::extract::{ExtractError, Extracted, Format, Http, Media, Result, Subtitle, Thumbnail};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -48,6 +48,9 @@ async fn config_url_from_api(http: &Http, id: &str, hash: Option<&str>) -> Resul
 }
 
 pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
+    // An embed found by the generic extractor carries the page it was on: embed-only videos check it.
+    let (url, embedder) = unsmuggle_referer(url);
+    let url = url.as_str();
     let (id, hash) = video_ref(url).ok_or_else(|| ExtractError::unsupported(url))?;
     let player_cfg = || {
         let mut u = format!("https://player.vimeo.com/video/{id}/config");
@@ -59,7 +62,7 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
     let (config, api) = match config_url_from_api(http, &id, hash.as_deref()).await {
         Ok((cfg_url, api)) => (http.get_json(&cfg_url, &[]).await?, api),
         // An embed-only or private-link video: the player config, as the embedding page would load it.
-        Err(e) => match http.get_json(&player_cfg(), &[("Referer", "https://vimeo.com/")]).await {
+        Err(e) => match http.get_json(&player_cfg(), &[("Referer", embedder.as_deref().unwrap_or("https://vimeo.com/"))]).await {
             Ok(c) => (c, Value::Null),
             Err(_) => return Err(e),
         },

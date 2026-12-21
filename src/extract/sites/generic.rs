@@ -1,14 +1,23 @@
-//! Any other page: a direct media link, or an HTML page whose video can be found in its meta tags, `<video>` tags,
-//! JSON-LD, an embedded player of a known site, or a stream URL written somewhere in the page.
+//! Any other page: a direct media link, or an HTML page. A page is read the way yt-dlp's generic extractor reads it:
+//!
+//! 1. Players of sites dx has an extractor for (YouTube, Vimeo, JW Player, Brightcove, Wistia, Kaltura, PeerTube,
+//!    ...) embedded as iframes, script markers or meta tags are handed to that extractor; several make a playlist.
+//! 2. Otherwise the page's own media: JSON-LD `VideoObject`/`AudioObject`, `og:video`/`og:audio`,
+//!    `twitter:player:stream`, `<video>`/`<audio>`/`<source>` tags, and HLS/DASH/media links written in its scripts.
+//! 3. Otherwise its oEmbed document, and last the player page its JSON-LD `embedUrl` or `twitter:player` points to.
 
-use crate::extract::util::{self, html_title, json_ld, jstr, meta, url_ext, url_join};
-use crate::extract::{ExtractError, Extracted, Format, Http, Media, Protocol, Result, Thumbnail};
+use crate::extract::util::{self, enc, html_title, html_unescape, json_ld, jstr, meta, query_param, url_ext, url_join};
+use crate::extract::{ExtractError, Extracted, Entry, Format, Http, Media, Playlist, Protocol, Result, Subtitle, Thumbnail};
 use regex::Regex;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::OnceLock;
 
 const MEDIA_EXTS: &[&str] = &["mp4", "m4v", "webm", "mkv", "mov", "flv", "ogv", "mp3", "m4a", "aac", "ogg", "opus", "flac", "wav", "ts"];
+
+fn re(cell: &'static OnceLock<Regex>, pat: &str) -> &'static Regex {
+    cell.get_or_init(|| Regex::new(pat).expect("valid regex"))
+}
 
 fn protocol_of(url: &str, mime: Option<&str>) -> Option<Protocol> {
     let ext = url_ext(url);
@@ -43,20 +52,164 @@ fn format_for(url: &str, mime: Option<&str>, id: String) -> Option<Format> {
     Some(Format { format_id: id, url: url.to_string(), ext, protocol, vcodec, acodec, ..Default::default() })
 }
 
-/// An iframe or link to a site with its own extractor.
-fn known_embed(url: &str) -> bool {
-    let h = util::host(url);
-    super::youtube::matches(url) && super::youtube::video_id(url).is_some()
-        || h.ends_with("vimeo.com")
-        || h.ends_with("dailymotion.com")
-        || h == "dai.ly"
-        || h.ends_with("streamable.com")
-        || h.ends_with("twitch.tv")
-        || h == "x.com"
-        || h == "twitter.com"
+/// The link a dedicated extractor takes for an embedded player at `raw` (an iframe `src`, a meta tag), if any.
+pub fn embed_target(page_url: &str, raw: &str) -> Option<String> {
+    let raw = raw.trim().replace("\\/", "/");
+    if raw.is_empty() || raw.starts_with("about:") || raw.starts_with("javascript:") || raw.starts_with("data:") {
+        return None;
+    }
+    let u = url_join(page_url, &raw);
+    if !u.starts_with("http") {
+        return None;
+    }
+    let h = util::host(&u);
+    // Players whose embed link is not the link their extractor takes.
+    if h == "w.soundcloud.com" {
+        return query_param(&u, "url").filter(|x| super::soundcloud::matches(x));
+    }
+    if h.ends_with("facebook.com") && u.contains("/plugins/video.php") {
+        return query_param(&u, "href").filter(|x| super::facebook::matches(x));
+    }
+    if super::youtube::matches(&u) {
+        if let Some(id) = super::youtube::video_id(&u) {
+            return Some(format!("https://www.youtube.com/watch?v={id}"));
+        }
+        return query_param(&u, "list")
+            .filter(|l| l.len() > 10 && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            .map(|l| format!("https://www.youtube.com/playlist?list={l}"));
+    }
+    if u.split('#').next() == page_url.split('#').next() {
+        return None;
+    }
+    super::claims(&u).then_some(u)
+}
+
+/// Embed codes that are not iframes: script players identified by a media id in the page.
+fn marker_embeds(html: &str, out: &mut Vec<String>) {
+    static WISTIA: OnceLock<Regex> = OnceLock::new();
+    static JW: OnceLock<Regex> = OnceLock::new();
+    static TG: OnceLock<Regex> = OnceLock::new();
+    static KWIDGET: OnceLock<Regex> = OnceLock::new();
+    static VIDYARD: OnceLock<Regex> = OnceLock::new();
+    static BC_TAG: OnceLock<Regex> = OnceLock::new();
+    static BC_SCRIPT: OnceLock<Regex> = OnceLock::new();
+    static ATTR: OnceLock<Regex> = OnceLock::new();
+    let attr_re = re(&ATTR, r#"(?is)\b(data-[a-z-]+)\s*=\s*["']([^"']*)["']"#);
+    let attrs = |tag: &str| -> BTreeMap<String, String> {
+        attr_re.captures_iter(tag).map(|c| (c[1].to_ascii_lowercase(), html_unescape(&c[2]))).collect()
+    };
+
+    for c in re(&WISTIA, r#"(?:wistia_async_|data-wistia-?id=["']|Wistia\.embed\(["']|wistia\.(?:com|net)/embed/medias/)([a-z0-9]{10})\b"#)
+        .captures_iter(html)
+    {
+        out.push(format!("https://fast.wistia.net/embed/iframe/{}", &c[1]));
+    }
+    for c in re(
+        &JW,
+        r#"(?:(?:content\.jwplatform|cdn\.jwplayer)\.com/(?:players/([A-Za-z0-9]{8})-[A-Za-z0-9]{8}|(?:v2/media|manifests|previews)/([A-Za-z0-9]{8})\b)|\bbotr_([A-Za-z0-9]{8})_[A-Za-z0-9]{8}_div)"#,
+    )
+    .captures_iter(html)
+    {
+        if let Some(id) = c.get(1).or(c.get(2)).or(c.get(3)) {
+            out.push(format!("https://cdn.jwplayer.com/v2/media/{}", id.as_str()));
+        }
+    }
+    for c in re(&TG, r#"data-telegram-post\s*=\s*["']([A-Za-z0-9_]{4,}/\d+)["']"#).captures_iter(html) {
+        out.push(format!("https://t.me/{}", &c[1]));
+    }
+    for c in re(
+        &KWIDGET,
+        r#"(?s)kWidget\.(?:thumb)?[Ee]mbed\(\s*\{.{0,3000}?["']?wid["']?\s*:\s*["']_?(\d+)["'].{0,3000}?["']?entry_?[Ii]d["']?\s*:\s*["']([0-9a-z_]+)["']"#,
+    )
+    .captures_iter(html)
+    {
+        out.push(super::kaltura::canonical(&c[1], &c[2]));
+    }
+    // Kaltura MediaSpace pages: the entry's thumbnail (og:image) or a playManifest link names partner and entry.
+    static KTHUMB: OnceLock<Regex> = OnceLock::new();
+    let kre = re(&KTHUMB, r#"kaltura\.com/p/(\d+)/sp/\d+/(thumbnail|playManifest)/entry_?[iI]d/([0-9a-z_]{8,})"#);
+    let og_image = meta(html, &["og:image", "og:image:secure_url"]).unwrap_or_default();
+    for c in kre.captures_iter(&og_image).chain(kre.captures_iter(html).filter(|c| &c[2] == "playManifest")) {
+        out.push(super::kaltura::canonical(&c[1], &c[3]));
+    }
+    for m in re(&VIDYARD, r#"(?is)<(?:img|div|script)\b[^>]*vidyard[^>]*>"#).find_iter(html) {
+        if let Some(uuid) = attrs(m.as_str()).get("data-uuid").filter(|u| u.len() >= 16) {
+            out.push(format!("https://play.vidyard.com/{uuid}"));
+        }
+    }
+    // Brightcove's in-page player: `<video-js data-account=... data-player=... data-video-id=...>`.
+    if html.contains("brightcove") {
+        let script = re(&BC_SCRIPT, r#"players\.brightcove\.net/(\d+)/([^/"'_]+)_([^/"']+)/index(?:\.min)?\.js"#).captures(html);
+        for m in re(&BC_TAG, r#"(?is)<video(?:-js)?\b[^>]*\bdata-video-id\s*=[^>]*>"#).find_iter(html) {
+            let a = attrs(m.as_str());
+            let Some(vid) = a.get("data-video-id").filter(|v| !v.is_empty()) else { continue };
+            let account = a.get("data-account").cloned().or_else(|| script.as_ref().map(|s| s[1].to_string()));
+            let Some(account) = account.filter(|x| x.chars().all(|c| c.is_ascii_digit())) else { continue };
+            let player = a.get("data-player").cloned().or_else(|| script.as_ref().map(|s| s[2].to_string())).unwrap_or("default".into());
+            let embed = a.get("data-embed").cloned().or_else(|| script.as_ref().map(|s| s[3].to_string())).unwrap_or("default".into());
+            out.push(format!("https://players.brightcove.net/{account}/{player}_{embed}/index.html?videoId={}", enc(vid)));
+        }
+    }
+}
+
+/// Every embedded player of a site dx has an extractor for, in page order, without repeats.
+pub fn find_embeds(page_url: &str, html: &str) -> Vec<String> {
+    static FRAME: OnceLock<Regex> = OnceLock::new();
+    static SRC: OnceLock<Regex> = OnceLock::new();
+    let frame_re = re(&FRAME, r#"(?is)<(?:iframe|embed|object)\b[^>]*>"#);
+    let src_re = re(&SRC, r#"(?is)\b(?:data-(?:lazy-)?src|src|data)\s*=\s*["']([^"']+)["']"#);
+    let mut raw: Vec<String> = Vec::new();
+    for tag in frame_re.find_iter(html) {
+        raw.extend(src_re.captures_iter(tag.as_str()).map(|c| c[1].to_string()));
+    }
+    for item in json_ld(html) {
+        if is_media_object(&item) {
+            raw.extend(jstr(&item, &["embedUrl"]));
+            raw.extend(jstr(&item, &["contentUrl"]));
+        }
+    }
+    raw.extend(meta(html, &["og:video:secure_url"]));
+    raw.extend(meta(html, &["og:video:url"]));
+    raw.extend(meta(html, &["og:video"]));
+    raw.extend(meta(html, &["twitter:player"]));
+    let mut out: Vec<String> = raw.iter().filter_map(|r| embed_target(page_url, r)).collect();
+    marker_embeds(html, &mut out);
+    let mut seen = HashSet::new();
+    out.retain(|u| seen.insert(dedupe_key(u)));
+    // Players that may only play on the site that embeds them get that page as their Referer.
+    out.into_iter()
+        .map(|u| match util::host(&u).as_str() {
+            "player.vimeo.com" | "players.brightcove.net" | "fast.wistia.net" => util::smuggle_referer(&u, page_url),
+            _ => u,
+        })
+        .collect()
+}
+
+/// Two embeds of the same media compare equal (`?autoplay=1` and the like ignored).
+fn dedupe_key(u: &str) -> String {
+    let Ok(p) = url::Url::parse(u) else { return u.to_string() };
+    let keep = ["v", "list", "h", "video", "channel", "clip", "videoId", "playlistId", "entry_id", "url", "id", "embed"];
+    let q: Vec<String> = p.query_pairs().filter(|(k, _)| keep.contains(&k.as_ref())).map(|(k, v)| format!("{k}={v}")).collect();
+    format!("{}{}?{}", util::host(u), p.path().trim_end_matches('/'), q.join("&"))
+}
+
+fn is_media_object(item: &Value) -> bool {
+    let t = item.get("@type").map(|t| t.to_string()).unwrap_or_default();
+    t.contains("VideoObject") || t.contains("AudioObject")
+}
+
+fn first_str(v: Option<&Value>) -> Option<String> {
+    match v? {
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::Array(a) => a.iter().find_map(|x| first_str(Some(x))),
+        Value::Object(o) => first_str(o.get("url").or(o.get("contentUrl")).or(o.get("name"))),
+        _ => None,
+    }
 }
 
 pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
+    let (url, _) = util::unsmuggle_referer(url);
+    let url = url.as_str();
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err(ExtractError::unsupported(url));
     }
@@ -80,7 +233,58 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
         return Err(ExtractError::unsupported(url));
     }
     let (page_url, html) = http.get_text(&final_url, &[]).await?;
-    from_html(&page_url, &html)
+    match from_html(&page_url, &html) {
+        Err(e) if e.code == "UNSUPPORTED_URL" => {
+            if let Some(found) = from_oembed(http, &page_url, &html).await {
+                return Ok(found);
+            }
+            if let Some(next) = player_page(&page_url, &html) {
+                return Ok(Extracted::Url { url: next });
+            }
+            Err(e)
+        }
+        other => other,
+    }
+}
+
+/// The page's oEmbed document (`<link type="application/json+oembed">`), and the players in its `html`.
+async fn from_oembed(http: &Http, page_url: &str, html: &str) -> Option<Extracted> {
+    static LINK: OnceLock<Regex> = OnceLock::new();
+    static HREF: OnceLock<Regex> = OnceLock::new();
+    let tag = re(&LINK, r#"(?is)<link\b[^>]*application/json\+oembed[^>]*>"#).find(html)?;
+    let href = re(&HREF, r#"(?is)\bhref\s*=\s*["']([^"']+)["']"#).captures(tag.as_str())?;
+    let doc = http.get_json(&url_join(page_url, &href[1]), &[]).await.ok()?;
+    let embed_html = jstr(&doc, &["html"])?;
+    let embeds = find_embeds(page_url, &embed_html);
+    let title = jstr(&doc, &["title"]);
+    embeds_result(page_url, title, embeds)
+}
+
+/// A player page that the page points to but that no extractor claims, to be scanned in turn.
+fn player_page(page_url: &str, html: &str) -> Option<String> {
+    let ld = json_ld(html);
+    let ld_embed = ld.iter().filter(|i| is_media_object(i)).find_map(|i| jstr(i, &["embedUrl"]));
+    let og_html = meta(html, &["og:video:type"]).filter(|t| t.contains("html")).and_then(|_| meta(html, &["og:video:url", "og:video"]));
+    [ld_embed, meta(html, &["twitter:player"]), og_html]
+        .into_iter()
+        .flatten()
+        .map(|u| url_join(page_url, &u))
+        .find(|u| u.starts_with("http") && u.split('#').next() != page_url.split('#').next())
+}
+
+fn embeds_result(page_url: &str, title: Option<String>, embeds: Vec<String>) -> Option<Extracted> {
+    match embeds.len() {
+        0 => None,
+        1 => Some(Extracted::Url { url: embeds.into_iter().next()? }),
+        _ => Some(Extracted::Playlist(Playlist {
+            id: page_id(page_url),
+            title: title.unwrap_or_else(|| page_id(page_url)),
+            extractor: "generic".into(),
+            webpage_url: page_url.to_string(),
+            uploader: None,
+            entries: embeds.into_iter().map(|url| Entry { url, ..Default::default() }).collect(),
+        })),
+    }
 }
 
 fn percent_decode(s: &str) -> String {
@@ -90,26 +294,67 @@ fn percent_decode(s: &str) -> String {
         .unwrap_or_else(|| s.to_string())
 }
 
+fn page_id(page_url: &str) -> String {
+    let id = page_url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(page_url)
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or("video")
+        .to_string();
+    let id = [".html", ".htm", ".php", ".aspx", ".asp", ".jsp", ".shtml"]
+        .iter()
+        .find_map(|e| id.strip_suffix(e))
+        .unwrap_or(&id)
+        .to_string();
+    if id.is_empty() || id.contains(':') {
+        util::host(page_url)
+    } else {
+        id
+    }
+}
+
 /// Finds the media in an HTML page (separate from the fetch so it can be tested offline).
 pub fn from_html(page_url: &str, html: &str) -> Result<Extracted> {
+    let page_title = meta(html, &["og:title", "twitter:title"]).or_else(|| html_title(html));
+    let embeds = find_embeds(page_url, html);
+    if let Some(found) = embeds_result(page_url, page_title.clone(), embeds) {
+        return Ok(found);
+    }
+
     let mut found: Vec<(String, Option<String>)> = Vec::new();
     let mut push = |u: String, mime: Option<String>| {
         let u = u.replace("\\/", "/").replace("\\u0026", "&").replace("&amp;", "&");
         found.push((url_join(page_url, &u), mime));
     };
 
+    let ld = json_ld(html);
+    let ld_video: Option<&Value> = ld.iter().find(|i| is_media_object(i) && i.get("contentUrl").is_some()).or_else(|| ld.iter().find(|i| is_media_object(i)));
+    for item in ld.iter().filter(|i| is_media_object(i)) {
+        if let Some(c) = jstr(item, &["contentUrl"]) {
+            push(c, jstr(item, &["encodingFormat"]).filter(|m| m.contains('/')));
+        }
+    }
     for key in ["og:video:secure_url", "og:video:url", "og:video", "twitter:player:stream", "contenturl"] {
         if let Some(v) = meta(html, &[key]) {
             let mime = meta(html, &["og:video:type", "twitter:player:stream:content_type"]);
             push(v, mime);
         }
     }
+    for key in ["og:audio:secure_url", "og:audio:url", "og:audio"] {
+        if let Some(v) = meta(html, &[key]) {
+            let mime = meta(html, &["og:audio:type"]).or_else(|| Some("audio/mpeg".into()).filter(|_| url_ext(&v).is_none()));
+            push(v, mime);
+        }
+    }
     static VIDEO: OnceLock<Regex> = OnceLock::new();
     static SRC: OnceLock<Regex> = OnceLock::new();
     static TYPE: OnceLock<Regex> = OnceLock::new();
-    let video_re = VIDEO.get_or_init(|| Regex::new(r#"(?is)<(?:video|audio|source)\b[^>]*>"#).unwrap());
-    let src_re = SRC.get_or_init(|| Regex::new(r#"(?is)\b(?:data-)?src\s*=\s*["']([^"']+)["']"#).unwrap());
-    let type_re = TYPE.get_or_init(|| Regex::new(r#"(?is)\btype\s*=\s*["']([^"']+)["']"#).unwrap());
+    let video_re = re(&VIDEO, r#"(?is)<(?:video|audio|source)\b[^>]*>"#);
+    let src_re = re(&SRC, r#"(?is)\b(?:data-)?src\s*=\s*["']([^"']+)["']"#);
+    let type_re = re(&TYPE, r#"(?is)\btype\s*=\s*["']([^"']+)["']"#);
     for tag in video_re.find_iter(html) {
         if let Some(src) = src_re.captures(tag.as_str()) {
             let mime = type_re.captures(tag.as_str()).map(|c| c[1].to_string());
@@ -118,25 +363,10 @@ pub fn from_html(page_url: &str, html: &str) -> Result<Extracted> {
             }
         }
     }
-    let ld = json_ld(html);
-    let mut ld_video: Option<Value> = None;
-    for item in &ld {
-        let t = item.get("@type").map(|t| t.to_string()).unwrap_or_default();
-        if t.contains("VideoObject") || t.contains("AudioObject") {
-            if let Some(c) = jstr(item, &["contentUrl"]) {
-                push(c, jstr(item, &["encodingFormat"]));
-            }
-            if ld_video.is_none() {
-                ld_video = Some(item.clone());
-            }
-        }
-    }
     // Stream and media URLs written anywhere in the page (player configs, JSON blobs).
     static RAW: OnceLock<Regex> = OnceLock::new();
-    let raw_re = RAW.get_or_init(|| {
-        // Backslashes allowed inside: JSON writes `https:\/\/cdn\/a.m3u8`, unescaped by `push`.
-        Regex::new(r#"https?:(?:\\?/){2}[^\s"'<>]+?\.(?:m3u8|mpd|mp4|webm|m4a|mp3)(?:\?[^\s"'<>\\]*)?(?:["'\s<>\\]|$)"#).unwrap()
-    });
+    // Backslashes allowed inside: JSON writes `https:\/\/cdn\/a.m3u8`, unescaped by `push`.
+    let raw_re = re(&RAW, r#"https?:(?:\\?/){2}[^\s"'<>]+?\.(?:m3u8|mpd|mp4|webm|m4a|mp3)(?:\?[^\s"'<>\\]*)?(?:["'\s<>\\]|$)"#);
     for m in raw_re.find_iter(html) {
         let s = m.as_str().trim_end_matches(['"', '\'', ' ', '<', '>', '\\', '\n', '\t']);
         push(s.to_string(), None);
@@ -144,11 +374,10 @@ pub fn from_html(page_url: &str, html: &str) -> Result<Extracted> {
 
     let mut formats = Vec::new();
     let mut seen = HashSet::new();
+    let bare = |u: &str| u.split('#').next().unwrap_or(u).trim_start_matches("https:").trim_start_matches("http:").to_string();
     for (u, mime) in found {
-        if !seen.insert(u.clone()) {
-            continue;
-        }
-        if known_embed(&u) {
+        // An og:video that is the page itself (some CMSs declare it `video/mp4`).
+        if !seen.insert(u.clone()) || bare(&u) == bare(page_url) {
             continue;
         }
         let id = format!("{}-{}", formats.len(), url_ext(&u).unwrap_or_else(|| "media".into()));
@@ -162,51 +391,50 @@ pub fn from_html(page_url: &str, html: &str) -> Result<Extracted> {
             formats.push(f);
         }
     }
-
     if formats.is_empty() {
-        // An embedded player of a site dx knows: extract that instead.
-        static IFRAME: OnceLock<Regex> = OnceLock::new();
-        let iframe_re = IFRAME.get_or_init(|| Regex::new(r#"(?is)<iframe\b[^>]*\bsrc\s*=\s*["']([^"']+)["']"#).unwrap());
-        let embed = iframe_re
-            .captures_iter(html)
-            .map(|c| url_join(page_url, &c[1]))
-            .chain(ld_video.as_ref().and_then(|v| jstr(v, &["embedUrl"])))
-            .chain(meta(html, &["og:video:url", "og:video", "twitter:player"]))
-            .find(|u| known_embed(u));
-        if let Some(e) = embed {
-            return Ok(Extracted::Url { url: e });
-        }
         return Err(ExtractError::unsupported(page_url));
     }
 
-    let title = meta(html, &["og:title", "twitter:title"])
-        .or_else(|| ld_video.as_ref().and_then(|v| jstr(v, &["name"])))
-        .or_else(|| html_title(html))
+    // `<track kind="subtitles|captions" src=... srclang=...>` next to a `<video>`.
+    static TRACK: OnceLock<Regex> = OnceLock::new();
+    static LANG: OnceLock<Regex> = OnceLock::new();
+    let mut subtitles: BTreeMap<String, Vec<Subtitle>> = BTreeMap::new();
+    for tag in re(&TRACK, r#"(?is)<track\b[^>]*>"#).find_iter(html) {
+        let t = tag.as_str();
+        if t.contains("chapters") || t.contains("metadata") {
+            continue;
+        }
+        let Some(src) = src_re.captures(t) else { continue };
+        let lang = re(&LANG, r#"(?is)\bsrclang\s*=\s*["']([^"']+)["']"#).captures(t).map(|c| c[1].to_string()).unwrap_or("und".into());
+        let u = url_join(page_url, &src[1]);
+        let ext = url_ext(&u).unwrap_or_else(|| "vtt".into());
+        subtitles.entry(lang).or_default().push(Subtitle { url: u, ext, name: None });
+    }
+
+    let ldv = ld_video.cloned().unwrap_or(Value::Null);
+    let title = page_title
+        .or_else(|| jstr(&ldv, &["name"]))
         .unwrap_or_else(|| "video".into());
-    let thumb = meta(html, &["og:image", "twitter:image"]).map(|t| url_join(page_url, &t));
+    let thumb = meta(html, &["og:image", "twitter:image"])
+        .or_else(|| first_str(ldv.get("thumbnailUrl")).or_else(|| first_str(ldv.get("thumbnail"))))
+        .map(|t| url_join(page_url, &t));
     let mut headers = BTreeMap::new();
     headers.insert("Referer".to_string(), page_url.to_string());
-    let id = page_url
-        .trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .unwrap_or("video")
-        .split(['?', '#'])
-        .next()
-        .unwrap_or("video")
-        .to_string();
+    let ts = jstr(&ldv, &["uploadDate"]).and_then(|d| util::unix_from_iso(&d));
     Ok(Extracted::Video(Media {
-        id,
+        id: page_id(page_url),
         title,
         extractor: "generic".into(),
         webpage_url: page_url.to_string(),
-        description: meta(html, &["og:description", "description"]),
-        duration: ld_video.as_ref().and_then(|v| jstr(v, &["duration"])).and_then(|d| util::parse_duration(&d)),
-        upload_date: ld_video.as_ref().and_then(|v| jstr(v, &["uploadDate"])).and_then(|d| util::date_from_iso(&d)),
+        description: meta(html, &["og:description", "description"]).or_else(|| jstr(&ldv, &["description"])),
+        duration: jstr(&ldv, &["duration"]).and_then(|d| util::parse_duration(&d)),
+        timestamp: ts,
+        upload_date: jstr(&ldv, &["uploadDate"]).and_then(|d| util::date_from_iso(&d)),
         thumbnail: thumb.clone(),
         thumbnails: thumb.map(|url| vec![Thumbnail { url, width: None, height: None }]).unwrap_or_default(),
-        uploader: ld_video.as_ref().and_then(|v| jstr(v, &["author", "name"])),
+        uploader: first_str(ldv.get("author")).or_else(|| first_str(ldv.get("creator"))),
         formats,
+        subtitles,
         http_headers: headers,
         ..Default::default()
     }))
@@ -220,7 +448,7 @@ mod tests {
     fn finds_video_in_a_page() {
         let html = r#"<html><head><meta property="og:title" content="Clip"><meta property="og:video" content="/v/clip.mp4">
             <script>var cfg = {"hls":"https:\/\/cdn.example\/live\/master.m3u8?t=1"};</script></head>
-            <body><video src="blob:xyz"></video><source src="clip-720.webm" type="video/webm"></body></html>"#;
+            <body><video src="blob:xyz"><track kind="captions" src="/subs/en.vtt" srclang="en"></video><source src="clip-720.webm" type="video/webm"></body></html>"#;
         let Extracted::Video(m) = from_html("https://example.org/watch/42", html).unwrap() else { panic!() };
         assert_eq!(m.title, "Clip");
         assert_eq!(m.id, "42");
@@ -228,15 +456,65 @@ mod tests {
         assert!(urls.contains(&("https://example.org/v/clip.mp4", Protocol::Https)));
         assert!(urls.contains(&("https://example.org/watch/clip-720.webm", Protocol::Https)));
         assert!(urls.contains(&("https://cdn.example/live/master.m3u8?t=1", Protocol::M3u8)));
+        assert_eq!(m.subtitles["en"][0].url, "https://example.org/subs/en.vtt");
+    }
+
+    #[test]
+    fn json_ld_video_object() {
+        let html = r#"<script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"WebPage"},
+            {"@type":"VideoObject","name":"Talk","contentUrl":"https://cdn.example/talk.mp4","duration":"PT1M30S",
+             "uploadDate":"2024-03-09T10:00:00Z","thumbnailUrl":["https://cdn.example/t.jpg"],"author":{"@type":"Person","name":"Ann"}}]}</script>"#;
+        let Extracted::Video(m) = from_html("https://example.org/talks/talk.html", html).unwrap() else { panic!() };
+        assert_eq!(m.title, "Talk");
+        assert_eq!(m.id, "talk");
+        assert_eq!(m.duration, Some(90.0));
+        assert_eq!(m.upload_date.as_deref(), Some("20240309"));
+        assert_eq!(m.thumbnail.as_deref(), Some("https://cdn.example/t.jpg"));
+        assert_eq!(m.uploader.as_deref(), Some("Ann"));
+        assert_eq!(m.formats[0].url, "https://cdn.example/talk.mp4");
+        // An audio page.
+        let html = r#"<meta property="og:audio" content="https://cdn.example/ep1"><meta property="og:title" content="Ep 1">"#;
+        let Extracted::Video(m) = from_html("https://pod.example/ep1", html).unwrap() else { panic!() };
+        assert!(m.formats[0].is_audio_only());
     }
 
     #[test]
     fn hands_embeds_to_their_extractor() {
-        let html = r#"<iframe src="https://www.youtube.com/embed/dQw4w9WgXcQ?rel=0"></iframe>"#;
+        let html = r#"<iframe src="https://www.youtube.com/embed/dQw4w9WgXcQ?rel=0"></iframe><meta property="og:video:url" content="https://www.youtube.com/embed/dQw4w9WgXcQ">"#;
         match from_html("https://blog.example/post", html).unwrap() {
-            Extracted::Url { url } => assert!(url.contains("dQw4w9WgXcQ")),
+            Extracted::Url { url } => assert_eq!(url, "https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
             other => panic!("{other:?}"),
         }
         assert!(from_html("https://blog.example/post", "<p>no video</p>").is_err());
+        // Embeds win over loose media links, and several make a playlist.
+        let html = r#"<title>Roundup</title><video autoplay muted src="/bg.mp4"></video>
+            <iframe data-src="//player.vimeo.com/video/76979871?autoplay=1" src="about:blank"></iframe>
+            <iframe src="https://w.soundcloud.com/player/?url=https%3A//api.soundcloud.com/tracks/293&color=ff5500"></iframe>
+            <div class="wistia_embed wistia_async_lerfe4f796"></div>
+            <script src="https://cdn.jwplayer.com/players/nPripu9l-ALJ3XQCI.js"></script>
+            <video-js data-account="1752604059001" data-player="S13cJdUBz" data-embed="default" data-video-id="5718313430001"></video-js>
+            <script src="//players.brightcove.net/1752604059001/S13cJdUBz_default/index.min.js"></script>
+            <script>kWidget.embed({"targetId":"k","wid":"_1770401","uiconf_id":37307382,"entry_id":"0_58u8kme7"});</script>
+            <img class="vidyard-player-embed" src="x.jpg" data-uuid="oTDMPlUv--51Th455G5u7Q" data-v="4">
+            <script async src="https://telegram.org/js/telegram-widget.js" data-telegram-post="durov/43"></script>
+            <iframe src="https://framatube.org/videos/embed/9c9de5e8-0a1e-484a-b099-e80766180a6d"></iframe>
+            <iframe src="https://www.google.com/maps/embed?pb=1"></iframe>"#;
+        let Extracted::Playlist(pl) = from_html("https://blog.example/roundup", html).unwrap() else { panic!() };
+        let urls: Vec<_> = pl.entries.iter().map(|e| e.url.as_str()).collect();
+        assert_eq!(pl.title, "Roundup");
+        assert_eq!(
+            urls,
+            vec![
+                "https://player.vimeo.com/video/76979871?autoplay=1#dx-referer=https%3A%2F%2Fblog.example%2Froundup",
+                "https://api.soundcloud.com/tracks/293",
+                "https://framatube.org/videos/embed/9c9de5e8-0a1e-484a-b099-e80766180a6d",
+                "https://fast.wistia.net/embed/iframe/lerfe4f796#dx-referer=https%3A%2F%2Fblog.example%2Froundup",
+                "https://cdn.jwplayer.com/v2/media/nPripu9l",
+                "https://t.me/durov/43",
+                "https://www.kaltura.com/index.php/extwidget/preview/partner_id/1770401/entry_id/0_58u8kme7",
+                "https://play.vidyard.com/oTDMPlUv--51Th455G5u7Q",
+                "https://players.brightcove.net/1752604059001/S13cJdUBz_default/index.html?videoId=5718313430001#dx-referer=https%3A%2F%2Fblog.example%2Froundup",
+            ]
+        );
     }
 }

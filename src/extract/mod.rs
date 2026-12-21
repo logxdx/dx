@@ -251,6 +251,17 @@ impl ExtractError {
     pub fn login(why: impl Into<String>) -> Self {
         Self::new("LOGIN_REQUIRED", why)
     }
+    /// The site answered with a bot check (Cloudflare, a WAF) that dx does not solve.
+    pub fn blocked(site: &str) -> Self {
+        Self::new(
+            "BLOCKED",
+            format!("{site} answered with a bot check, which dx doesn't solve; try --cookies from a browser session that opened the site, or --proxy"),
+        )
+    }
+    /// The media is encrypted with DRM (Widevine, PlayReady, FairPlay).
+    pub fn drm(site: &str) -> Self {
+        Self::new("DRM_PROTECTED", format!("{site}: this media is DRM-protected, which dx doesn't download"))
+    }
 }
 
 impl std::fmt::Display for ExtractError {

@@ -397,6 +397,31 @@ pub fn abs_url(u: &str) -> String {
     }
 }
 
+const SMUGGLE: &str = "#dx-referer=";
+
+/// `url` carrying the page that embeds it (in the fragment), for players that only play on the embedding site.
+pub fn smuggle_referer(url: &str, referer: &str) -> String {
+    let base = url.split('#').next().unwrap_or(url);
+    format!("{base}{SMUGGLE}{}", enc(referer))
+}
+
+/// The link without smuggled data, and the embedding page if one was smuggled in.
+pub fn unsmuggle_referer(url: &str) -> (String, Option<String>) {
+    match url.split_once(SMUGGLE) {
+        Some((base, r)) => {
+            let r = url::form_urlencoded::parse(format!("r={r}").as_bytes()).next().map(|(_, v)| v.into_owned());
+            (base.to_string(), r.filter(|r| r.starts_with("http")))
+        }
+        None => (url.to_string(), None),
+    }
+}
+
+/// The `scheme://host/` of `url` (an Origin or a bare Referer).
+pub fn origin(url: &str) -> Option<String> {
+    let u = url::Url::parse(url).ok()?;
+    Some(format!("{}://{}", u.scheme(), u.host_str()?))
+}
+
 /// The path segments of `url` (empty ones dropped).
 pub fn path_parts(url: &str) -> Vec<String> {
     url::Url::parse(url)
@@ -463,6 +488,13 @@ mod tests {
         assert_eq!(path_parts("https://x.y/a//b/?q"), vec!["a", "b"]);
         assert_eq!(title_from_text("\n hello world \nmore", 5).as_deref(), Some("hello…"));
         assert_eq!(enc("a b&c"), "a+b%26c");
+        let s = smuggle_referer("https://player.vimeo.com/video/1?h=2#t=3", "https://blog.example/p?a=1&b=2");
+        assert_eq!(
+            unsmuggle_referer(&s),
+            ("https://player.vimeo.com/video/1?h=2".to_string(), Some("https://blog.example/p?a=1&b=2".to_string()))
+        );
+        assert_eq!(unsmuggle_referer("https://a/b#x"), ("https://a/b#x".to_string(), None));
+        assert_eq!(origin("https://a.b:8/c?d").as_deref(), Some("https://a.b"));
     }
 
     #[test]
