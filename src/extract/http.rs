@@ -201,6 +201,25 @@ impl Http {
         }
     }
 
+    /// POST JSON; the answer as JSON and the `name=value` pairs its `Set-Cookie` headers gave.
+    pub async fn post_json_cookies(&self, url: &str, body: &Value, headers: &[(&str, &str)]) -> Result<(Value, Vec<String>)> {
+        let mut h = self.headers_for(url, headers);
+        h.insert(reqwest::header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let r = self.send(self.client.post(url).headers(h).body(body.to_string()), url).await?;
+        let cookies = r
+            .headers()
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .filter_map(|v| v.split(';').next())
+            .map(|s| s.trim().to_string())
+            .filter(|s| s.contains('='))
+            .collect();
+        let text = r.text().await.map_err(|e| ExtractError::new("NETWORK", short_err(&e)))?;
+        let v = serde_json::from_str(&text).map_err(|e| ExtractError::parse(format!("{url}: not JSON ({e})")))?;
+        Ok((v, cookies))
+    }
+
     pub async fn post_json(&self, url: &str, body: &Value, headers: &[(&str, &str)]) -> Result<Value> {
         let mut h = self.headers_for(url, headers);
         h.insert(reqwest::header::CONTENT_TYPE, HeaderValue::from_static("application/json"));

@@ -7,8 +7,10 @@
 pub mod archive_org;
 pub mod bandcamp;
 pub mod bilibili;
+pub mod bitchute;
 pub mod bluesky;
 pub mod brightcove;
+pub mod coub;
 pub mod dailymotion;
 pub mod facebook;
 pub mod generic;
@@ -16,13 +18,21 @@ pub mod imgur;
 pub mod instagram;
 pub mod jwplayer;
 pub mod kaltura;
+pub mod kick;
 pub mod loom;
+pub mod mixcloud;
+pub mod niconico;
+pub mod ninegag;
+pub mod odysee;
 pub mod peertube;
+pub mod pinterest;
 pub mod reddit;
 pub mod soundcloud;
 pub mod streamable;
+pub mod ted;
 pub mod telegram;
 pub mod tiktok;
+pub mod tumblr;
 pub mod twitch;
 pub mod twitter;
 pub mod vidyard;
@@ -37,7 +47,8 @@ pub const NAMES: &[&str] = &[
     "youtube", "youtube:playlist", "youtube:tab", "youtube:search", "vimeo", "dailymotion", "twitch", "streamable",
     "twitter", "reddit", "bluesky", "tiktok", "instagram", "facebook", "soundcloud", "bandcamp", "archive.org",
     "bilibili", "imgur", "telegram", "peertube", "peertube:playlist", "jwplatform", "brightcove", "wistia", "kaltura",
-    "vidyard", "loom", "generic",
+    "vidyard", "loom", "kick:live", "kick:vod", "kick:clip", "odysee", "mixcloud", "coub", "ted", "niconico", "bitchute",
+    "9gag", "pinterest", "tumblr", "generic",
 ];
 
 macro_rules! route {
@@ -55,7 +66,7 @@ pub fn claims(url: &str) -> bool {
     any_matches!(
         url, youtube, vimeo, dailymotion, twitch, streamable, twitter, reddit, bluesky, tiktok, instagram, facebook,
         soundcloud, bandcamp, archive_org, bilibili, imgur, telegram, jwplayer, brightcove, wistia, kaltura, vidyard,
-        loom, peertube
+        loom, kick, odysee, mixcloud, coub, ted, niconico, bitchute, ninegag, pinterest, tumblr, peertube
     )
 }
 
@@ -63,7 +74,7 @@ pub async fn extract_once(http: &Http, url: &str) -> Result<Extracted> {
     route!(
         url, http, youtube, vimeo, dailymotion, twitch, streamable, twitter, reddit, bluesky, tiktok, instagram,
         facebook, soundcloud, bandcamp, archive_org, bilibili, imgur, telegram, jwplayer, brightcove, wistia, kaltura,
-        vidyard, loom
+        vidyard, loom, kick, odysee, mixcloud, coub, ted, niconico, bitchute, ninegag, pinterest, tumblr
     );
     // PeerTube runs on any host, so its links are recognised by shape; a look-alike elsewhere goes on to `generic`.
     if peertube::matches(url) {
