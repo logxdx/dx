@@ -1,0 +1,36 @@
+! Title: Maglev fixes
+! Description: Sign-in pop-ups and "open in app" banners that the other lists miss. Plain network and cosmetic rules only.
+! Homepage: https://github.com/Kaos599/Maglev
+! License: GPL-3.0
+!
+! Where this lives: modules/maglev-engine/filters/maglev-fixes.txt. The build copies it into the APK, which is the
+! only copy the phone uses: it is never downloaded, and each app update brings its new rules. One short comment above
+! every group says what it hides and why.
+
+! --- Google One Tap ---
+! The "Sign in as <name>" card that slides in from a third-party site. It is the iframe at gsi/iframe/select.
+! Left alone on purpose: gsi/client (the script behind the regular "Sign in with Google" button), gsi/button
+! (the button's own iframe) and everything on accounts.google.com, so signing in on purpose keeps working.
+||accounts.google.com/gsi/iframe/select^$subdocument,third-party
+
+! --- Generic "open in app" banners ---
+! The common smart banner markup. Matches are by class or id name, never by position.
+##.smartbanner
+###smartbanner
+##[class*="open-in-app-banner" i]
+##[class*="app-install-banner" i]
+
+! --- indianexpress.com ---
+! The "Read in App" bar under the header.
+indianexpress.com##.ie-read-in-app
+
+! --- hindustantimes.com ---
+! Empty containers the page fills with a login prompt, a Google One Tap card and the "Open in App" button.
+hindustantimes.com###loginIntervention
+hindustantimes.com###GOTpopupEcho
+hindustantimes.com##.openAppButtonEcho
+
+! --- news18.com ---
+! The sign-in sheet (it is in the page from the start and opens over the article), and the scroll lock it leaves.
+news18.com##.nwspovrl
+news18.com##body:style(overflow: auto !important)

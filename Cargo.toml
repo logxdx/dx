@@ -1,0 +1,59 @@
+[package]
+name = "dx"
+version = "0.1.0"
+edition = "2021"
+description = "dx (download anything): torrents, magnets, file links and HLS/DASH streams from one command, built for scripts and AI agents"
+license = "GPL-3.0-only"
+repository = "https://github.com/logxdx/dx"
+publish = false
+
+[lib]
+name = "dx_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "dx"
+path = "src/bin/dx.rs"
+
+[dependencies]
+# default-features = false drops `default-tls` (native-tls / OpenSSL) and `http-api-client`. `rust-tls` selects
+# reqwest/rustls and the `ring` SHA-1 backend. `http-api`, `webui` and `upnp-serve-adapter` stay off.
+librqbit = { version = "=9.1.0", default-features = false, features = ["rust-tls"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "io-util", "macros"] }
+futures = { version = "0.3", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+parking_lot = "0.12"
+bytes = "1"
+tracing = "0.1"
+# File links and streams. `http2` is for hosts that serve only HTTP/2; the client starts on HTTP/1.1 and retries.
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "socks", "http2"] }
+libc = "0.2"
+# HLS and DASH: `roxmltree` parses the MPD, `aes` + `cbc` decrypt AES-128 HLS segments.
+roxmltree = "=0.21.2"
+aes = "=0.8.4"
+cbc = { version = "=0.1.2", features = ["alloc"] }
+# The engine still carries Maglev's ad-block filter, MP3 encoder and file take-over modules; dx doesn't call them yet.
+adblock = { version = "=0.13.6", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling", "css-validation"] }
+arc-swap = "1"
+mp3lame-sys = "=0.2.0"
+sha1w = { package = "librqbit-sha1-wrapper", version = "=9.1.0", default-features = false }
+
+[dev-dependencies]
+librqbit-dualstack-sockets = "0.7"
+librqbit-utp = "0.7"
+
+# Vendored from Maglev:
+# - librqbit adds `ManagedTorrent::set_file_priority_order` and `set_ratelimits` (vendor/librqbit/MAGLEV_PATCH.md).
+# - librqbit-core adds BEP 19 web seeds (rqbit PR #739).
+# - rustls-platform-verifier is replaced by one that verifies against the bundled Mozilla roots (webpki-roots).
+[patch.crates-io]
+librqbit = { path = "vendor/librqbit" }
+librqbit-core = { path = "vendor/librqbit-core" }
+rustls-platform-verifier = { path = "vendor/rustls-platform-verifier" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

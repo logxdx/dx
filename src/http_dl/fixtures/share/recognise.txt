@@ -1,0 +1,68 @@
+# Which links are cloud share links, one per line: `<kind> <url> [<file id query>]`.
+# kind: file (the engine reads it to the file behind it), folder, not_a_file (a Google Docs, Sheets, Slides or Forms
+# link), none (not a share link: a plain link or a page). The third column is the part of the query that names the file
+# (`share_link::file_id_query`), when the path doesn't.
+# The engine decides (native/maglev-core/src/http_dl/share_link.rs, `recognise`). The Add a link field
+# (utils/linkRecognised.ts) and the share card (modules/maglev-engine/android/.../share/ShareHosts.kt) keep copies of
+# the rule, and all three are tested against this list.
+file https://drive.google.com/file/d/1cKSdgtWrPgvEsBGmjWALOH33taGyVXKb/view?usp=sharing
+file https://drive.google.com/file/d/1cKSdgtWrPgvEsBGmjWALOH33taGyVXKb
+file https://drive.google.com/file/u/0/d/1cKSdgtWrPgvEsBGmjWALOH33taGyVXKb/view
+file http://drive.google.com/file/d/1cKSdgtWrPgvEsBGmjWALOH33taGyVXKb/view
+file https://DRIVE.Google.com/file/d/1cKSdgtWrPgvEsBGmjWALOH33taGyVXKb/view
+file https://drive.google.com/uc?id=1l_5RK28JRL19wpT22B-DY9We3TVXnnQQ&export=download id=1l_5RK28JRL19wpT22B-DY9We3TVXnnQQ
+file https://drive.google.com/open?id=1l_5RK28JRL19wpT22B-DY9We3TVXnnQQ id=1l_5RK28JRL19wpT22B-DY9We3TVXnnQQ
+file https://docs.google.com/uc?export=download&id=1l_5RK28JRL19wpT22B-DY9We3TVXnnQQ id=1l_5RK28JRL19wpT22B-DY9We3TVXnnQQ
+file https://drive.usercontent.google.com/download?id=1l_5RK28JRL19wpT22B-DY9We3TVXnnQQ&export=download id=1l_5RK28JRL19wpT22B-DY9We3TVXnnQQ
+none https://drive.google.com/open?id=short
+none https://drive.google.com/file/d/short/view
+none https://drive.google.com/open
+none https://drive.google.com/file/
+none https://drive.google.com/
+none https://drive.google.com/drive/my-drive
+none https://www.drive.google.com/file/d/1cKSdgtWrPgvEsBGmjWALOH33taGyVXKb/view
+none ftp://drive.google.com/file/d/1cKSdgtWrPgvEsBGmjWALOH33taGyVXKb/view
+folder https://drive.google.com/drive/folders/15uNXeRBIhVvZJIhL4yTw4IsStMhUaaxl?usp=sharing
+folder https://drive.google.com/drive/u/1/folders/15uNXeRBIhVvZJIhL4yTw4IsStMhUaaxl
+folder https://drive.google.com/embeddedfolderview?id=15uNXeRBIhVvZJIhL4yTw4IsStMhUaaxl
+folder https://drive.google.com/folderview?id=15uNXeRBIhVvZJIhL4yTw4IsStMhUaaxl
+not_a_file https://docs.google.com/document/d/1h6wQX7ATSJDOSWFEjHPmv_nukJzZD_zZ30Jvy6XNiTE/edit?usp=sharing
+not_a_file https://docs.google.com/spreadsheets/d/1h6wQX7ATSJDOSWFEjHPmv_nukJzZD_zZ30Jvy6XNiTE/edit#gid=0
+not_a_file https://docs.google.com/presentation/d/1h6wQX7ATSJDOSWFEjHPmv_nukJzZD_zZ30Jvy6XNiTE/edit
+not_a_file https://docs.google.com/forms/d/e/1FAIpQLSfD4x/viewform
+not_a_file https://docs.google.com/spreadsheets/d/e/2PACX-1vTx/pubhtml
+none https://docs.google.com/document/d/1h6wQX7ATSJDOSWFEjHPmv_nukJzZD_zZ30Jvy6XNiTE/export?format=pdf
+none https://docs.google.com/presentation/d/1h6wQX7ATSJDOSWFEjHPmv_nukJzZD_zZ30Jvy6XNiTE/export/pptx
+none https://docs.google.com/spreadsheets/d/e/2PACX-1vTx/pub?output=csv
+none https://docs.google.com/spreadsheets/d/1h6wQX7ATSJDOSWFEjHPmv_nukJzZD_zZ30Jvy6XNiTE/gviz/tq?tqx=out:csv&sheet=Sheet1
+file https://www.mediafire.com/file/k4makp2pk726bmb/Fonts.zip/file
+file https://mediafire.com/file/k4makp2pk726bmb/Fonts.zip/file
+file https://www.mediafire.com/file_premium/k4makp2pk726bmb/Fonts.zip
+file https://www.mediafire.com/download/k4makp2pk726bmb
+file https://www.mediafire.com/view/k4makp2pk726bmb/a.png/file
+file https://www.mediafire.com/?k4makp2pk726bmb k4makp2pk726bmb
+none https://m.mediafire.com/file/k4makp2pk726bmb/Fonts.zip/file
+none https://download850.mediafire.com/abc/k4makp2pk726bmb/Fonts.zip
+none https://www.mediafire.com/file/abc/Fonts.zip
+none https://www.mediafire.com/about
+none https://www.mediafire.com/
+folder https://www.mediafire.com/folder/abc123def4567/Fonts
+file https://1drv.ms/u/s!AkSxI62eEcpbiHLweuem6riY6lVK
+file https://1drv.ms/v/s!AkSxI62eEcpbiHLweuem6riY6lVK?e=abc
+folder https://1drv.ms/f/s!AkSxI62eEcpbgQB3Zx9d4yXQnOqR
+none https://1drv.ms/u
+file https://onedrive.live.com/?cid=5BCA119EADB1A44B&resid=5BCA119EADB1A44B%21114&authkey=!AKy resid=5BCA119EADB1A44B%21114
+file https://onedrive.live.com/download?cid=5BCA119EADB1A44B&resid=5BCA119EADB1A44B%21114&authkey=!AKy resid=5BCA119EADB1A44B%21114
+file https://onedrive.live.com/redir?resid=5BCA119EADB1A44B%21114 resid=5BCA119EADB1A44B%21114
+file https://onedrive.live.com/embed?cid=5BCA119EADB1A44B&resid=5BCA119EADB1A44B%21114 resid=5BCA119EADB1A44B%21114
+file https://onedrive.live.com/:u:/g/personal/5bca119eadb1a44b/EZLHzG70
+folder https://onedrive.live.com/?id=root&cid=5BCA119EAD23B144
+folder https://onedrive.live.com/:f:/g/personal/5bca119eadb1a44b/EaBc
+none https://onedrive.live.com/about/en-us/
+file https://ucsdcloud-my.sharepoint.com/:u:/g/personal/h3dong_ucsd_edu/EZLHzG70AUlLrq3dOPLno3YBORq8ISaJf4UOCbdnKS_CgA?e=fxDPVK
+file https://contoso.sharepoint.com/:x:/s/Team/EaBcDeF
+folder https://contoso.sharepoint.com/:f:/g/personal/a/EaBc
+none https://contoso.sharepoint.com/sites/Team/SitePages/Home.aspx
+none https://contoso.sharepoint.com/
+none https://example.com/file.zip
+none https://www.youtube.com/watch?v=abc123
