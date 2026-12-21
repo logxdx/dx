@@ -7,6 +7,7 @@
 //! 1 failed, 2 bad usage, 3 timed out.
 
 mod args;
+mod metalink;
 mod mux;
 mod run;
 mod site;
@@ -351,8 +352,37 @@ fn produce(ctx: &mut Ctx, engine: &Arc<MaglevEngine>, p: Pending) -> Option<Prod
                     })
                 }
                 Kind::File => Some(file_job(ctx, input, folder)),
-                Kind::Ftp => Some(Produced::Done(json!({"ok":false,"code":"UNSUPPORTED","message":"FTP is not supported yet","input":input.link}))),
-                Kind::Metalink => Some(Produced::Done(json!({"ok":false,"code":"UNSUPPORTED","message":"Metalink is not supported yet","input":input.link}))),
+                Kind::Ftp => {
+                    if printing(o) {
+                        return Some(Produced::Done(json!({"ok":true,"input":input.link,"kind":"ftp","skipped":"printing mode"})));
+                    }
+                    let name = input.out.clone().or_else(|| if o.inputs.len() == 1 { output_name(o) } else { None });
+                    Some(Produced::Job {
+                        spec: JobSpec::Ftp { url: input.link.clone(), folder, name, checksum: input.checksum.clone().or(o.checksum.clone()) },
+                        extra: Default::default(),
+                        input: input.link,
+                    })
+                }
+                Kind::Metalink => {
+                    let text = if input.link.contains("://") {
+                        ctx.rt.block_on(ctx.http.get_text(&input.link, &[])).map(|(_, t)| t).map_err(|e| e.to_string())
+                    } else {
+                        std::fs::read_to_string(&input.link).map_err(|e| format!("{}: {e}", input.link))
+                    };
+                    match text.and_then(|t| metalink::parse(&t)) {
+                        Ok(files) => {
+                            // Its files, in order, before the next link; each inside the metalink's own --dir, if any.
+                            for mut f in files.into_iter().rev() {
+                                if let Some(d) = &input.dir {
+                                    f.dir = Some(f.dir.map(|x| d.join(x)).unwrap_or_else(|| d.clone()));
+                                }
+                                ctx.queue.push_front(Pending::Input(f));
+                            }
+                            None
+                        }
+                        Err(e) => Some(Produced::Done(json!({"ok":false,"code":"BAD_METALINK","message":e,"input":input.link}))),
+                    }
+                }
                 Kind::Stream => {
                     let mut media = stream_media(&input.link);
                     if let Some(n) = &input.out {

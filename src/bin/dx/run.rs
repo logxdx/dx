@@ -7,6 +7,7 @@ use dx_core::{EngineError, MaglevEngine};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -34,6 +35,23 @@ pub enum JobSpec {
         checksum: Option<String>,
         kind: Kind,
     },
+    /// An `ftp://` file, fetched by dx's own FTP client (the engine has none).
+    Ftp {
+        url: String,
+        folder: PathBuf,
+        name: Option<String>,
+        checksum: Option<String>,
+    },
+}
+
+/// A running FTP job: its live counters, its thread, and the last speed reading.
+struct FtpRun {
+    prog: Arc<dx_core::ftp::FtpProgress>,
+    handle: std::thread::JoinHandle<Result<PathBuf, String>>,
+    name: String,
+    folder: PathBuf,
+    last: (u64, Instant),
+    bps: f64,
 }
 
 /// What a finished job reports besides its files (a site's title, extractor, chosen formats...).
@@ -56,10 +74,14 @@ impl Tracked {
     fn is_torrent(&self) -> bool {
         matches!(self.spec, JobSpec::Torrent { .. })
     }
+    fn is_ftp(&self) -> bool {
+        matches!(self.spec, JobSpec::Ftp { .. })
+    }
     fn kind(&self) -> Kind {
         match &self.spec {
             JobSpec::Torrent { .. } => Kind::Torrent,
             JobSpec::Link { kind, .. } => *kind,
+            JobSpec::Ftp { .. } => Kind::Ftp,
         }
     }
 }
@@ -159,6 +181,7 @@ fn add(engine: &Arc<MaglevEngine>, o: &Opts, spec: &JobSpec) -> Result<(String, 
                 Err(e) => Err(err(e)),
             }
         }
+        JobSpec::Ftp { .. } => Err(json!({"ok":false,"code":"INTERNAL","message":"an FTP job doesn't go to the engine"})),
     }
 }
 
@@ -295,62 +318,209 @@ fn link_done(engine: &Arc<MaglevEngine>, t: &Tracked, item: &Value, started: Ins
     v
 }
 
-/// Runs everything `next` produces, at most `jobs` at once, until all are done or the deadline passes. Returns the
-/// results in the order the jobs finished, and whether the deadline passed.
-pub fn run_all(engine: &Arc<MaglevEngine>, o: &Opts, mut next: impl FnMut() -> Option<Produced>) -> (Vec<Value>, bool) {
-    let started = Instant::now();
-    let deadline = o.timeout.filter(|t| *t > 0).map(|t| started + Duration::from_secs(t));
-    let every = Duration::from_secs(o.progress.unwrap_or(5));
-    let jobs = o.jobs.unwrap_or(5).max(1) as usize;
-    let seeding = o.seed_ratio.is_some() || o.seed_time_mins.is_some();
-    let mut results = Vec::new();
-    let mut active: Vec<Tracked> = Vec::new();
-    let mut exhausted = false;
-    let mut last_progress = Instant::now();
-    let mut mux_started: HashSet<String> = HashSet::new();
-    let mut mux_jobs: Vec<(String, std::thread::JoinHandle<Result<(), String>>)> = Vec::new();
+/// The jobs in the engine and what happens to them after the download: joins of split video and audio, mirror
+/// fallback, one retry, checksum checks. A batch call (`run_all`) and `dx serve` both drive one.
+pub struct Runner {
+    engine: Arc<MaglevEngine>,
+    o: Opts,
+    started: Instant,
+    seeding: bool,
+    every: Duration,
+    last_progress: Instant,
+    pub active: Vec<Tracked>,
+    mux_started: HashSet<String>,
+    mux_jobs: Vec<(String, std::thread::JoinHandle<Result<(), String>>)>,
+    ftp: std::collections::HashMap<String, FtpRun>,
+    ftp_n: u64,
+}
 
-    loop {
-        // Fill free slots. The engine queues past its own limit too, so this mainly keeps extraction lazy.
-        while !exhausted && active.len() < jobs {
-            match next() {
-                None => exhausted = true,
-                Some(Produced::Done(v)) => results.push(v),
-                Some(Produced::Job { spec, extra, input }) => match add(engine, o, &spec) {
-                    Ok((id, picked_up)) => active.push(Tracked {
-                        id,
-                        spec,
-                        extra,
-                        input,
-                        resumed: false,
-                        retried: !picked_up,
-                        mirror: 0,
-                        muxing: false,
-                        added: Instant::now(),
-                        last: None,
-                    }),
-                    Err(mut v) => {
-                        v["input"] = json!(input);
-                        for (k, x) in extra {
-                            v.as_object_mut().unwrap().entry(k).or_insert(x);
+impl Runner {
+    pub fn new(engine: &Arc<MaglevEngine>, o: &Opts) -> Self {
+        Runner {
+            engine: engine.clone(),
+            o: o.clone(),
+            started: Instant::now(),
+            seeding: o.seed_ratio.is_some() || o.seed_time_mins.is_some(),
+            every: Duration::from_secs(o.progress.unwrap_or(5)),
+            last_progress: Instant::now(),
+            active: Vec::new(),
+            mux_started: HashSet::new(),
+            mux_jobs: Vec::new(),
+            ftp: Default::default(),
+            ftp_n: 0,
+        }
+    }
+
+    /// Starts an FTP job on its own thread.
+    fn submit_ftp(&mut self, spec: JobSpec, extra: Extra, input: String) -> String {
+        let JobSpec::Ftp { url, folder, name, .. } = &spec else { unreachable!() };
+        self.ftp_n += 1;
+        let id = format!("ftp_{}_{}", std::process::id(), self.ftp_n);
+        let prog = Arc::new(dx_core::ftp::FtpProgress::default());
+        let job = dx_core::ftp::FtpJob {
+            url: url.clone(),
+            folder: folder.clone(),
+            name: name.clone(),
+            connections: self.o.segments.unwrap_or(4).clamp(1, 16),
+        };
+        let shown = name.clone().or_else(|| dx_core::ftp::default_name(url)).unwrap_or_default();
+        let p2 = prog.clone();
+        let handle = std::thread::spawn(move || dx_core::ftp::download(&job, &p2));
+        self.ftp.insert(id.clone(), FtpRun { prog, handle, name: shown, folder: folder.clone(), last: (0, Instant::now()), bps: 0.0 });
+        self.active.push(Tracked {
+            id: id.clone(),
+            spec,
+            extra,
+            input,
+            resumed: true,
+            retried: true,
+            mirror: 0,
+            muxing: false,
+            added: Instant::now(),
+            last: None,
+        });
+        id
+    }
+
+    /// Stops an FTP job (it keeps its sidecar and resumes when added again).
+    pub fn cancel_ftp(&mut self, id: &str) -> bool {
+        match self.ftp.get(id) {
+            Some(r) => {
+                r.prog.cancel.store(true, Ordering::Relaxed);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// FTP jobs: a snapshot shaped like the engine's link items (for progress and `dx serve`), and the result of
+    /// each that ended.
+    fn step_ftp(&mut self, show: bool) -> Vec<(usize, Value)> {
+        let mut out = Vec::new();
+        let started = self.started;
+        for (i, t) in self.active.iter_mut().enumerate().filter(|(_, t)| t.is_ftp()) {
+            let Some(run) = self.ftp.get_mut(&t.id) else { continue };
+            let done = run.prog.done.load(Ordering::Relaxed);
+            let total = run.prog.total.load(Ordering::Relaxed);
+            let dt = run.last.1.elapsed().as_secs_f64();
+            if dt >= 0.5 {
+                let inst = done.saturating_sub(run.last.0) as f64 / dt;
+                run.bps = if run.bps == 0.0 { inst } else { run.bps * 0.6 + inst * 0.4 };
+                run.last = (done, Instant::now());
+            }
+            let item = json!({
+                "id": t.id, "state": if run.handle.is_finished() { "verifying" } else { "downloading" },
+                "name": run.name, "folder": run.folder.to_string_lossy(), "downloaded": done,
+                "size": (total > 0).then_some(total), "down_bps": run.bps as u64,
+                "connections": run.prog.connections.load(Ordering::Relaxed),
+                "eta": (total > 0 && run.bps > 0.0).then(|| ((total - done.min(total)) as f64 / run.bps) as i64),
+            });
+            if show {
+                eprintln!("{}", progress_line(t, &item, started));
+            }
+            t.last = Some(item);
+            if !run.handle.is_finished() {
+                continue;
+            }
+            let run = self.ftp.remove(&t.id).unwrap();
+            let res = run.handle.join().unwrap_or_else(|_| Err("the FTP download crashed".into()));
+            let v = match res {
+                Err(e) => failure(t, if e.contains("no such file") { "NOT_FOUND" } else { "FTP_FAILED" }, e),
+                Ok(path) => {
+                    let checksum = match &t.spec {
+                        JobSpec::Ftp { checksum, .. } => checksum.clone(),
+                        _ => None,
+                    };
+                    match checksum.map(|c| verify_checksum(&path, &c)) {
+                        Some(Err(e)) => {
+                            let mut f = failure(t, "CHECKSUM_MISMATCH", e);
+                            f["files"] = json!([path.to_string_lossy()]);
+                            f
                         }
-                        results.push(v);
+                        _ => {
+                            let mut v = json!({
+                                "ok": true, "kind": "ftp", "id": t.id, "input": t.input,
+                                "name": path.file_name().map(|n| n.to_string_lossy().into_owned()),
+                                "folder": run.folder.to_string_lossy(), "files": [path.to_string_lossy()],
+                                "bytes": std::fs::metadata(&path).map(|m| m.len()).ok(), "secs": started.elapsed().as_secs(),
+                            });
+                            for (k, x) in &t.extra {
+                                v.as_object_mut().unwrap().entry(k.clone()).or_insert(x.clone());
+                            }
+                            v
+                        }
                     }
-                },
+                }
+            };
+            out.push((i, v));
+        }
+        out
+    }
+
+    /// Adds a job to the engine: its engine id, or the failure result.
+    pub fn submit(&mut self, spec: JobSpec, extra: Extra, input: String) -> Result<String, Value> {
+        if matches!(spec, JobSpec::Ftp { .. }) {
+            return Ok(self.submit_ftp(spec, extra, input));
+        }
+        let mut spec = spec;
+        // A link the engine refuses at once (404, a page) goes on with its next mirror, as a failure later does.
+        let first = add(&self.engine, &self.o, &spec);
+        let mut added = first;
+        while added.is_err() {
+            let JobSpec::Link { url, mirrors, .. } = &mut spec else { break };
+            if mirrors.is_empty() {
+                break;
+            }
+            *url = mirrors.remove(0);
+            added = add(&self.engine, &self.o, &spec);
+        }
+        match added {
+            Ok((id, picked_up)) => {
+                self.active.push(Tracked {
+                    id: id.clone(),
+                    spec,
+                    extra,
+                    input,
+                    resumed: false,
+                    retried: !picked_up,
+                    mirror: 0,
+                    muxing: false,
+                    added: Instant::now(),
+                    last: None,
+                });
+                Ok(id)
+            }
+            Err(mut v) => {
+                v["input"] = json!(input);
+                for (k, x) in extra {
+                    v.as_object_mut().unwrap().entry(k).or_insert(x);
+                }
+                Err(v)
             }
         }
-        if exhausted && active.is_empty() {
-            return (results, false);
-        }
+    }
 
+    /// The last engine snapshot of a running job.
+    pub fn last(&self, id: &str) -> Option<&Value> {
+        self.active.iter().find(|t| t.id == id).and_then(|t| t.last.as_ref())
+    }
+
+    /// Stops following a job (it was removed from the engine by the caller).
+    pub fn forget(&mut self, id: &str) {
+        self.active.retain(|t| t.id != id);
+    }
+
+    /// One pass over the engine: the (engine id, result) of every job that ended. `Err` when the engine can't be read.
+    pub fn step(&mut self) -> Result<Vec<(String, Value)>, Value> {
+        let engine = self.engine.clone();
         // Joins that finished on their worker thread report back to the engine.
         let mut k = 0;
-        while k < mux_jobs.len() {
-            if !mux_jobs[k].1.is_finished() {
+        while k < self.mux_jobs.len() {
+            if !self.mux_jobs[k].1.is_finished() {
                 k += 1;
                 continue;
             }
-            let (id, h) = mux_jobs.swap_remove(k);
+            let (id, h) = self.mux_jobs.swap_remove(k);
             match h.join().unwrap_or_else(|_| Err("the join crashed".into())) {
                 Ok(()) => {
                     let _ = engine.finish_mux(&id, true, "");
@@ -361,19 +531,17 @@ pub fn run_all(engine: &Arc<MaglevEngine>, o: &Opts, mut next: impl FnMut() -> O
             }
         }
 
-        let list = match engine.list() {
-            Ok(l) => l,
-            Err(e) => {
-                results.push(json!({"ok":false,"code":e.code.as_str(),"message":e.message}));
-                return (results, false);
-            }
-        };
-        let show = !every.is_zero() && last_progress.elapsed() >= every;
+        let list = engine.list().map_err(|e| json!({"ok":false,"code":e.code.as_str(),"message":e.message}))?;
+        let show = !self.every.is_zero() && self.last_progress.elapsed() >= self.every;
         if show {
-            last_progress = Instant::now();
+            self.last_progress = Instant::now();
         }
-        let mut finished: Vec<(usize, Value)> = Vec::new();
-        for (i, t) in active.iter_mut().enumerate() {
+        let (started, seeding) = (self.started, self.seeding);
+        let mut finished: Vec<(usize, Value)> = self.step_ftp(show);
+        for (i, t) in self.active.iter_mut().enumerate() {
+            if t.is_ftp() {
+                continue;
+            }
             let key = if t.is_torrent() { "torrents" } else { "downloads" };
             let Some(item) = find(&list, key, &t.id) else {
                 if t.added.elapsed() > Duration::from_secs(30) {
@@ -389,7 +557,7 @@ pub fn run_all(engine: &Arc<MaglevEngine>, o: &Opts, mut next: impl FnMut() -> O
                 let state = item["state"].as_str().unwrap_or("");
                 let done = item["finished"].as_bool() == Some(true) || state == "COMPLETED" || state == "SEEDING";
                 if done && !(seeding && state == "SEEDING") {
-                    finished.push((i, torrent_done(engine, t, &item, started, seeding)));
+                    finished.push((i, torrent_done(&engine, t, &item, started, seeding)));
                 } else if state == "ERROR" {
                     if !t.retried {
                         t.retried = true;
@@ -409,16 +577,38 @@ pub fn run_all(engine: &Arc<MaglevEngine>, o: &Opts, mut next: impl FnMut() -> O
             }
             let state = item["state"].as_str().unwrap_or("");
             match state {
-                "finished" => finished.push((i, link_done(engine, t, &item, started))),
+                "finished" => finished.push((i, link_done(&engine, t, &item, started))),
                 "error" | "needs_link" => {
                     // Another mirror of the same file first, then one fresh try, then the error.
                     let JobSpec::Link { mirrors, folder, name, headers, stream, parts, .. } = &t.spec else { continue };
                     if t.mirror < mirrors.len() {
                         let next_url = mirrors[t.mirror].clone();
                         t.mirror += 1;
-                        let opts = link_options(o, folder, name, headers, stream, parts);
-                        let _ = engine.refresh_download_url(&t.id, &next_url, &opts.to_string());
-                        let _ = engine.retry_download(&t.id, false);
+                        let opts = link_options(&self.o, folder, name, headers, stream, parts);
+                        // The same download on the next mirror keeps its bytes; one that never reached the file (a
+                        // 404 at the first request) has none, and the engine won't re-point it: start it afresh.
+                        let moved = engine.refresh_download_url(&t.id, &next_url, &opts.to_string()).is_ok()
+                            && engine.retry_download(&t.id, false).is_ok();
+                        if !moved {
+                            let _ = engine.remove_download(&t.id, false);
+                            let mut spec = t.spec.clone();
+                            if let JobSpec::Link { url, .. } = &mut spec {
+                                *url = next_url;
+                            }
+                            match add(&engine, &self.o, &spec) {
+                                Ok((id, _)) => {
+                                    t.id = id;
+                                    t.added = Instant::now();
+                                }
+                                Err(v) => {
+                                    if t.mirror >= mirrors.len() {
+                                        let mut f = failure(t, v["code"].as_str().unwrap_or("FAILED"), v["message"].as_str().unwrap_or("").to_string());
+                                        f["mirrors_tried"] = json!(t.mirror + 1);
+                                        finished.push((i, f));
+                                    }
+                                }
+                            }
+                        }
                     } else if !t.retried && state == "error" {
                         t.retried = true;
                         if let Err(e) = engine.retry_download(&t.id, false) {
@@ -430,18 +620,20 @@ pub fn run_all(engine: &Arc<MaglevEngine>, o: &Opts, mut next: impl FnMut() -> O
                         finished.push((i, error_from(t, &item, "the download failed")));
                     }
                 }
+                // A batch call resumes a job the engine paused on its own (restored from an earlier run); `dx serve`
+                // pauses on request, and marks those as resumed so they stay paused.
                 "paused" if !t.resumed => {
                     t.resumed = true;
                     let _ = engine.resume_download(&t.id);
                 }
-                "verifying" if item["mux_needed"].as_bool() == Some(true) && mux_started.insert(t.id.clone()) => {
+                "verifying" if item["mux_needed"].as_bool() == Some(true) && self.mux_started.insert(t.id.clone()) => {
                     t.muxing = true;
                     let item = item.clone();
                     let id = t.id.clone();
                     if item["extract_audio"].as_bool() == Some(true) {
                         let _ = engine.finish_mux(&id, false, "audio extraction runs after the download in dx");
                     } else {
-                        mux_jobs.push((id, std::thread::spawn(move || mux::join_download(&item))));
+                        self.mux_jobs.push((id, std::thread::spawn(move || mux::join_download(&item))));
                     }
                 }
                 _ => {}
@@ -449,19 +641,71 @@ pub fn run_all(engine: &Arc<MaglevEngine>, o: &Opts, mut next: impl FnMut() -> O
         }
         // Remove finished ones, highest index first so the others keep their place.
         finished.sort_by(|a, b| b.0.cmp(&a.0));
+        let mut out = Vec::with_capacity(finished.len());
         for (i, v) in finished {
-            active.remove(i);
-            results.push(v);
+            let t = self.active.remove(i);
+            out.push((t.id, v));
         }
+        out.reverse();
+        Ok(out)
+    }
 
-        if deadline.is_some_and(|d| Instant::now() >= d) {
-            for t in &active {
-                let mut v = failure(t, "TIMEOUT", "timed out; run the same command again to resume".into());
+    /// Marks a job as one the runner must not resume on its own (paused on request).
+    pub fn hold(&mut self, id: &str) {
+        if let Some(t) = self.active.iter_mut().find(|t| t.id == id) {
+            t.resumed = true;
+        }
+    }
+
+    /// Every job still running, as a timeout result (with its last progress).
+    pub fn time_out(&mut self) -> Vec<Value> {
+        let started = self.started;
+        self.active
+            .drain(..)
+            .map(|t| {
+                let mut v = failure(&t, "TIMEOUT", "timed out; run the same command again to resume".into());
                 if let Some(item) = &t.last {
-                    v["progress"] = progress_line(t, item, started);
+                    v["progress"] = progress_line(&t, item, started);
                 }
-                results.push(v);
+                v
+            })
+            .collect()
+    }
+}
+
+/// Runs everything `next` produces, at most `jobs` at once, until all are done or the deadline passes. Returns the
+/// results in the order the jobs finished, and whether the deadline passed.
+pub fn run_all(engine: &Arc<MaglevEngine>, o: &Opts, mut next: impl FnMut() -> Option<Produced>) -> (Vec<Value>, bool) {
+    let deadline = o.timeout.filter(|t| *t > 0).map(|t| Instant::now() + Duration::from_secs(t));
+    let jobs = o.jobs.unwrap_or(5).max(1) as usize;
+    let mut runner = Runner::new(engine, o);
+    let mut results = Vec::new();
+    let mut exhausted = false;
+    loop {
+        // Fill free slots. The engine queues past its own limit too, so this mainly keeps extraction lazy.
+        while !exhausted && runner.active.len() < jobs {
+            match next() {
+                None => exhausted = true,
+                Some(Produced::Done(v)) => results.push(v),
+                Some(Produced::Job { spec, extra, input }) => {
+                    if let Err(v) = runner.submit(spec, extra, input) {
+                        results.push(v);
+                    }
+                }
             }
+        }
+        if exhausted && runner.active.is_empty() {
+            return (results, false);
+        }
+        match runner.step() {
+            Ok(done) => results.extend(done.into_iter().map(|(_, v)| v)),
+            Err(v) => {
+                results.push(v);
+                return (results, false);
+            }
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            results.extend(runner.time_out());
             return (results, true);
         }
         std::thread::sleep(POLL);
