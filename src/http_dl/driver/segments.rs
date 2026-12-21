@@ -377,6 +377,53 @@ fn put_back(shared: &PartsShared, waiting: &mut VecDeque<usize>, idx: usize, cut
     }
 }
 
+/// A part keeps at least this much past its written position when its far end is given away, so the bytes its
+/// connection already holds in memory (under `WRITE_BUF_BYTES`) are always inside what it keeps.
+const STEAL_MARGIN: u64 = 1024 * 1024;
+/// The smallest far end worth a new request.
+const STEAL_MIN_PART: u64 = 512 * 1024;
+
+/// Work stealing, as aria2c does it: a free connection with nothing left to start takes the far end of the running
+/// Wi-Fi part that would finish last. The running part's `end` moves down (its task stops there, see the body loop)
+/// and the rest becomes a new part, so the layout still tiles the file. The cut follows the two speeds when the
+/// part's own is known (a slow part keeps less), else halves what is left. Returns the new part's index.
+fn steal(shared: &PartsShared, running: &HashMap<Id, Running>, stopped: &HashSet<usize>, speed: &[f64]) -> Option<usize> {
+    let cands: Vec<usize> = running.values().filter(|r| !r.mobile && !stopped.contains(&r.idx)).map(|r| r.idx).collect();
+    steal_from(&mut shared.segs.lock(), &cands, speed)
+}
+
+/// The decision of `steal` on a layout: `cands` are the running Wi-Fi parts, `speed` each part's bytes per second.
+fn steal_from(g: &mut Vec<Segment>, cands: &[usize], speed: &[f64]) -> Option<usize> {
+    if g.len() >= MAX_LAYOUT_PARTS {
+        return None;
+    }
+    let measured: Vec<f64> = cands.iter().filter_map(|i| speed.get(*i).copied()).filter(|s| *s > 0.0).collect();
+    let avg = if measured.is_empty() { 0.0 } else { measured.iter().sum::<f64>() / measured.len() as f64 };
+    let (idx, left) = cands
+        .iter()
+        .filter_map(|&i| {
+            let s = g.get(i)?;
+            let left = (s.end + 1).saturating_sub(s.pos);
+            // Only a part whose answer is flowing in this run: one not yet answered may still get a page or a
+            // refusal, and its saved layout must stay as it was; a fresh part isn't cut before its speed is known.
+            let flowing = speed.get(i).is_some_and(|s| *s > 0.0);
+            (flowing && left >= STEAL_MARGIN + STEAL_MIN_PART).then_some((i, left))
+        })
+        // Most time left at its own speed.
+        .max_by(|a, b| {
+            let t = |(i, l): &(usize, u64)| *l as f64 / speed.get(*i).copied().unwrap_or(1.0).max(1.0);
+            t(a).total_cmp(&t(b))
+        })?;
+    let own = speed.get(idx).copied().unwrap_or(0.0);
+    let keep_share = if own > 0.0 && avg > 0.0 { own / (own + avg) } else { 0.5 };
+    let keep = ((left as f64 * keep_share) as u64).clamp(STEAL_MARGIN, left - STEAL_MIN_PART);
+    let s = g[idx].clone();
+    let cut = s.pos + keep;
+    g[idx].end = cut - 1;
+    g.push(Segment { start: cut, end: s.end, pos: cut });
+    Some(g.len() - 1)
+}
+
 pub(super) enum Parts {
     Single,
     /// `fresh`: the part file has to be created and pre-allocated; otherwise it holds the saved offsets' bytes.
@@ -620,6 +667,18 @@ impl Downloads {
                 };
                 if ready {
                     resume_at = None;
+                    // Nothing waits but a connection is free: it takes the far end of the part that would finish last,
+                    // so one slow connection no longer holds up the whole file. Not after a refusal (the server limits
+                    // connections) and not with Boost's mobile lane, which balances the end of the file with its own
+                    // tail rule.
+                    if waiting.is_empty() && !refused_once && mobile.is_none() {
+                        for _ in wifi_n..max_live {
+                            match steal(&shared, &running, &stopped, &part_speed) {
+                                Some(new_idx) => waiting.push_back(new_idx),
+                                None => break,
+                            }
+                        }
+                    }
                     // One in, one out: a free slot goes to the next waiting segment, lowest index first.
                     while wifi_n < max_live {
                         let Some(idx) = waiting.pop_front() else { break };
@@ -795,21 +854,21 @@ impl Downloads {
                             last_flush = Instant::now();
                             self.flush_parts(id, &shared, &mut side, &side_path);
                         }
-                        if mobile.is_some() {
-                            // Each part's own speed, from how far its written position moved.
-                            let layout = shared.snapshot();
-                            let secs = last_speed.elapsed().as_secs_f64().max(0.001);
-                            last_speed = Instant::now();
-                            for (i, s) in layout.iter().enumerate() {
-                                if i >= part_pos.len() {
-                                    part_pos.push(s.pos);
-                                    part_speed.push(0.0);
-                                    continue;
-                                }
-                                let moved = s.pos.saturating_sub(part_pos[i]) as f64 / secs;
-                                part_speed[i] = part_speed[i] * 0.6 + moved * 0.4;
-                                part_pos[i] = s.pos;
+                        // Each part's own speed, from how far its written position moved (work stealing, tail rule).
+                        let layout = shared.snapshot();
+                        let secs = last_speed.elapsed().as_secs_f64().max(0.001);
+                        last_speed = Instant::now();
+                        for (i, s) in layout.iter().enumerate() {
+                            if i >= part_pos.len() {
+                                part_pos.push(s.pos);
+                                part_speed.push(0.0);
+                                continue;
                             }
+                            let moved = s.pos.saturating_sub(part_pos[i]) as f64 / secs;
+                            part_speed[i] = part_speed[i] * 0.6 + moved * 0.4;
+                            part_pos[i] = s.pos;
+                        }
+                        if mobile.is_some() {
                             // Boost switched off while mobile parts run: they stop, and their parts go back to Wi-Fi.
                             if !boost::enabled() {
                                 for r in running.values().filter(|r| r.mobile) {
@@ -1162,10 +1221,30 @@ impl Downloads {
                         continue;
                     }
                 };
+                // The coordinator may have given the far end of this range to a free connection (work stealing): stop
+                // at the part's end as it is now, dropping the rest of this answer.
+                let live_end = shared.segs.lock()[idx].end;
+                let mut chunk = chunk;
+                let mut cut_short = false;
+                if live_end < end {
+                    let room = live_end.saturating_add(1).saturating_sub(wb.received());
+                    if (chunk.len() as u64) >= room {
+                        chunk = chunk.slice(..room as usize);
+                        cut_short = true;
+                    }
+                }
                 let len = chunk.len() as u64;
                 // More than the range asked for: not the server we probed. The held bytes are dropped.
                 if wb.received().saturating_add(len) > end.saturating_add(1) {
                     return if mobile { SegEnd::MobileRefused } else { SegEnd::Fallback };
+                }
+                if len == 0 && cut_short {
+                    let stored = wb.flush(&mut write);
+                    publish(shared, idx, &wb, &mut pos, mobile);
+                    return match stored {
+                        Ok(()) => SegEnd::Done,
+                        Err(e) => SegEnd::Fatal(io_event(&e, attempts)),
+                    };
                 }
                 self.throttle_global(shared, chunk.len()).await;
                 let now = Instant::now();
@@ -1185,11 +1264,15 @@ impl Downloads {
                 shared.bytes.fetch_add(len, Ordering::Relaxed);
                 attempts = 0;
                 self.pace_parts(shared, len).await;
+                if cut_short {
+                    break;
+                }
             }
-            // The connection ended or broke: write what is held (a failure only means those bytes are asked for again).
+            // The connection ended or broke (or the part was cut short): write what is held (a failure only means those
+            // bytes are asked for again).
             let _ = wb.flush(&mut write);
             publish(shared, idx, &wb, &mut pos, mobile);
-            if pos > end {
+            if pos > end || pos > shared.segs.lock()[idx].end {
                 return SegEnd::Done;
             }
             // The connection broke or ended early: a mobile part goes back to the queue, any other asks again for what
@@ -1253,6 +1336,36 @@ mod tests {
     use super::super::{DlRecord, Live};
 
     // ---- pure ----
+
+    #[test]
+    fn a_free_connection_takes_the_far_end_of_the_part_that_would_finish_last() {
+        const M: u64 = 1024 * 1024;
+        // Part 0 is done; part 1 is fast with 20 MiB left; part 2 is slow (a fifth of the speed) with 16 MiB left.
+        let mut g = vec![
+            Segment { start: 0, end: 10 * M - 1, pos: 10 * M },
+            Segment { start: 10 * M, end: 40 * M - 1, pos: 20 * M },
+            Segment { start: 40 * M, end: 60 * M - 1, pos: 44 * M },
+        ];
+        let speed = [0.0, 10.0 * M as f64, 2.0 * M as f64];
+        let new = steal_from(&mut g, &[1, 2], &speed).expect("a cut");
+        assert_eq!(new, 3);
+        // The slow part keeps its share of the time: 2/(2+6) of 16 MiB (6 MiB/s is the running parts' average).
+        assert_eq!(g[2].end + 1 - g[2].pos, 4 * M);
+        assert_eq!((g[3].start, g[3].end, g[3].pos), (48 * M, 60 * M - 1, 48 * M));
+        assert!(valid_layout(&g, 60 * M), "still tiles the file");
+    }
+
+    #[test]
+    fn no_cut_of_a_part_not_yet_flowing_or_too_small() {
+        const M: u64 = 1024 * 1024;
+        let mut g = vec![Segment { start: 0, end: 20 * M - 1, pos: 0 }, Segment { start: 20 * M, end: 21 * M, pos: 20 * M }];
+        // Part 0 has no speed yet (not answered in this run); part 1 has too little left to share.
+        assert_eq!(steal_from(&mut g, &[0, 1], &[0.0, M as f64]), None);
+        assert_eq!(g.len(), 2);
+        // Flowing: part 0 is cut in two (no other speed to compare with), keeping at least the in-flight margin.
+        assert_eq!(steal_from(&mut g, &[0], &[M as f64]), Some(2));
+        assert_eq!(g[0].end + 1, 10 * M);
+    }
 
     fn facts<'a>(v: Option<&'a str>) -> SplitFacts<'a> {
         SplitFacts { requested: 4, size: Some(MIN_SPLIT_BYTES), validator: v, resumable: true, probe_ok: true, split_off: false }

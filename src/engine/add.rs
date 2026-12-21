@@ -579,7 +579,10 @@ impl MaglevEngine {
         options_json: &str,
     ) -> Result<AddResult, EngineError> {
         crate::debrid::host::refuse_if_debrid_owns(&self.debrid, source)?;
-        self.add_torrent_with(source, options_json, true)
+        let r = self.add_torrent_with(source, options_json, true);
+        // The tick pass starts queued torrents: run it now rather than at the next second.
+        self.tick_wake.notify_one();
+        r
     }
 
     /// The add itself, without the debrid check: "Download with Maglev instead" hands a job's own torrent over while

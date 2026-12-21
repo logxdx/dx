@@ -147,7 +147,7 @@ NETWORK
   -r, --limit-rate, --max-download-limit RATE   e.g. 500K, 4M (bytes/s)
 
 SPEED
-  -x N, --max-connection-per-server N, -s, --split, --segments N   Connections per file link
+  -x N, --max-connection-per-server N, -s, --split, --segments N   Connections per file link (default 8)
   -N, --concurrent-fragments N   Stream segments in flight
   --jobs, --max-concurrent-downloads N   Downloads at once (default 5)
 

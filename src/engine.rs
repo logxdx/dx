@@ -512,6 +512,8 @@ pub struct MaglevEngine {
     peer_cache: Mutex<HashMap<String, (u64, u64, Instant)>>,
     pending_tasks: Mutex<HashMap<String, JoinHandle<()>>>,
     tick_task: Mutex<Option<JoinHandle<()>>>,
+    /// Runs the next tick pass now instead of at the next second (an add starts its torrent at once).
+    tick_wake: Arc<tokio::sync::Notify>,
     shutting_down: AtomicBool,
     config_warning: Mutex<Option<String>>,
     last_seed_tick: Mutex<Instant>,
@@ -1015,8 +1017,11 @@ impl MaglevEngine {
         }
         let network_off = NETWORK_OFF.load(Ordering::SeqCst);
 
+        // One worker per core, 2 to 8 (the phone app used 2 to spare the battery): hashing torrent pieces and many
+        // connections at once keep more than two busy on a desktop.
+        let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(2, 8);
         let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(workers)
             .thread_name("maglev-rt")
             .enable_all()
             .build()
@@ -1132,6 +1137,7 @@ impl MaglevEngine {
             peer_cache: Mutex::new(HashMap::new()),
             pending_tasks: Mutex::new(HashMap::new()),
             tick_task: Mutex::new(None),
+            tick_wake: Arc::new(tokio::sync::Notify::new()),
             shutting_down: AtomicBool::new(false),
             config_warning: Mutex::new(config_warning),
             last_seed_tick: Mutex::new(Instant::now()),

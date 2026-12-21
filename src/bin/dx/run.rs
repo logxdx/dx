@@ -91,9 +91,10 @@ fn link_options(o: &Opts, folder: &Path, name: &Option<String>, headers: &BTreeM
     if let Some(n) = name {
         opts["name"] = json!(n);
     }
-    if let Some(s) = o.segments {
-        opts["segments"] = json!(s.clamp(1, 32));
-    }
+    // 8 connections unless told otherwise (the engine alone would use 1): with work stealing a file finishes at the
+    // speed of the fast connections. Files under 8 MiB, servers without ranges and servers that refuse extra
+    // connections still get fewer.
+    opts["segments"] = json!(o.segments.unwrap_or(8).clamp(1, 32));
     if let Some(b) = o.limit_bps {
         opts["down_limit_bps"] = json!(b);
     }

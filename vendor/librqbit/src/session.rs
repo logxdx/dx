@@ -1186,14 +1186,18 @@ impl Session {
             .values()
             .cloned()
             .collect::<Vec<_>>();
+        let had_torrents = !torrents.is_empty();
         for torrent in torrents {
             if let Err(e) = torrent.pause() {
                 debug!("error pausing torrent: {e:#}");
             }
         }
         self.cancellation_token.cancel();
-        // this sucks, but hopefully will be enough
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        // Paused torrents have stopped their piece work; a short grace lets cancelled tasks finish their last write.
+        // With no torrent there is nothing to wait for (dx: a plain file download no longer ends with a 1 s pause).
+        if had_torrents {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
     }
 
     /// Run a callback given the currently managed torrents.

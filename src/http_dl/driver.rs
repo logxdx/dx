@@ -66,7 +66,12 @@ pub const TARGET_UNKNOWN: i64 = -2;
 /// How long one wait for the next chunk lasts before the stall rule looks at the clock again.
 const STALL_TICK: Duration = Duration::from_secs(5);
 const STORE_FILE: &str = "maglev-downloads.json";
-const SIDECAR_FLUSH: Duration = Duration::from_secs(2);
+/// How often the progress record is made durable (the part file synced, then its sidecar saved). Each sync waits
+/// for every byte written since the last one, which on a slow drive stalls the transfer for a moment, so it is
+/// rare: a crash costs at most this much re-downloading (aria2c saves every 60 s). Pause and stop flush at once.
+const SIDECAR_FLUSH: Duration = Duration::from_secs(15);
+/// How often a download of unknown size checks the free space.
+const SPACE_CHECK: Duration = Duration::from_secs(2);
 const REPORT_EVERY: Duration = Duration::from_millis(250);
 const USER_AGENT_DEFAULT: &str = "Maglev";
 const WHOLE_FILE_NOTICE: &str = "Server sent the whole file again; starting over.";

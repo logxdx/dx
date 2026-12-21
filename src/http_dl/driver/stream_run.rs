@@ -1274,7 +1274,7 @@ impl Downloads {
                 return TrackEnd::Stalled;
             }
             // The final size is unknown: stop when the free space drops below the reserve.
-            if last_space.elapsed() >= SIDECAR_FLUSH {
+            if last_space.elapsed() >= SPACE_CHECK {
                 last_space = Instant::now();
                 let free = tokio::task::block_in_place(|| free_space(c.folder));
                 if !fits(None, 0, free) {

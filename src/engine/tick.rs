@@ -41,12 +41,17 @@ impl MaglevEngine {
     pub(super) fn start_tick_loop(self: &Arc<Self>) {
         let me = self.clone();
         let handle = self.handle.clone();
+        let wake = self.tick_wake.clone();
         let jh = self.handle.spawn(async move {
             let mut iv = tokio::time::interval(Duration::from_secs(1));
             iv.set_missed_tick_behavior(MissedTickBehavior::Skip);
             let mut passes: u64 = 0;
             loop {
-                iv.tick().await;
+                // Every second, or at once when an add asks for it.
+                tokio::select! {
+                    _ = iv.tick() => {}
+                    _ = wake.notified() => {}
+                }
                 passes += 1;
                 let e = me.clone();
                 // Awaited, so a slow pass delays the next one (missed seconds are skipped) and passes never pile up.

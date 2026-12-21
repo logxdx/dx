@@ -918,7 +918,7 @@ impl Downloads {
             }
 
             // Unknown size: stop with Storage full when the free space drops below the reserve.
-            if total.is_none() && last_space.elapsed() >= SIDECAR_FLUSH {
+            if total.is_none() && last_space.elapsed() >= SPACE_CHECK {
                 last_space = Instant::now();
                 let free = tokio::task::block_in_place(|| free_space(&folder));
                 if !fits(None, 0, free) {
