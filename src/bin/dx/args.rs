@@ -108,6 +108,7 @@ USAGE
   dx info  <link> [options]       What a link holds: torrent files, stream qualities, a site's formats
   dx serve [--rpc-listen-port N]  aria2-compatible JSON-RPC server (aria2.addUri, tellStatus, ...)
   dx mux <video> <audio> <out>    Join a video and an audio file without re-encoding (mp4 or webm)
+  dx mux <in.ts> <out.mp4>        Rewrap an MPEG-TS stream (H.264 + AAC) into MP4 without re-encoding
   dx extractors | version
 
 LINKS
@@ -321,8 +322,8 @@ pub fn parse_args(args: &[String]) -> Result<Opts, String> {
     if o.cmd == "info" && o.inputs.len() > 1 {
         return Err("`dx info` takes one link".into());
     }
-    if o.cmd == "mux" && o.inputs.len() != 3 {
-        return Err("`dx mux` takes a video file, an audio file and the output file".into());
+    if o.cmd == "mux" && !(2..=3).contains(&o.inputs.len()) {
+        return Err("`dx mux` takes a video file, an audio file and the output file (or one .ts file and the output)".into());
     }
     Ok(o)
 }

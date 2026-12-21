@@ -3,6 +3,7 @@
 
 pub mod mkv;
 pub mod mp4;
+pub mod ts;
 
 use std::path::Path;
 
@@ -25,8 +26,11 @@ pub fn join_av(video: &Path, audio: &Path, out: &Path) -> Result<(), String> {
     ))
 }
 
-/// Rewraps a single MPEG-TS stream into an MP4 at `out`. Not done in Rust yet: the caller falls back to ffmpeg, or the
-/// engine keeps the stream as a `.ts` file, which every player reads.
-pub fn remux_single(_input: &Path, _out: &Path) -> Result<(), String> {
-    Err("the Rust muxer doesn't rewrap MPEG-TS yet".into())
+/// Rewraps a single MPEG-TS stream (H.264 and/or AAC) into an MP4 at `out`, without re-encoding. Other codecs give
+/// an error: the caller falls back to ffmpeg, or keeps the stream as a `.ts` file, which every player reads.
+pub fn remux_single(input: &Path, out: &Path) -> Result<(), String> {
+    if !ts::is_ts(input) {
+        return Err(format!("{} is not an MPEG-TS file", input.display()));
+    }
+    ts::remux(input, out)
 }

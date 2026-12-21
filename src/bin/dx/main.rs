@@ -194,10 +194,12 @@ fn run(o: Opts) -> Outcome {
         "mux" => {
             let p = |i: usize| PathBuf::from(&o.inputs[i].link);
             let started = std::time::Instant::now();
-            match dx_core::mux::join_av(&p(0), &p(1), &p(2)) {
+            let last = o.inputs.len() - 1;
+            let done = if last == 1 { dx_core::mux::remux_single(&p(0), &p(1)) } else { dx_core::mux::join_av(&p(0), &p(1), &p(2)) };
+            match done {
                 Ok(()) => Outcome::ok(json!({
-                    "files": [p(2).to_string_lossy()],
-                    "bytes": std::fs::metadata(p(2)).map(|m| m.len()).ok(),
+                    "files": [p(last).to_string_lossy()],
+                    "bytes": std::fs::metadata(p(last)).map(|m| m.len()).ok(),
                     "secs": started.elapsed().as_secs_f64(),
                 })),
                 Err(e) => Outcome::fail(1, "MUX_FAILED", e),
