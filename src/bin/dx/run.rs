@@ -650,6 +650,37 @@ impl Runner {
         Ok(out)
     }
 
+    /// Follows a download the engine already has (restored from an earlier `dx serve`).
+    pub fn adopt(&mut self, id: &str, torrent: bool, input: &str, folder: PathBuf) {
+        let spec = if torrent {
+            JobSpec::Torrent { source: input.to_string(), folder, files: None }
+        } else {
+            JobSpec::Link {
+                url: input.to_string(),
+                folder,
+                name: None,
+                headers: BTreeMap::new(),
+                stream: None,
+                parts: None,
+                mirrors: Vec::new(),
+                checksum: None,
+                kind: Kind::File,
+            }
+        };
+        self.active.push(Tracked {
+            id: id.to_string(),
+            spec,
+            extra: Extra::new(),
+            input: input.to_string(),
+            resumed: true,
+            retried: false,
+            mirror: 0,
+            muxing: false,
+            added: Instant::now(),
+            last: None,
+        });
+    }
+
     /// Marks a job as one the runner must not resume on its own (paused on request).
     pub fn hold(&mut self, id: &str) {
         if let Some(t) = self.active.iter_mut().find(|t| t.id == id) {

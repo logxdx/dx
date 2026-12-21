@@ -10,6 +10,7 @@ mod args;
 mod metalink;
 mod mux;
 mod run;
+mod serve;
 mod site;
 
 use args::{guess_kind, Input, Kind, Opts, USAGE};
@@ -203,6 +204,7 @@ fn run(o: Opts) -> Outcome {
             }
         }
         "info" => info(&o),
+        "serve" => serve::run(&o),
         _ => get(&o),
     }
 }
@@ -503,6 +505,9 @@ fn file_job(ctx: &Ctx, input: Input, folder: PathBuf) -> Produced {
     for (k, v) in &o.headers {
         headers.insert(k.clone(), v.clone());
     }
+    // A request with no user agent is refused by many servers; a tool's own name (as aria2c and curl send theirs)
+    // also gets file hosts' direct download instead of their browser page.
+    headers.entry("User-Agent".into()).or_insert_with(|| format!("dx/{}", env!("CARGO_PKG_VERSION")));
     let name = input.out.clone().or_else(|| if o.inputs.len() == 1 { output_name(o) } else { None });
     Produced::Job {
         spec: JobSpec::Link {
