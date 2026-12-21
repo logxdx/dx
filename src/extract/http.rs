@@ -140,6 +140,37 @@ impl Http {
         Ok((final_url, body))
     }
 
+    /// GET a page and the `name=value` pairs its `Set-Cookie` headers gave (some sites sign media links to them).
+    pub async fn get_with_cookies(&self, url: &str, headers: &[(&str, &str)]) -> Result<(String, String, Vec<String>)> {
+        let r = self.send(self.client.get(url).headers(self.headers_for(url, headers)), url).await?;
+        let final_url = r.url().to_string();
+        let cookies = r
+            .headers()
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .filter_map(|v| v.split(';').next())
+            .map(|s| s.trim().to_string())
+            .filter(|s| s.contains('='))
+            .collect();
+        let body = r.text().await.map_err(|e| ExtractError::new("NETWORK", short_err(&e)))?;
+        Ok((final_url, body, cookies))
+    }
+
+    /// POST with an empty body (token endpoints), answer read as JSON.
+    pub async fn post_empty(&self, url: &str, headers: &[(&str, &str)]) -> Result<Value> {
+        let r = self.send(self.client.post(url).headers(self.headers_for(url, headers)).body(""), url).await?;
+        let text = r.text().await.map_err(|e| ExtractError::new("NETWORK", short_err(&e)))?;
+        serde_json::from_str(&text).map_err(|e| ExtractError::parse(format!("{url}: not JSON ({e})")))
+    }
+
+    /// POST a raw body (GraphQL endpoints that want their own content type).
+    pub async fn post_raw(&self, url: &str, body: String, headers: &[(&str, &str)]) -> Result<Value> {
+        let r = self.send(self.client.post(url).headers(self.headers_for(url, headers)).body(body), url).await?;
+        let text = r.text().await.map_err(|e| ExtractError::new("NETWORK", short_err(&e)))?;
+        serde_json::from_str(&text).map_err(|e| ExtractError::parse(format!("{url}: not JSON ({e})")))
+    }
+
     pub async fn get_json(&self, url: &str, headers: &[(&str, &str)]) -> Result<Value> {
         let (_, body) = self.get_text(url, headers).await?;
         serde_json::from_str(&body).map_err(|e| ExtractError::parse(format!("{url}: not JSON ({e})")))

@@ -87,6 +87,8 @@ fn format_value(v: &Value, flags: &str, conv: &str) -> String {
             Value::String(s) => s.clone(),
             // 635.0 reads 635, as yt-dlp's integer fields do.
             Value::Number(n) if n.as_f64().is_some_and(|f| f.fract() == 0.0 && f.abs() < 1e15) => format!("{}", n.as_f64().unwrap_or(0.0) as i64),
+            // Sums of segment lengths come out as 29.733999999999998; to the millisecond is what was meant.
+            Value::Number(n) if n.is_f64() => format!("{}", (n.as_f64().unwrap_or(0.0) * 1000.0).round() / 1000.0),
             other => other.to_string(),
         },
     };

@@ -383,10 +383,87 @@ pub fn sanitize_filename(s: &str) -> String {
     out
 }
 
+/// Percent-encodes `s` for a query string value.
+pub fn enc(s: &str) -> String {
+    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+
+/// `//host/x` as `https://host/x`; other links unchanged.
+pub fn abs_url(u: &str) -> String {
+    if u.starts_with("//") {
+        format!("https:{u}")
+    } else {
+        u.to_string()
+    }
+}
+
+/// The path segments of `url` (empty ones dropped).
+pub fn path_parts(url: &str) -> Vec<String> {
+    url::Url::parse(url)
+        .ok()
+        .map(|u| u.path().split('/').filter(|s| !s.is_empty()).map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+/// The first line of a post's text, cut to `max` characters, as a title.
+pub fn title_from_text(text: &str, max: usize) -> Option<String> {
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let mut t: String = line.chars().take(max).collect();
+    if line.chars().count() > max {
+        t.push('…');
+    }
+    Some(t)
+}
+
+/// Seconds since 1970 of an RFC 3339 / ISO 8601 time (`2024-09-04T17:00:00.000Z`, `...+02:00`, `2024-09-04`).
+pub fn unix_from_iso(s: &str) -> Option<i64> {
+    let s = s.trim();
+    let (date, rest) = s.split_at(s.find(['T', ' ']).unwrap_or(s.len()));
+    let mut d = date.split('-').map(|x| x.parse::<i64>().ok());
+    let (y, m, day) = (d.next()??, d.next()??, d.next()??);
+    let rest = rest.get(1..).unwrap_or("");
+    let time: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == ':').collect();
+    let mut t = time.split(':').map(|x| x.parse::<i64>().unwrap_or(0));
+    let (hh, mm, ss) = (t.next().unwrap_or(0), t.next().unwrap_or(0), t.next().unwrap_or(0));
+    let tail = rest[time.len()..].trim_start_matches(|c: char| c == '.' || c.is_ascii_digit());
+    let offset = match tail.chars().next() {
+        Some(sign @ ('+' | '-')) => {
+            let mut o = tail[1..].split(':').map(|x| x.parse::<i64>().unwrap_or(0));
+            let secs = o.next().unwrap_or(0) * 3600 + o.next().unwrap_or(0) * 60;
+            if sign == '+' {
+                secs
+            } else {
+                -secs
+            }
+        }
+        _ => 0,
+    };
+    // Days from the civil date (Howard Hinnant's algorithm).
+    let y2 = if m <= 2 { y - 1 } else { y };
+    let era = if y2 >= 0 { y2 } else { y2 - 399 } / 400;
+    let yoe = y2 - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some(days * 86400 + hh * 3600 + mm * 60 + ss - offset)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn iso_times_and_small_helpers() {
+        assert_eq!(unix_from_iso("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(unix_from_iso("2024-09-04T17:00:00.000Z"), Some(1725469200));
+        assert_eq!(unix_from_iso("2024-09-04T19:00:00+02:00"), Some(1725469200));
+        assert_eq!(unix_from_iso("2000-03-01"), Some(951868800));
+        assert_eq!(abs_url("//a.b/c"), "https://a.b/c");
+        assert_eq!(path_parts("https://x.y/a//b/?q"), vec!["a", "b"]);
+        assert_eq!(title_from_text("\n hello world \nmore", 5).as_deref(), Some("hello…"));
+        assert_eq!(enc("a b&c"), "a+b%26c");
+    }
 
     #[test]
     fn meta_and_title() {

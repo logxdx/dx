@@ -122,7 +122,7 @@ struct Input {
     trak: Vec<u8>,
     trex: Option<Vec<u8>>,
     timescale: u32,
-    old_id: u32,
+
     /// (moof offset, chunk length up to the next moof, decode time, fragment duration).
     chunks: Vec<(u64, u64, u64, u64)>,
 }
@@ -196,7 +196,7 @@ fn parse_input(path: &Path, want: &[u8; 4]) -> Res<Input> {
         trak: moov[trak.start..trak.start + trak.size].to_vec(),
         trex,
         timescale: timescale.max(1),
-        old_id,
+
         chunks,
     })
 }

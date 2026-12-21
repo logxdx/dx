@@ -100,6 +100,9 @@ fn link_options(o: &Opts, folder: &Path, name: &Option<String>, headers: &BTreeM
     if let Some(h) = engine_headers(headers) {
         opts["headers"] = h;
     }
+    // A command-line downloader fetches from the local network and this machine too (a NAS, a dev server), as
+    // curl and aria2c do; the app asks first, the user of a command line already has.
+    opts["allow_lan"] = json!(true);
     if let Some(s) = stream {
         opts["stream"] = s.clone();
     }

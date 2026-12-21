@@ -77,6 +77,29 @@ pub struct Format {
 }
 
 impl Format {
+    /// An HLS master or media playlist (expanded into its variants before selection).
+    pub fn hls(id: &str, url: &str) -> Self {
+        Format { format_id: id.into(), url: url.into(), ext: "mp4".into(), protocol: Protocol::M3u8, ..Default::default() }
+    }
+    /// A DASH manifest (expanded into its variants before selection).
+    pub fn dash(id: &str, url: &str) -> Self {
+        Format { format_id: id.into(), url: url.into(), ext: "mp4".into(), protocol: Protocol::Dash, ..Default::default() }
+    }
+    /// A plain file over HTTP(S).
+    pub fn http(id: &str, url: &str, ext: &str) -> Self {
+        Format { format_id: id.into(), url: url.into(), ext: ext.into(), protocol: Protocol::Https, ..Default::default() }
+    }
+    /// The same format, audio only.
+    pub fn audio_only(mut self, acodec: &str) -> Self {
+        self.vcodec = Some("none".into());
+        self.acodec = Some(acodec.into());
+        self
+    }
+    /// A header every request for this format must carry (Referer, Cookie).
+    pub fn header(mut self, k: &str, v: &str) -> Self {
+        self.http_headers.insert(k.into(), v.into());
+        self
+    }
     pub fn has_video(&self) -> bool {
         self.vcodec.as_deref() != Some("none")
     }

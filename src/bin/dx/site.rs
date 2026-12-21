@@ -22,9 +22,9 @@ pub fn headers_for(http: &Http, o: &Opts, media: &Media, f: &Format) -> BTreeMap
     if let Some(r) = &o.referer {
         h.insert("Referer".into(), r.clone());
     }
-    if let Some(ua) = &o.user_agent {
-        h.entry("User-Agent".into()).or_insert(ua.clone());
-    }
+    // The extractor's user agent (a browser's, or `--user-agent`), unless the site wants its own: many media CDNs
+    // (Bilibili's, for one) refuse a request with no user agent, which is what the engine sends otherwise.
+    h.entry("User-Agent".into()).or_insert_with(|| o.user_agent.clone().unwrap_or_else(|| http.user_agent.clone()));
     for (k, v) in &o.headers {
         h.insert(k.clone(), v.clone());
     }
@@ -59,7 +59,17 @@ pub fn expand_streams(engine: &Arc<MaglevEngine>, http: &Http, o: &Opts, media: 
             .and_then(|t| t["id"].as_str().map(str::to_string));
         let prefix = if f.protocol == Protocol::M3u8 { "hls" } else { "dash" };
         let kind = p["kind"].as_str().unwrap_or(prefix).to_string();
-        for v in p["variants"].as_array().into_iter().flatten() {
+        let variants = p["variants"].as_array().cloned().unwrap_or_default();
+        // A manifest the extractor already described as one audio stream (SoundCloud's HLS MP3/AAC/Opus) keeps its
+        // id, extension and codec: the playlist alone doesn't say it is audio.
+        if f.is_audio_only() && variants.len() <= 1 {
+            let mut a = f.clone();
+            a.variant_id = Some(variants.first().and_then(|v| v["id"].as_str()).unwrap_or("v0").to_string());
+            a.filesize_approx = variants.first().and_then(|v| v["est_bytes"].as_u64());
+            out.push(a);
+            continue;
+        }
+        for v in &variants {
             let id = v["id"].as_str().unwrap_or("v0").to_string();
             let (vcodec, mut acodec) = v["codecs"].as_str().map(split_codecs).unwrap_or((None, None));
             let audio = v["audio"].as_str().unwrap_or("muxed");
@@ -128,6 +138,16 @@ fn same_family(a: &str, b: &str) -> bool {
 pub fn choose(o: &Opts, media: &Media) -> Result<Pick, String> {
     let spec = format_spec(o);
     let pick = select::select(&media.formats, &spec, true)?;
+    // The default `bv*+ba` may pick a video that already carries sound (an HLS variant with its audio muxed in, as
+    // on Twitch); joining a second audio track to it only doubles the sound, so that video is taken alone.
+    if o.format.is_none() {
+        if let Pick::Merge { video, .. } = pick {
+            let v = &media.formats[video];
+            if v.acodec.as_deref().is_some_and(|a| a != "none") && v.audio_id.is_none() {
+                return Ok(Pick::One(video));
+            }
+        }
+    }
     if o.format.is_none() && o.merge_format.as_deref().map_or(true, |m| m != "mkv") {
         if let Pick::Merge { video, audio } = pick {
             let vext = &media.formats[video].ext;
@@ -195,8 +215,8 @@ pub fn pick_ext(o: &Opts, media: &Media, pick: &Pick) -> String {
         Pick::One(i) => {
             let f = &media.formats[*i];
             if f.protocol != Protocol::Https {
-                // A stream saved by the engine: MP4 when rewrapped, else the TS it is.
-                "mp4".into()
+                // A stream saved by the engine and rewrapped into MP4; a sound-only one is an M4A.
+                if f.is_audio_only() { "m4a".into() } else { "mp4".into() }
             } else {
                 f.ext.clone()
             }
@@ -327,6 +347,33 @@ pub fn write_extras(rt: &tokio::runtime::Runtime, http: &Http, o: &Opts, media: 
 }
 
 /// The engine job for one picked media item, with the fields its result reports.
+/// The size of a file from a one-byte ranged request (`Content-Range: bytes 0-0/<total>`). Some CDNs refuse HEAD and
+/// whole-file GETs alike, so this is the one question every server that serves ranges answers.
+async fn ranged_size(http: &Http, url: &str, headers: &BTreeMap<String, String>) -> Option<u64> {
+    let mut req = http.client().get(url).header("Range", "bytes=0-0").header("Accept-Encoding", "identity");
+    for (k, v) in headers {
+        req = req.header(k.as_str(), v.as_str());
+    }
+    let resp = req.send().await.ok()?;
+    let cr = resp.headers().get("content-range")?.to_str().ok()?.to_string();
+    cr.rsplit('/').next()?.trim().parse().ok()
+}
+
+/// Fills in the sizes of the two files of a joined pick. The engine fetches a part of unknown size in one open
+/// request, which some CDNs (Bilibili's) refuse; with the size it asks for bounded chunks, as for YouTube.
+pub fn fill_part_sizes(rt: &tokio::runtime::Runtime, http: &Http, o: &Opts, media: &mut Media, pick: &Pick) {
+    let Pick::Merge { video, audio } = *pick else { return };
+    for i in [video, audio] {
+        let f = &media.formats[i];
+        if f.filesize.is_some() || f.protocol != Protocol::Https {
+            continue;
+        }
+        let headers = headers_for(http, o, media, f);
+        let size = rt.block_on(ranged_size(http, &f.url, &headers));
+        media.formats[i].filesize = size;
+    }
+}
+
 pub fn job_for(http: &Http, o: &Opts, media: &Media, pick: &Pick, folder: PathBuf, name: String) -> JobSpec {
     let (url, headers, stream, parts) = match pick {
         Pick::One(i) => {

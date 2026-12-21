@@ -993,6 +993,13 @@ fn host_of(url: &str) -> String {
 fn chunk_span(url: &str) -> Option<u64> {
     let u = reqwest::Url::parse(url).ok()?;
     let host = u.host_str()?.to_ascii_lowercase();
+    // Bilibili's video CDNs answer only bounded ranges: `bytes=0-` and a plain GET get 403.
+    let bili = host.ends_with(".bilivideo.com")
+        || host.ends_with(".bilivideo.cn")
+        || (host.starts_with("upos-") && (host.ends_with(".akamaized.net") || host.ends_with(".bilivideo.com")));
+    if bili && u.path().ends_with(".m4s") {
+        return Some(PART_CHUNK);
+    }
     if !(host == "googlevideo.com" || host.ends_with(".googlevideo.com")) || u.path() != "/videoplayback" {
         return None;
     }

@@ -569,6 +569,7 @@ fn media_job(ctx: &mut Ctx, engine: &Arc<MaglevEngine>, mut media: Media, input:
         }
         return Produced::Done(v);
     }
+    site::fill_part_sizes(&ctx.rt, &ctx.http, o, &mut media, &pick);
     let spec = site::job_for(&ctx.http, o, &media, &pick, folder, name);
     Produced::Job { spec, extra, input: input.to_string() }
 }

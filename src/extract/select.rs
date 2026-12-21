@@ -291,6 +291,18 @@ fn pick_one(formats: &[Format], item: &str) -> Result<Option<usize>, String> {
     if cands.is_empty() && (name_l == "ba" || name_l == "bestaudio") {
         cands = (0..formats.len()).filter(|&i| formats[i].has_audio() && ok(&formats[i])).collect();
     }
+    // `best`/`worst` on a site whose formats are all audio-only (or all video-only) picks among them, like yt-dlp's
+    // "incomplete formats" case: a music site's best is its best audio.
+    if cands.is_empty() && matches!(name_l.as_str(), "" | "b" | "best" | "w" | "worst") {
+        let all: Vec<usize> = (0..formats.len()).filter(|&i| ok(&formats[i])).collect();
+        let incomplete = all.iter().all(|&i| formats[i].is_audio_only()) || all.iter().all(|&i| formats[i].is_video_only());
+        if incomplete {
+            let audio = all.first().is_some_and(|&i| formats[i].is_audio_only());
+            cands = all;
+            cands.sort_by(|&x, &y| compare(&formats[x], &formats[y], audio));
+            return Ok(if best { cands.last().copied() } else { cands.first().copied() });
+        }
+    }
     cands.sort_by(|&x, &y| compare(&formats[x], &formats[y], audio_first));
     Ok(if best { cands.last().copied() } else { cands.first().copied() })
 }
@@ -320,6 +332,13 @@ mod tests {
             f("140", "m4a", "none", "mp4a.40.2", 0, 128.0),
             f("251", "webm", "none", "opus", 0, 130.0),
         ]
+    }
+
+    #[test]
+    fn best_on_an_audio_only_site_is_the_best_audio() {
+        let fs = vec![f("mp3-128", "mp3", "none", "mp3", 0, 128.0), f("mp3-v0", "mp3", "none", "mp3", 0, 245.0)];
+        assert_eq!(select(&fs, "bv*+ba/b", true).unwrap(), Pick::One(1));
+        assert_eq!(select(&fs, "w", true).unwrap(), Pick::One(0));
     }
 
     #[test]

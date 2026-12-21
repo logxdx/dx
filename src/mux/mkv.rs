@@ -136,7 +136,7 @@ fn el_uint(id: u32, n: u64) -> Vec<u8> {
 struct Input {
     file: File,
     track: Vec<u8>,
-    old_number: u64,
+
     scale: u64,
     duration: f64,
     doc_type: String,
@@ -186,7 +186,7 @@ fn parse_input(path: &Path, want_type: u64) -> Res<Input> {
     let mut scale = 1_000_000u64;
     let mut duration = 0.0;
     let mut track = None;
-    let mut old_number = 1;
+
     let mut clusters = Vec::new();
     while pos < seg_end {
         let (id, hl, size) = header_at(&mut file, pos, len)?;
@@ -215,11 +215,6 @@ fn parse_input(path: &Path, want_type: u64) -> Res<Input> {
                     })
                     .or_else(|| entries.iter().find(|e| e.id == TRACK_ENTRY))
                     .ok_or("no track entry")?;
-                for k in elements(&b, pick.data, pick.end)? {
-                    if k.id == TRACK_NUMBER {
-                        old_number = read_uint(&b, &k);
-                    }
-                }
                 track = Some(b[pick.data..pick.end].to_vec());
             }
             CLUSTER => {
@@ -240,7 +235,7 @@ fn parse_input(path: &Path, want_type: u64) -> Res<Input> {
         }
         pos += total;
     }
-    Ok(Input { file, track: track.ok_or("no Tracks")?, old_number, scale, duration, doc_type, clusters })
+    Ok(Input { file, track: track.ok_or("no Tracks")?, scale, duration, doc_type, clusters })
 }
 
 /// The track entry with a new number and UID.
