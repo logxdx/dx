@@ -128,13 +128,8 @@ pub fn format_spec(o: &Opts) -> String {
     }
 }
 
-fn same_family(a: &str, b: &str) -> bool {
-    let mp4 = |e: &str| matches!(e, "mp4" | "m4a" | "m4v" | "mov");
-    (mp4(a) && mp4(b)) || (a == "webm" && b == "webm")
-}
-
-/// The pick for `media`. With the default selector, the audio is taken from the video's container family when that
-/// family has any (mp4+m4a, webm+webm), so the join needs no re-encode and no ffmpeg; yt-dlp would write an MKV.
+/// The pick for `media`, as yt-dlp makes it: the best video and the best audio whatever their containers (a mixed
+/// pair is joined into an MKV, in Rust).
 pub fn choose(o: &Opts, media: &Media) -> Result<Pick, String> {
     let spec = format_spec(o);
     let pick = select::select(&media.formats, &spec, true)?;
@@ -145,20 +140,6 @@ pub fn choose(o: &Opts, media: &Media) -> Result<Pick, String> {
             let v = &media.formats[video];
             if v.acodec.as_deref().is_some_and(|a| a != "none") && v.audio_id.is_none() {
                 return Ok(Pick::One(video));
-            }
-        }
-    }
-    if o.format.is_none() && o.merge_format.as_deref().map_or(true, |m| m != "mkv") {
-        if let Pick::Merge { video, audio } = pick {
-            let vext = &media.formats[video].ext;
-            if !same_family(vext, &media.formats[audio].ext) {
-                let mut alts: Vec<usize> = (0..media.formats.len())
-                    .filter(|&i| media.formats[i].is_audio_only() && same_family(vext, &media.formats[i].ext) && media.formats[i].preference.unwrap_or(0) > -100)
-                    .collect();
-                alts.sort_by(|&x, &y| select::compare(&media.formats[x], &media.formats[y], true));
-                if let Some(&a) = alts.last() {
-                    return Ok(Pick::Merge { video, audio: a });
-                }
             }
         }
     }

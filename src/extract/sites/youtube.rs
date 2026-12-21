@@ -24,14 +24,7 @@ struct Client {
 }
 
 const CLIENTS: &[Client] = &[
-    // 20.03.02, not yt-dlp's newer 21.x: from 21.x on, iOS answers with SABR streaming only (no plain URLs).
-    Client {
-        name: "IOS",
-        id: "5",
-        version: "20.03.02",
-        user_agent: "com.google.ios.youtube/20.03.02 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
-        extra: || json!({"deviceMake":"Apple","deviceModel":"iPhone16,2","osName":"iPhone","osVersion":"18.3.2.22D82"}),
-    },
+    // visionOS first, as yt-dlp does without a JavaScript runtime: plain URLs that need no PO token.
     Client {
         name: "VISIONOS",
         id: "101",
@@ -45,6 +38,16 @@ const CLIENTS: &[Client] = &[
         version: "1.65.10",
         user_agent: "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
         extra: || json!({"deviceMake":"Oculus","deviceModel":"Quest 3","androidSdkVersion":32,"osName":"Android","osVersion":"12L"}),
+    },
+    // Last: without a PO token its HTTPS URLs stop serving after a few hundred kilobytes (yt-dlp marks them
+    // "PO token required"), so it only helps when the others give nothing. 20.03.02, not yt-dlp's newer 21.x:
+    // from 21.x on, iOS answers with SABR streaming only (no plain URLs).
+    Client {
+        name: "IOS",
+        id: "5",
+        version: "20.03.02",
+        user_agent: "com.google.ios.youtube/20.03.02 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+        extra: || json!({"deviceMake":"Apple","deviceModel":"iPhone16,2","osName":"iPhone","osVersion":"18.3.2.22D82"}),
     },
 ];
 
@@ -116,13 +119,36 @@ fn text(v: &Value) -> Option<String> {
     v.get("content").and_then(Value::as_str).map(str::to_string).or_else(|| v.as_str().map(str::to_string))
 }
 
+/// The visitor id YouTube's pages hand a new browser session (`VISITOR_DATA`), read once per run. Player requests
+/// that carry it are answered as a normal session's; without it this network's requests from the app clients get
+/// "Sign in to confirm you're not a bot". yt-dlp sends it the same way (from the watch page's ytcfg).
+async fn visitor_data(http: &Http, id: &str) -> Option<String> {
+    static CACHE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    if let Some(v) = CACHE.lock().ok().and_then(|c| c.clone()) {
+        return Some(v);
+    }
+    let (_, page) = http.get_text(&format!("https://www.youtube.com/watch?v={id}&hl=en"), &[("Accept-Language", "en-US,en;q=0.9")]).await.ok()?;
+    let v = page.split("\"VISITOR_DATA\":\"").nth(1)?.split('"').next()?.to_string();
+    if v.is_empty() {
+        return None;
+    }
+    if let Ok(mut c) = CACHE.lock() {
+        *c = Some(v.clone());
+    }
+    Some(v)
+}
+
 async fn player(http: &Http, id: &str) -> Result<(Value, &'static Client)> {
     let mut last_reason = String::from("no client could play this video");
     let mut login = false;
+    let visitor = visitor_data(http, id).await;
     for c in CLIENTS {
         let mut client = json!({"clientName": c.name, "clientVersion": c.version, "hl": "en", "gl": "US", "timeZone": "UTC", "utcOffsetMinutes": 0});
         if let (Value::Object(m), Value::Object(extra)) = (&mut client, (c.extra)()) {
             m.extend(extra);
+        }
+        if let (Value::Object(m), Some(v)) = (&mut client, &visitor) {
+            m.insert("visitorData".into(), json!(v));
         }
         let body = json!({
             "context": {"client": client},
@@ -131,12 +157,15 @@ async fn player(http: &Http, id: &str) -> Result<(Value, &'static Client)> {
             "racyCheckOk": true,
             "playbackContext": {"contentPlaybackContext": {"html5Preference": "HTML5_PREF_WANTS"}},
         });
-        let headers = [
+        let mut headers = vec![
             ("X-YouTube-Client-Name", c.id),
             ("X-YouTube-Client-Version", c.version),
             ("User-Agent", c.user_agent),
             ("Origin", "https://www.youtube.com"),
         ];
+        if let Some(v) = &visitor {
+            headers.push(("X-Goog-Visitor-Id", v.as_str()));
+        }
         let resp = match http.post_json(PLAYER_API, &body, &headers).await {
             Ok(r) => r,
             Err(e) => {

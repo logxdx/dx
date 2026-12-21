@@ -1,12 +1,14 @@
-//! MPEG-TS (an HLS stream's segments, joined into one file) rewrapped into MP4 without re-encoding: H.264 video and
-//! AAC audio, the pair nearly every HLS stream carries. Anything else (HEVC, AC-3, MP3) is left to the caller's
-//! fallback.
+//! MPEG-TS (an HLS stream's segments, joined into one file) rewrapped into MP4 without re-encoding. Video: H.264 or
+//! HEVC. Audio: AAC (ADTS), MP3/MP2, AC-3 or E-AC-3. That covers what HLS and broadcast streams carry; anything else
+//! (MPEG-2 video, LATM audio) returns an error and the caller keeps the `.ts`.
 //!
 //! One pass over the file: the elementary streams are cut into samples and each sample is written to `mdat` as it
 //! completes, so only the sample tables are kept in memory (a few bytes per sample), whatever the file's size. The
-//! `moov` goes at the end. Video timing comes from the decode timestamps (with jumps at stream discontinuities
-//! smoothed out), audio timing from its frame count; an edit list lines the two up where the stream started.
+//! `moov` goes at the end. Video is read as one Annex B stream across PES boundaries (muxers split slices across PES)
+//! and cut into frames at access-unit boundaries; its timing comes from the decode timestamps (jumps at stream
+//! discontinuities smoothed out), audio timing from its frame count; edit lists line the two up.
 
+use super::media::{self, Codec, Table, TrackInfo};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -15,207 +17,6 @@ type Res<T> = Result<T, String>;
 
 const TS: usize = 188;
 const VIDEO_SCALE: u32 = 90_000;
-const MOVIE_SCALE: u32 = 1000;
-
-// ---- bit reading for the SPS ----
-
-struct Bits<'a> {
-    d: &'a [u8],
-    pos: usize,
-}
-
-impl Bits<'_> {
-    fn bit(&mut self) -> Res<u32> {
-        let b = *self.d.get(self.pos / 8).ok_or("SPS ended early")?;
-        let v = (b >> (7 - (self.pos % 8))) & 1;
-        self.pos += 1;
-        Ok(v as u32)
-    }
-    fn bits(&mut self, n: u32) -> Res<u32> {
-        (0..n).try_fold(0u32, |a, _| Ok((a << 1) | self.bit()?))
-    }
-    fn ue(&mut self) -> Res<u32> {
-        let mut zeros = 0;
-        while self.bit()? == 0 {
-            zeros += 1;
-            if zeros > 31 {
-                return Err("bad SPS number".into());
-            }
-        }
-        Ok((1u32 << zeros) - 1 + self.bits(zeros)?)
-    }
-    fn se(&mut self) -> Res<i32> {
-        let k = self.ue()?;
-        Ok(if k % 2 == 1 { k.div_ceil(2) as i32 } else { -((k / 2) as i32) })
-    }
-}
-
-/// The NAL unit without its emulation-prevention bytes (`00 00 03` -> `00 00`).
-fn unescape(nal: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(nal.len());
-    let mut zeros = 0;
-    for &b in nal {
-        if zeros >= 2 && b == 3 {
-            zeros = 0;
-            continue;
-        }
-        zeros = if b == 0 { zeros + 1 } else { 0 };
-        out.push(b);
-    }
-    out
-}
-
-/// Width and height from an H.264 SPS (with cropping).
-fn sps_size(sps: &[u8]) -> Res<(u32, u32)> {
-    let d = unescape(sps);
-    let mut r = Bits { d: &d, pos: 8 };
-    let profile = r.bits(8)?;
-    r.bits(16)?; // constraint flags + level
-    r.ue()?; // seq_parameter_set_id
-    let mut chroma = 1;
-    if [100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135].contains(&profile) {
-        chroma = r.ue()?;
-        if chroma == 3 {
-            r.bit()?;
-        }
-        r.ue()?;
-        r.ue()?;
-        r.bit()?;
-        if r.bit()? == 1 {
-            for i in 0..(if chroma == 3 { 12 } else { 8 }) {
-                if r.bit()? == 1 {
-                    let size = if i < 6 { 16 } else { 64 };
-                    let (mut last, mut next) = (8i32, 8i32);
-                    for _ in 0..size {
-                        if next != 0 {
-                            next = (last + r.se()? + 256) % 256;
-                        }
-                        last = if next == 0 { last } else { next };
-                    }
-                }
-            }
-        }
-    }
-    r.ue()?; // log2_max_frame_num
-    match r.ue()? {
-        0 => {
-            r.ue()?;
-        }
-        1 => {
-            r.bit()?;
-            r.se()?;
-            r.se()?;
-            for _ in 0..r.ue()? {
-                r.se()?;
-            }
-        }
-        _ => {}
-    }
-    r.ue()?; // max_num_ref_frames
-    r.bit()?;
-    let w_mbs = r.ue()? + 1;
-    let h_units = r.ue()? + 1;
-    let frame_mbs_only = r.bit()?;
-    if frame_mbs_only == 0 {
-        r.bit()?;
-    }
-    r.bit()?;
-    let (mut cl, mut cr, mut ct, mut cb) = (0, 0, 0, 0);
-    if r.bit()? == 1 {
-        cl = r.ue()?;
-        cr = r.ue()?;
-        ct = r.ue()?;
-        cb = r.ue()?;
-    }
-    let (ux, uy) = match chroma {
-        0 => (1, 2 - frame_mbs_only),
-        1 => (2, 2 * (2 - frame_mbs_only)),
-        2 => (2, 2 - frame_mbs_only),
-        _ => (1, 2 - frame_mbs_only),
-    };
-    let w = w_mbs * 16 - ux * (cl + cr);
-    let h = (2 - frame_mbs_only) * h_units * 16 - uy * (ct + cb);
-    Ok((w, h))
-}
-
-/// Annex B NAL units of an access unit.
-#[cfg(test)]
-fn nal_units(d: &[u8]) -> Vec<&[u8]> {
-    let mut starts = Vec::new();
-    let mut i = 0;
-    while i + 3 <= d.len() {
-        if d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1 {
-            starts.push(i + 3);
-            i += 3;
-        } else {
-            i += 1;
-        }
-    }
-    let mut out = Vec::with_capacity(starts.len());
-    for (k, &s) in starts.iter().enumerate() {
-        let mut e = starts.get(k + 1).map(|n| n - 3).unwrap_or(d.len());
-        // A 4-byte start code leaves a zero before the next unit.
-        while e > s && d[e - 1] == 0 {
-            e -= 1;
-        }
-        if e > s {
-            out.push(&d[s..e]);
-        }
-    }
-    out
-}
-
-// ---- sample tables ----
-
-#[derive(Default)]
-struct Track {
-    offsets: Vec<u64>,
-    sizes: Vec<u32>,
-    /// Decode times in the track's timescale (video: adjusted for discontinuities).
-    dts: Vec<u64>,
-    /// Composition offsets (PTS - DTS), video only.
-    cts: Vec<i64>,
-    sync: Vec<u32>,
-    first_pts: Option<u64>,
-}
-
-struct Video {
-    t: Track,
-    sps: Option<Vec<u8>>,
-    pps: Option<Vec<u8>>,
-    /// Shift applied after a discontinuity so decode times keep rising smoothly.
-    shift: i64,
-    last_raw_dts: Option<u64>,
-    last_dur: u64,
-    /// Annex B bytes not yet cut into NAL units: a PES may end in the middle of one.
-    es: Vec<u8>,
-    /// Stream offset of `es[0]`.
-    es_base: u64,
-    /// Where each PES started in the stream, with its (PTS, DTS) until a frame takes them.
-    marks: std::collections::VecDeque<(u64, Option<(u64, u64)>)>,
-    /// The frame being read, written once the next one starts.
-    cur: Option<Au>,
-}
-
-/// One access unit: AVCC bytes, whether it holds an IDR slice / any slice, its decode time and composition offset.
-struct Au {
-    data: Vec<u8>,
-    key: bool,
-    vcl: bool,
-    dts: u64,
-    cts: i64,
-}
-
-struct Audio {
-    t: Track,
-    /// ADTS: (profile, frequency index, channels) of the first frame.
-    config: Option<(u8, u8, u8)>,
-    rate: u32,
-    pending: Vec<u8>,
-    frames: u64,
-}
-
-const RATES: [u32; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
 
 /// Unwraps a 33-bit timestamp against the last one seen.
 fn unwrap(ts: u64, last: &mut Option<u64>) -> u64 {
@@ -267,9 +68,76 @@ impl Out {
     }
 }
 
+/// Annex B NAL units of a buffer.
+#[cfg(test)]
+fn nal_units(d: &[u8]) -> Vec<&[u8]> {
+    let mut starts = Vec::new();
+    let mut i = 0;
+    while i + 3 <= d.len() {
+        if d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1 {
+            starts.push(i + 3);
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    let mut out = Vec::with_capacity(starts.len());
+    for (k, &s) in starts.iter().enumerate() {
+        let mut e = starts.get(k + 1).map(|n| n - 3).unwrap_or(d.len());
+        while e > s && d[e - 1] == 0 {
+            e -= 1;
+        }
+        if e > s {
+            out.push(&d[s..e]);
+        }
+    }
+    out
+}
+
+// ---- video ----
+
+/// One access unit: AVCC bytes, whether it holds a keyframe / any slice, its decode time and composition offset.
+struct Au {
+    data: Vec<u8>,
+    key: bool,
+    vcl: bool,
+    dts: u64,
+    cts: i64,
+}
+
+struct Video {
+    hevc: bool,
+    t: Table,
+    /// Parameter sets: VPS (HEVC only), SPS, PPS, the first of each.
+    params: [Option<Vec<u8>>; 3],
+    /// Shift applied after a discontinuity so decode times keep rising smoothly.
+    shift: i64,
+    last_raw_dts: Option<u64>,
+    last_dur: u64,
+    /// Annex B bytes not yet cut into NAL units: a PES may end in the middle of one.
+    es: Vec<u8>,
+    /// Stream offset of `es[0]`.
+    es_base: u64,
+    /// Where each PES started in the stream, with its (PTS, DTS) until a frame takes them.
+    marks: std::collections::VecDeque<(u64, Option<(u64, u64)>)>,
+    /// The frame being read, written once the next one starts.
+    cur: Option<Au>,
+}
+
 impl Video {
-    fn new() -> Video {
-        Video { t: Track::default(), sps: None, pps: None, shift: 0, last_raw_dts: None, last_dur: 3000, es: Vec::new(), es_base: 0, marks: Default::default(), cur: None }
+    fn new(hevc: bool) -> Video {
+        Video {
+            hevc,
+            t: Table::default(),
+            params: [None, None, None],
+            shift: 0,
+            last_raw_dts: None,
+            last_dur: 3000,
+            es: Vec::new(),
+            es_base: 0,
+            marks: Default::default(),
+            cur: None,
+        }
     }
 
     /// A video PES: its bytes join the stream, and the NAL units completed so far are placed in frames.
@@ -306,7 +174,7 @@ impl Video {
             while e > s && es[e - 1] == 0 {
                 e -= 1;
             }
-            if e > s {
+            if e > s + 1 {
                 self.nal(out, self.es_base + s as u64, &es[s..e])?;
             }
         }
@@ -316,31 +184,44 @@ impl Video {
         Ok(())
     }
 
-    /// One NAL unit at stream offset `at`: starts a new frame where H.264 says one begins (7.4.1.2.3).
+    /// One NAL unit at stream offset `at`: starts a new frame where the codec says one begins (H.264 7.4.1.2.3,
+    /// HEVC 7.4.2.4.4).
     fn nal(&mut self, out: &mut Out, at: u64, nal: &[u8]) -> Res<()> {
-        let ty = nal[0] & 0x1f;
-        let vcl = matches!(ty, 1..=5);
         let in_frame = self.cur.as_ref().is_some_and(|c| c.vcl);
-        let first_slice = vcl && nal.get(1).is_some_and(|b| b & 0x80 != 0);
-        let begins = self.cur.is_none() || ty == 9 || (in_frame && (matches!(ty, 6..=8 | 14..=18) || first_slice));
+        let (vcl, key, aud, param, first_slice, opens) = if self.hevc {
+            let ty = (nal[0] >> 1) & 0x3F;
+            let vcl = ty <= 31;
+            let param = match ty {
+                32 => Some(0),
+                33 => Some(1),
+                34 => Some(2),
+                _ => None,
+            };
+            (vcl, (16..=23).contains(&ty), ty == 35, param, vcl && nal.get(2).is_some_and(|b| b & 0x80 != 0), matches!(ty, 32..=35 | 39 | 41..=44 | 48..=55))
+        } else {
+            let ty = nal[0] & 0x1F;
+            let vcl = matches!(ty, 1..=5);
+            let param = match ty {
+                7 => Some(1),
+                8 => Some(2),
+                _ => None,
+            };
+            (vcl, ty == 5, ty == 9, param, vcl && nal.get(1).is_some_and(|b| b & 0x80 != 0), matches!(ty, 6..=9 | 14..=18))
+        };
+        let begins = self.cur.is_none() || aud || (in_frame && (opens || first_slice));
         if begins {
             self.finish(out)?;
             self.begin(at);
         }
-        let cur = self.cur.as_mut().unwrap();
-        match ty {
-            9 => return Ok(()),
-            7 => {
-                self.sps.get_or_insert_with(|| nal.to_vec());
-                return Ok(());
-            }
-            8 => {
-                self.pps.get_or_insert_with(|| nal.to_vec());
-                return Ok(());
-            }
-            5 => cur.key = true,
-            _ => {}
+        if aud {
+            return Ok(());
         }
+        if let Some(k) = param {
+            self.params[k].get_or_insert_with(|| nal.to_vec());
+            return Ok(());
+        }
+        let cur = self.cur.as_mut().unwrap();
+        cur.key |= key;
         cur.vcl |= vcl;
         cur.data.extend_from_slice(&(nal.len() as u32).to_be_bytes());
         cur.data.extend_from_slice(nal);
@@ -393,9 +274,107 @@ impl Video {
         self.t.cts.push(au.cts);
         Ok(())
     }
+
+    /// The track description (codec configuration and size) from the parameter sets.
+    fn info(&self) -> Res<TrackInfo> {
+        let [vps, sps, pps] = &self.params;
+        let (Some(sps), Some(pps)) = (sps, pps) else { return Err("video stream without its parameter sets".into()) };
+        let mut t = TrackInfo::new(if self.hevc { Codec::Hevc } else { Codec::H264 }, VIDEO_SCALE);
+        if self.hevc {
+            let vps = vps.as_ref().ok_or("HEVC stream without a VPS")?;
+            let (cfg, w, h) = media::hvcc(vps, sps, pps)?;
+            t.config = cfg;
+            t.width = w;
+            t.height = h;
+        } else {
+            let (w, h) = media::h264_size(sps)?;
+            t.config = media::avcc(sps, pps);
+            t.width = w;
+            t.height = h;
+        }
+        Ok(t)
+    }
+}
+
+// ---- audio ----
+
+#[derive(Clone, Copy, PartialEq)]
+enum AudioKind {
+    Aac,
+    Mpa,
+    Ac3,
+}
+
+struct Audio {
+    kind: AudioKind,
+    t: Table,
+    durs: Vec<u32>,
+    info: Option<TrackInfo>,
+    pending: Vec<u8>,
+    samples: u64,
 }
 
 impl Audio {
+    fn new(kind: AudioKind) -> Audio {
+        Audio { kind, t: Table::default(), durs: Vec::new(), info: None, pending: Vec::new(), samples: 0 }
+    }
+
+    /// The frame at the start of `h`: (frame length, header bytes to drop, samples, and the track description when
+    /// this is the first frame). None: not a frame start.
+    fn frame(&self, h: &[u8]) -> Option<(usize, usize, u32, Option<TrackInfo>)> {
+        match self.kind {
+            AudioKind::Aac => {
+                if h.len() < 7 || h[0] != 0xFF || h[1] & 0xF6 != 0xF0 {
+                    return None;
+                }
+                let profile = h[2] >> 6;
+                let freq = (h[2] >> 2) & 0x0F;
+                let ch = ((h[2] & 1) << 2) | (h[3] >> 6);
+                let len = (((h[3] & 3) as usize) << 11) | ((h[4] as usize) << 3) | ((h[5] as usize) >> 5);
+                let hdr = if h[1] & 1 == 1 { 7 } else { 9 };
+                if len <= hdr || freq as usize >= media::AAC_RATES.len() {
+                    return None;
+                }
+                let info = self.info.is_none().then(|| {
+                    let rate = media::AAC_RATES[freq as usize];
+                    let mut t = TrackInfo::new(Codec::Aac, rate);
+                    t.rate = rate;
+                    t.channels = ch.max(1) as u16;
+                    t.config = media::aac_asc(profile + 1, freq, ch);
+                    t
+                });
+                Some((len, hdr, 1024, info))
+            }
+            AudioKind::Mpa => {
+                let (len, samples, rate, ch) = media::mpa_header(h)?;
+                if len < 4 {
+                    return None;
+                }
+                let info = self.info.is_none().then(|| {
+                    let mut t = TrackInfo::new(Codec::Mp3, rate);
+                    t.rate = rate;
+                    t.channels = ch;
+                    t
+                });
+                Some((len, 0, samples, info))
+            }
+            AudioKind::Ac3 => {
+                let f = media::ac3_header(h)?;
+                if f.len < 8 {
+                    return None;
+                }
+                let info = self.info.is_none().then(|| {
+                    let mut t = TrackInfo::new(if f.eac3 { Codec::Eac3 } else { Codec::Ac3 }, f.rate);
+                    t.rate = f.rate;
+                    t.channels = f.channels;
+                    t.config = f.config.clone();
+                    t
+                });
+                Some((f.len, 0, f.samples, info))
+            }
+        }
+    }
+
     fn pes(&mut self, out: &mut Out, payload: &[u8], pts: Option<u64>, last_pts: &mut Option<u64>) -> Res<()> {
         if let Some(p) = pts {
             let p = unwrap(p, last_pts);
@@ -403,35 +382,24 @@ impl Audio {
         }
         self.pending.extend_from_slice(payload);
         let mut i = 0;
-        while i + 7 <= self.pending.len() {
-            let h = &self.pending[i..];
-            if h[0] != 0xFF || h[1] & 0xF0 != 0xF0 {
+        while i + 8 <= self.pending.len() {
+            let Some((len, hdr, samples, info)) = self.frame(&self.pending[i..]) else {
                 i += 1;
                 continue;
-            }
-            let protection_absent = h[1] & 1;
-            let profile = h[2] >> 6;
-            let freq = (h[2] >> 2) & 0x0F;
-            let ch = ((h[2] & 1) << 2) | (h[3] >> 6);
-            let len = (((h[3] & 3) as usize) << 11) | ((h[4] as usize) << 3) | ((h[5] as usize) >> 5);
-            let hdr = if protection_absent == 1 { 7 } else { 9 };
-            if len < hdr || freq as usize >= RATES.len() {
-                i += 1;
-                continue;
-            }
+            };
             if i + len > self.pending.len() {
                 break;
             }
-            if self.config.is_none() {
-                self.config = Some((profile, freq, ch));
-                self.rate = RATES[freq as usize];
+            if let Some(t) = info {
+                self.info = Some(t);
             }
-            let frame = self.pending[i + hdr..i + len].to_vec();
-            let at = out.put(&frame)?;
+            let at = out.put(&self.pending[i + hdr..i + len])?;
             self.t.offsets.push(at);
-            self.t.sizes.push(frame.len() as u32);
-            self.t.dts.push(self.frames * 1024);
-            self.frames += 1;
+            self.t.sizes.push((len - hdr) as u32);
+            self.t.dts.push(self.samples);
+            self.t.cts.push(0);
+            self.durs.push(samples);
+            self.samples += samples as u64;
             i += len;
         }
         self.pending.drain(..i);
@@ -439,227 +407,37 @@ impl Audio {
     }
 }
 
-// ---- boxes ----
+// ---- the file ----
 
-fn bx(typ: &[u8; 4], body: &[u8]) -> Vec<u8> {
-    let mut v = Vec::with_capacity(8 + body.len());
-    v.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
-    v.extend_from_slice(typ);
-    v.extend_from_slice(body);
-    v
-}
-
-fn fullbox(typ: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
-    let mut b = vec![version, (flags >> 16) as u8, (flags >> 8) as u8, flags as u8];
-    b.extend_from_slice(body);
-    bx(typ, &b)
-}
-
-fn u32b(v: u32) -> [u8; 4] {
-    v.to_be_bytes()
-}
-
-const MATRIX: [u32; 9] = [0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x4000_0000];
-
-fn stbl(t: &Track, durations: &[u32], sample_entry: Vec<u8>, video: bool) -> Vec<u8> {
-    let mut stbl = fullbox(b"stsd", 0, 0, &[&u32b(1)[..], &sample_entry].concat());
-    // stts: run lengths of equal durations.
-    let mut runs: Vec<(u32, u32)> = Vec::new();
-    for &d in durations {
-        match runs.last_mut() {
-            Some((n, dd)) if *dd == d => *n += 1,
-            _ => runs.push((1, d)),
-        }
-    }
-    let mut b = u32b(runs.len() as u32).to_vec();
-    for (n, d) in &runs {
-        b.extend_from_slice(&u32b(*n));
-        b.extend_from_slice(&u32b(*d));
-    }
-    stbl.extend(fullbox(b"stts", 0, 0, &b));
-    if video && t.cts.iter().any(|c| *c != 0) {
-        let mut runs: Vec<(u32, i64)> = Vec::new();
-        for &c in &t.cts {
-            match runs.last_mut() {
-                Some((n, cc)) if *cc == c => *n += 1,
-                _ => runs.push((1, c)),
-            }
-        }
-        let mut b = u32b(runs.len() as u32).to_vec();
-        for (n, c) in &runs {
-            b.extend_from_slice(&u32b(*n));
-            b.extend_from_slice(&(*c as i32).to_be_bytes());
-        }
-        // Version 1: signed offsets.
-        stbl.extend(fullbox(b"ctts", 1, 0, &b));
-    }
-    if video && !t.sync.is_empty() && t.sync.len() < t.sizes.len() {
-        let mut b = u32b(t.sync.len() as u32).to_vec();
-        for s in &t.sync {
-            b.extend_from_slice(&u32b(*s));
-        }
-        stbl.extend(fullbox(b"stss", 0, 0, &b));
-    }
-    // One sample per chunk.
-    stbl.extend(fullbox(b"stsc", 0, 0, &[u32b(1), u32b(1), u32b(1), u32b(1)].concat()));
-    let mut b = [u32b(0), u32b(t.sizes.len() as u32)].concat();
-    for s in &t.sizes {
-        b.extend_from_slice(&u32b(*s));
-    }
-    stbl.extend(fullbox(b"stsz", 0, 0, &b));
-    if t.offsets.last().is_some_and(|o| *o > u32::MAX as u64) {
-        let mut b = u32b(t.offsets.len() as u32).to_vec();
-        for o in &t.offsets {
-            b.extend_from_slice(&o.to_be_bytes());
-        }
-        stbl.extend(fullbox(b"co64", 0, 0, &b));
-    } else {
-        let mut b = u32b(t.offsets.len() as u32).to_vec();
-        for o in &t.offsets {
-            b.extend_from_slice(&u32b(*o as u32));
-        }
-        stbl.extend(fullbox(b"stco", 0, 0, &b));
-    }
-    bx(b"stbl", &stbl)
-}
-
-/// `v` in the track's timescale `scale`, in the movie timescale, rounded up (so an edit never cuts the last sample).
-fn to_movie(v: u64, scale: u32) -> u64 {
-    (v * MOVIE_SCALE as u64).div_ceil(scale as u64)
-}
-
-/// A track: `delay` (movie timescale) of nothing first, then `shown` of the media (track timescale) from `media_start`.
-#[allow(clippy::too_many_arguments)]
-fn trak(id: u32, scale: u32, media_dur: u64, shown: u64, delay: u64, media_start: u64, handler: &[u8; 4], minf_head: Vec<u8>, stbl: Vec<u8>, size: Option<(u32, u32)>) -> Vec<u8> {
-    let movie_dur = to_movie(shown, scale);
-    let mut tkhd = Vec::new();
-    tkhd.extend_from_slice(&[0u8; 8]); // creation, modification
-    tkhd.extend_from_slice(&u32b(id));
-    tkhd.extend_from_slice(&[0u8; 4]);
-    tkhd.extend_from_slice(&u32b((movie_dur + delay) as u32));
-    tkhd.extend_from_slice(&[0u8; 8]);
-    tkhd.extend_from_slice(&[0, 0, 0, 0]); // layer, alternate group
-    tkhd.extend_from_slice(&[if size.is_none() { 1 } else { 0 }, 0, 0, 0]); // volume, reserved
-    for m in MATRIX {
-        tkhd.extend_from_slice(&u32b(m));
-    }
-    let (w, h) = size.unwrap_or((0, 0));
-    tkhd.extend_from_slice(&u32b(w << 16));
-    tkhd.extend_from_slice(&u32b(h << 16));
-    let mut out = fullbox(b"tkhd", 0, 3, &tkhd);
-
-    let mut elst = Vec::new();
-    let n = if delay > 0 { 2 } else { 1 };
-    elst.extend_from_slice(&u32b(n));
-    if delay > 0 {
-        elst.extend_from_slice(&u32b(delay as u32));
-        elst.extend_from_slice(&(-1i32).to_be_bytes());
-        elst.extend_from_slice(&u32b(0x10000));
-    }
-    elst.extend_from_slice(&u32b(movie_dur as u32));
-    elst.extend_from_slice(&u32b(media_start as u32));
-    elst.extend_from_slice(&u32b(0x10000));
-    out.extend(bx(b"edts", &fullbox(b"elst", 0, 0, &elst)));
-
-    let mut mdhd = vec![0u8; 8];
-    mdhd.extend_from_slice(&u32b(scale));
-    mdhd.extend_from_slice(&u32b(media_dur as u32));
-    mdhd.extend_from_slice(&[0x55, 0xC4, 0, 0]); // "und"
-    let mut hdlr = vec![0u8; 4];
-    hdlr.extend_from_slice(handler);
-    hdlr.extend_from_slice(&[0u8; 12]);
-    hdlr.extend_from_slice(if size.is_some() { b"VideoHandler\0" } else { b"SoundHandler\0" });
-    let dinf = bx(b"dinf", &fullbox(b"dref", 0, 0, &[&u32b(1)[..], &fullbox(b"url ", 0, 1, &[])].concat()));
-    let minf = bx(b"minf", &[minf_head, dinf, stbl].concat());
-    let mdia = bx(b"mdia", &[fullbox(b"mdhd", 0, 0, &mdhd), fullbox(b"hdlr", 0, 0, &hdlr), minf].concat());
-    out.extend(mdia);
-    bx(b"trak", &out)
-}
-
-fn avc1(sps: &[u8], pps: &[u8], w: u32, h: u32) -> Vec<u8> {
-    let mut avcc = vec![1, sps[1], sps[2], sps[3], 0xFF, 0xE1];
-    avcc.extend_from_slice(&(sps.len() as u16).to_be_bytes());
-    avcc.extend_from_slice(sps);
-    avcc.push(1);
-    avcc.extend_from_slice(&(pps.len() as u16).to_be_bytes());
-    avcc.extend_from_slice(pps);
-    let mut b = vec![0u8; 6];
-    b.extend_from_slice(&[0, 1]); // data reference index
-    b.extend_from_slice(&[0u8; 16]);
-    b.extend_from_slice(&(w as u16).to_be_bytes());
-    b.extend_from_slice(&(h as u16).to_be_bytes());
-    b.extend_from_slice(&u32b(0x0048_0000));
-    b.extend_from_slice(&u32b(0x0048_0000));
-    b.extend_from_slice(&[0u8; 4]);
-    b.extend_from_slice(&[0, 1]); // frame count
-    b.extend_from_slice(&[0u8; 32]); // compressor name
-    b.extend_from_slice(&[0, 0x18, 0xFF, 0xFF]);
-    b.extend(bx(b"avcC", &avcc));
-    bx(b"avc1", &b)
-}
-
-fn mp4a(profile: u8, freq: u8, ch: u8, rate: u32) -> Vec<u8> {
-    let object = profile + 1;
-    let asc = [(object << 3) | (freq >> 1), ((freq & 1) << 7) | (ch << 3)];
-    let desc = |tag: u8, body: &[u8]| {
-        let mut v = vec![tag, 0x80, 0x80, 0x80, body.len() as u8];
-        v.extend_from_slice(body);
-        v
-    };
-    let dsi = desc(5, &asc);
-    let mut dcd = vec![0x40, 0x15, 0, 0, 0];
-    dcd.extend_from_slice(&u32b(0));
-    dcd.extend_from_slice(&u32b(0));
-    dcd.extend(dsi);
-    let mut es = vec![0, 1, 0];
-    es.extend(desc(4, &dcd));
-    es.extend(desc(6, &[2]));
-    let esds = fullbox(b"esds", 0, 0, &desc(3, &es));
-    let mut b = vec![0u8; 6];
-    b.extend_from_slice(&[0, 1]);
-    b.extend_from_slice(&[0u8; 8]);
-    b.extend_from_slice(&(ch.max(1) as u16).to_be_bytes());
-    b.extend_from_slice(&[0, 16, 0, 0, 0, 0]);
-    b.extend_from_slice(&u32b(rate.min(65535) << 16));
-    b.extend(esds);
-    bx(b"mp4a", &b)
-}
-
-/// Rewraps the TS file `input` (H.264 and/or AAC) into the MP4 `out`.
+/// Rewraps the TS file `input` into the MP4 `out_path`.
 pub fn remux(input: &Path, out_path: &Path) -> Res<()> {
-    let mut r = BufReader::with_capacity(1 << 20, File::open(input).map_err(|e| format!("{}: {e}", input.display()))?);
     let tmp = out_path.with_extension("mux.tmp");
-    let mut out = Out { w: BufWriter::with_capacity(1 << 20, File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?), pos: 0 };
-    let ftyp = bx(b"ftyp", &[&b"isom"[..], &u32b(512), b"isom", b"iso2", b"avc1", b"mp41"].concat());
-    out.put(&ftyp)?;
+    match remux_to(input, &tmp) {
+        Ok(()) => std::fs::rename(&tmp, out_path).map_err(|e| e.to_string()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+fn remux_to(input: &Path, tmp: &Path) -> Res<()> {
+    let mut r = BufReader::with_capacity(1 << 20, File::open(input).map_err(|e| format!("{}: {e}", input.display()))?);
+    let mut out = Out { w: BufWriter::with_capacity(1 << 20, File::create(tmp).map_err(|e| format!("{}: {e}", tmp.display()))?), pos: 0 };
+    out.put(&media::ftyp())?;
     // mdat with a 64-bit size, filled in at the end.
     let mdat_at = out.put(&[0, 0, 0, 1, b'm', b'd', b'a', b't', 0, 0, 0, 0, 0, 0, 0, 0])?;
 
-    let (mut pmt_pid, mut vpid, mut apid) = (None::<u16>, None::<u16>, None::<u16>);
+    let mut pmt_pid: Option<u16> = None;
+    let mut vpid: Option<(u16, bool)> = None;
+    let mut apid: Option<(u16, AudioKind)> = None;
     let mut unsupported: Vec<u8> = Vec::new();
-    let mut video = Video::new();
-    let mut audio = Audio { t: Track::default(), config: None, rate: 48000, pending: Vec::new(), frames: 0 };
+    let mut video: Option<Video> = None;
+    let mut audio: Option<Audio> = None;
     let (mut vbuf, mut abuf): (Vec<u8>, Vec<u8>) = (Vec::new(), Vec::new());
     let (mut v_last_pts, mut v_last_dts, mut a_last_pts) = (None, None, None);
     let mut pkt = [0u8; TS];
     let mut synced = false;
-
-    let flush_video = |buf: &mut Vec<u8>, video: &mut Video, out: &mut Out, lp: &mut Option<u64>, ld: &mut Option<u64>| -> Res<()> {
-        if let Some((body, pts, dts)) = parse_pes(buf) {
-            let body = body.to_vec();
-            video.pes(out, &body, pts, dts, lp, ld)?;
-        }
-        buf.clear();
-        Ok(())
-    };
-    let flush_audio = |buf: &mut Vec<u8>, audio: &mut Audio, out: &mut Out, lp: &mut Option<u64>| -> Res<()> {
-        if let Some((body, pts, _)) = parse_pes(buf) {
-            let body = body.to_vec();
-            audio.pes(out, &body, pts, lp)?;
-        }
-        buf.clear();
-        Ok(())
-    };
 
     loop {
         match r.read_exact(&mut pkt) {
@@ -679,13 +457,11 @@ pub fn remux(input: &Path, out_path: &Path) -> Res<()> {
                 }
                 if one[0] == 0x47 {
                     pkt[0] = 0x47;
-                    if r.read_exact(&mut pkt[1..]).is_err() {
-                        break;
-                    }
+                    let _ = r.read_exact(&mut pkt[1..]);
                     break;
                 }
             }
-            if pkt[0] != 0x47 {
+            if one[0] != 0x47 {
                 break;
             }
         }
@@ -703,91 +479,116 @@ pub fn remux(input: &Path, out_path: &Path) -> Res<()> {
         let payload = &pkt[off..];
         if pid == 0 && pusi {
             // PAT: the first program's PMT.
-            let p = &payload[1 + payload[0] as usize..];
+            let p = &payload[(1 + payload[0] as usize).min(payload.len())..];
             if p.len() >= 12 {
                 pmt_pid = Some((((p[10] & 0x1F) as u16) << 8) | p[11] as u16);
             }
             continue;
         }
         if Some(pid) == pmt_pid && pusi && vpid.is_none() && apid.is_none() {
-            let p = &payload[1 + payload[0] as usize..];
+            let p = &payload[(1 + payload[0] as usize).min(payload.len())..];
             if p.len() < 12 {
                 continue;
             }
             let section_len = ((((p[1] & 0x0F) as usize) << 8) | p[2] as usize).min(p.len() - 3);
             let info_len = (((p[10] & 0x0F) as usize) << 8) | p[11] as usize;
             let mut i = 12 + info_len;
-            let end = 3 + section_len - 4;
+            let end = (3 + section_len).saturating_sub(4);
             while i + 5 <= end {
                 let st = p[i];
                 let epid = (((p[i + 1] & 0x1F) as u16) << 8) | p[i + 2] as u16;
                 let es_len = (((p[i + 3] & 0x0F) as usize) << 8) | p[i + 4] as usize;
+                let desc = p.get(i + 5..(i + 5 + es_len).min(end)).unwrap_or(&[]);
+                // Descriptors of a private stream (DVB AC-3 0x6A, E-AC-3 0x7A; a registration 0x05 naming it).
+                let mut tags: Vec<(u8, &[u8])> = Vec::new();
+                let mut k = 0;
+                while k + 2 <= desc.len() {
+                    tags.push((desc[k], desc.get(k + 2..(k + 2 + desc[k + 1] as usize).min(desc.len())).unwrap_or(&[])));
+                    k += 2 + desc[k + 1] as usize;
+                }
+                let registered = |name: &[u8]| tags.iter().any(|(t, d)| *t == 0x05 && d.starts_with(name));
+                let ac3_desc = tags.iter().any(|(t, _)| *t == 0x6A || *t == 0x7A) || registered(b"AC-3") || registered(b"EAC3");
                 match st {
-                    0x1B if vpid.is_none() => vpid = Some(epid),
-                    0x0F if apid.is_none() => apid = Some(epid),
-                    // Video or audio this rewrap doesn't carry (HEVC 0x24, MP3 0x03/0x04, AC-3 0x81, ...).
-                    0x24 | 0x02 | 0x03 | 0x04 | 0x81 | 0x87 | 0x11 => unsupported.push(st),
+                    0x1B if vpid.is_none() => vpid = Some((epid, false)),
+                    0x24 if vpid.is_none() => vpid = Some((epid, true)),
+                    0x0F if apid.is_none() => apid = Some((epid, AudioKind::Aac)),
+                    0x03 | 0x04 if apid.is_none() => apid = Some((epid, AudioKind::Mpa)),
+                    0x81 | 0x87 if apid.is_none() => apid = Some((epid, AudioKind::Ac3)),
+                    0x06 if apid.is_none() && ac3_desc => apid = Some((epid, AudioKind::Ac3)),
+                    // Video or audio this rewrap doesn't carry (MPEG-1/2 video, MPEG-4 part 2, LATM AAC).
+                    0x01 | 0x02 | 0x10 | 0x11 => unsupported.push(st),
                     _ => {}
                 }
                 i += 5 + es_len;
             }
             if vpid.is_none() && apid.is_none() {
-                let _ = std::fs::remove_file(&tmp);
                 return Err(format!("the stream's codecs (types {unsupported:02x?}) aren't rewrapped in Rust"));
             }
+            video = vpid.map(|(_, hevc)| Video::new(hevc));
+            audio = apid.map(|(_, k)| Audio::new(k));
             continue;
         }
-        if Some(pid) == vpid {
-            if pusi && !vbuf.is_empty() {
-                flush_video(&mut vbuf, &mut video, &mut out, &mut v_last_pts, &mut v_last_dts)?;
+        if let (Some((vp, _)), Some(v)) = (vpid, video.as_mut()) {
+            if pid == vp {
+                if pusi && !vbuf.is_empty() {
+                    if let Some((body, pts, dts)) = parse_pes(&vbuf) {
+                        v.pes(&mut out, body, pts, dts, &mut v_last_pts, &mut v_last_dts)?;
+                    }
+                    vbuf.clear();
+                }
+                if pusi || !vbuf.is_empty() {
+                    vbuf.extend_from_slice(payload);
+                }
+                continue;
             }
-            if pusi || !vbuf.is_empty() {
-                vbuf.extend_from_slice(payload);
-            }
-        } else if Some(pid) == apid {
-            if pusi && !abuf.is_empty() {
-                flush_audio(&mut abuf, &mut audio, &mut out, &mut a_last_pts)?;
-            }
-            if pusi || !abuf.is_empty() {
-                abuf.extend_from_slice(payload);
+        }
+        if let (Some((ap, _)), Some(a)) = (apid, audio.as_mut()) {
+            if pid == ap {
+                if pusi && !abuf.is_empty() {
+                    if let Some((body, pts, _)) = parse_pes(&abuf) {
+                        a.pes(&mut out, body, pts, &mut a_last_pts)?;
+                    }
+                    abuf.clear();
+                }
+                if pusi || !abuf.is_empty() {
+                    abuf.extend_from_slice(payload);
+                }
             }
         }
     }
-    if !vbuf.is_empty() {
-        flush_video(&mut vbuf, &mut video, &mut out, &mut v_last_pts, &mut v_last_dts)?;
+    if let Some(v) = video.as_mut() {
+        if let Some((body, pts, dts)) = parse_pes(&vbuf) {
+            v.pes(&mut out, body, pts, dts, &mut v_last_pts, &mut v_last_dts)?;
+        }
+        v.drain(&mut out, true)?;
+        v.finish(&mut out)?;
     }
-    if !abuf.is_empty() {
-        flush_audio(&mut abuf, &mut audio, &mut out, &mut a_last_pts)?;
+    if let Some(a) = audio.as_mut() {
+        if let Some((body, pts, _)) = parse_pes(&abuf) {
+            a.pes(&mut out, body, pts, &mut a_last_pts)?;
+        }
     }
-    video.drain(&mut out, true)?;
-    video.finish(&mut out)?;
     if !unsupported.is_empty() && (vpid.is_none() || apid.is_none()) {
-        let _ = std::fs::remove_file(&tmp);
         return Err(format!("the stream carries a codec (types {unsupported:02x?}) that isn't rewrapped in Rust"));
     }
-    let has_video = !video.t.sizes.is_empty();
-    let has_audio = !audio.t.sizes.is_empty();
-    if !has_video && !has_audio {
-        let _ = std::fs::remove_file(&tmp);
-        return Err("no H.264 or AAC samples in the stream".into());
+    let video = video.filter(|v| !v.t.sizes.is_empty());
+    let audio = audio.filter(|a| !a.t.sizes.is_empty() && a.info.is_some());
+    if video.is_none() && audio.is_none() {
+        return Err("no audio or video samples in the stream".into());
     }
     let mdat_end = out.pos;
 
     // Where each track starts, relative to the earlier of the two (in the movie timescale).
-    let starts = [video.t.first_pts.filter(|_| has_video), audio.t.first_pts.filter(|_| has_audio)];
+    let starts = [video.as_ref().and_then(|v| v.t.first_pts), audio.as_ref().and_then(|a| a.t.first_pts)];
     let base = starts.iter().flatten().min().copied().unwrap_or(0);
-    let delay = |p: Option<u64>| p.map(|p| (p - base) * MOVIE_SCALE as u64 / 90_000).unwrap_or(0);
+    let delay = |p: Option<u64>| p.map(|p| (p - base) * media::MOVIE_SCALE as u64 / 90_000).unwrap_or(0);
 
     let mut traks = Vec::new();
     let mut movie_dur = 0u64;
     let mut next_id = 1;
-    if has_video {
-        let (Some(sps), Some(pps)) = (&video.sps, &video.pps) else {
-            let _ = std::fs::remove_file(&tmp);
-            return Err("H.264 stream without SPS/PPS".into());
-        };
-        let (w, h) = sps_size(sps)?;
-        let t = &video.t;
+    if let Some(v) = &video {
+        let info = v.info()?;
+        let t = &v.t;
         let mut durs: Vec<u32> = t.dts.windows(2).map(|p| p[1].saturating_sub(p[0]).max(1) as u32).collect();
         durs.push(durs.last().copied().unwrap_or(3000));
         let media_dur: u64 = durs.iter().map(|d| *d as u64).sum();
@@ -799,42 +600,28 @@ pub fn remux(input: &Path, out_path: &Path) -> Res<()> {
         let end = (0..t.dts.len()).map(|i| comp(i) + durs[i] as i64).max().unwrap_or(0).max(0) as u64;
         let shown = end.saturating_sub(start);
         let d = delay(t.first_pts);
-        let vmhd = fullbox(b"vmhd", 0, 1, &[0u8; 8]);
-        traks.push(trak(next_id, VIDEO_SCALE, media_dur, shown, d, start, b"vide", vmhd, stbl(t, &durs, avc1(sps, pps, w, h), true), Some((w, h))));
-        movie_dur = movie_dur.max(d + to_movie(shown, VIDEO_SCALE));
+        let vmhd = media::fullbox(b"vmhd", 0, 1, &[0u8; 8]);
+        let entry = media::sample_entry(&info)?;
+        traks.push(media::trak(next_id, VIDEO_SCALE, media_dur, shown, d, start, b"vide", vmhd, media::stbl(t, &durs, entry, true), Some((info.width, info.height)), None));
+        movie_dur = movie_dur.max(d + media::to_movie(shown, VIDEO_SCALE));
         next_id += 1;
     }
-    if has_audio {
-        let (profile, freq, ch) = audio.config.unwrap_or((1, 3, 2));
-        let t = &audio.t;
-        let durs = vec![1024u32; t.sizes.len()];
-        let media_dur = 1024 * t.sizes.len() as u64;
-        let d = delay(t.first_pts);
-        let smhd = fullbox(b"smhd", 0, 0, &[0u8; 4]);
-        traks.push(trak(next_id, audio.rate, media_dur, media_dur, d, 0, b"soun", smhd, stbl(t, &durs, mp4a(profile, freq, ch, audio.rate), false), None));
-        movie_dur = movie_dur.max(d + to_movie(media_dur, audio.rate));
+    if let Some(a) = &audio {
+        let info = a.info.as_ref().unwrap();
+        let media_dur: u64 = a.durs.iter().map(|d| *d as u64).sum();
+        let d = delay(a.t.first_pts);
+        let smhd = media::fullbox(b"smhd", 0, 0, &[0u8; 4]);
+        let entry = media::sample_entry(info)?;
+        traks.push(media::trak(next_id, info.timescale, media_dur, media_dur, d, 0, b"soun", smhd, media::stbl(&a.t, &a.durs, entry, false), None, None));
+        movie_dur = movie_dur.max(d + media::to_movie(media_dur, info.timescale));
         next_id += 1;
     }
-    let mut mvhd = vec![0u8; 8];
-    mvhd.extend_from_slice(&u32b(MOVIE_SCALE));
-    mvhd.extend_from_slice(&u32b(movie_dur as u32));
-    mvhd.extend_from_slice(&u32b(0x10000)); // rate
-    mvhd.extend_from_slice(&[1, 0, 0, 0]); // volume, reserved
-    mvhd.extend_from_slice(&[0u8; 8]);
-    for m in MATRIX {
-        mvhd.extend_from_slice(&u32b(m));
-    }
-    mvhd.extend_from_slice(&[0u8; 24]);
-    mvhd.extend_from_slice(&u32b(next_id));
-    let moov = bx(b"moov", &[fullbox(b"mvhd", 0, 0, &mvhd), traks.concat()].concat());
-    out.put(&moov)?;
+    out.put(&media::moov(traks, movie_dur, next_id))?;
     out.w.flush().map_err(|e| e.to_string())?;
     let mut f = out.w.into_inner().map_err(|e| e.to_string())?;
     f.seek(SeekFrom::Start(mdat_at + 8)).map_err(|e| e.to_string())?;
     f.write_all(&(mdat_end - mdat_at).to_be_bytes()).map_err(|e| e.to_string())?;
     f.flush().map_err(|e| e.to_string())?;
-    drop(f);
-    std::fs::rename(&tmp, out_path).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -852,8 +639,8 @@ mod tests {
     fn exp_golomb_and_sps() {
         // 1280x720 High profile SPS (from an x264 stream).
         let sps = [0x67, 0x64, 0x00, 0x1f, 0xac, 0xd9, 0x40, 0x50, 0x05, 0xbb, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00, 0x10, 0x00, 0x00, 0x03, 0x03, 0xc0, 0xf1, 0x83, 0x19, 0x60];
-        assert_eq!(sps_size(&sps).unwrap(), (1280, 720));
-        assert_eq!(unescape(&[0, 0, 3, 1, 0, 0, 3]), vec![0, 0, 1, 0, 0]);
+        assert_eq!(media::h264_size(&sps).unwrap(), (1280, 720));
+        assert_eq!(media::unescape(&[0, 0, 3, 1, 0, 0, 3]), vec![0, 0, 1, 0, 0]);
     }
 
     #[test]
@@ -868,7 +655,7 @@ mod tests {
     fn frames_span_pes_boundaries() {
         let tmp = std::env::temp_dir().join(format!("dx-ts-test-{}", std::process::id()));
         let mut out = Out { w: BufWriter::new(File::create(&tmp).unwrap()), pos: 0 };
-        let mut v = Video::new();
+        let mut v = Video::new(false);
         let (mut lp, mut ld) = (None, None);
         v.pes(&mut out, &[0, 0, 0, 1, 0x09, 0xf0, 0, 0, 1, 0x65, 0x88, 0xAA], Some(1000), None, &mut lp, &mut ld).unwrap();
         v.pes(&mut out, &[0xBB, 0xCC, 0, 0, 1, 0x09, 0xf0, 0, 0, 1, 0x41, 0x9A, 0x11], Some(4000), None, &mut lp, &mut ld).unwrap();
