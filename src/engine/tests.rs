@@ -403,6 +403,8 @@ fn unlock(file: &Path) {
 #[test]
 fn a_foreign_file_holds_the_torrent_until_a_folder_is_picked() {
     let (engine, base) = debrid_test_engine("foreign-hold");
+    // As the app does after its first governance pass: otherwise the add at the end is (rightly) held by it.
+    engine.set_transfers_allowed(true, STARTUP_HOLD).unwrap();
     let (tpath, id, file) = foreign_setup(&engine, &base);
     if can_open_for_write(&file) {
         // Running as root: read-only files are still writable, so there is nothing to check.
