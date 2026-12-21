@@ -1,8 +1,8 @@
 # dx: download anything
 
-One Rust binary for torrents, magnet links, file links (HTTP, FTP, mirrors, Metalink), HLS/DASH streams and video
-sites. It covers the everyday jobs of yt-dlp and aria2c, takes most of their flags, and serves aria2's JSON-RPC. Made for
-scripts and AI agents: every call prints exactly one JSON object.
+One Rust binary for torrents, magnet links, file links (HTTP, FTP/FTPS, SFTP, mirrors, Metalink), HLS/DASH streams
+and video sites. It covers the everyday jobs of yt-dlp and aria2c, takes most of their flags, and serves aria2's
+JSON-RPC. Made for scripts and AI agents: every call prints exactly one JSON object.
 
 ```bash
 dx 'https://www.youtube.com/watch?v=jNQXAC9IVRw'          # best video + audio, joined in Rust (no ffmpeg)
@@ -13,6 +13,7 @@ dx https://example.org/big.iso -s 16 --checksum sha-256=…  # 16 connections, v
 dx -i links.txt --jobs 4                                   # aria2 input file
 dx file.meta4                                              # Metalink: mirrors + hash
 dx ftp://ftp.gnu.org/gnu/hello/hello-2.12.1.tar.gz
+dx sftp://me@nas.local/srv/backup.tar -s 4                 # SFTP: ~/.ssh keys or ssh-agent, known_hosts checked
 dx 'magnet:?xt=urn:btih:…' --files 0,3                     # torrent, chosen files
 dx serve --rpc-secret s3cret                               # aria2 RPC on :6800 (AriaNg etc. work)
 ```
@@ -40,9 +41,11 @@ cp target/release/dx ~/.local/bin/
 | `magnet:?…`, a 40-hex info hash, a `.torrent` path or URL | Torrent (librqbit): DHT, trackers, web seeds, `--files` |
 | `….meta4` / `….metalink` (file or URL) | Metalink 3/4: every file, mirrors by priority, strongest hash checked |
 | `ftp://[user[:pass]@]host/path` | FTP: passive, split over several connections, resumable |
+| `ftps://…`, `ftpes://…` | FTPS: implicit TLS on port 990, `AUTH TLS` on any other port (`ftpes://` always); data connections under TLS too, resuming the control connection's session |
+| `sftp://[user[:pass]@]host[:port]/path` | SFTP over pure-Rust SSH: several handles with pipelined reads, resumable (`/~/path` is relative to the login folder) |
 | Any other `http(s)://` URL | File: parallel connections with work stealing, resumable, mirrors |
 
-`--as torrent|file|stream|site` overrides the guess.
+`--as torrent|file|stream|site|ftp|sftp|metalink` overrides the guess.
 
 **Sites:** YouTube (videos, playlists, channels, search), Vimeo, Dailymotion, Twitch (VODs, clips, live), Streamable,
 X/Twitter, Reddit, Bluesky, TikTok, Instagram, SoundCloud, Bandcamp, archive.org, Bilibili, Imgur, plus a generic
@@ -72,21 +75,31 @@ extractor for pages that embed a video or a manifest. `dx extractors` lists them
 ## As an aria2c replacement
 
 - **aria2's flag names:** `-x`/`-s`/`--split`, `-i`, `-d`, `--max-concurrent-downloads`, `--max-download-limit`,
-  `--checksum`, `--select-file`, `--seed-ratio`, `--seed-time`, `--bt-tracker`, `--all-proxy`.
+  `--checksum`, `--select-file`, `--seed-ratio`, `--seed-time`, `--bt-tracker`, `--all-proxy`, `--ca-certificate`,
+  `--check-certificate=false` (the last two for FTPS).
+- **FTP, FTPS and SFTP:** split over several connections (SFTP: several open handles, each with 1 MiB of reads in
+  flight) and resumable. FTPS checks certificates against the bundled Mozilla roots and resumes the control
+  connection's TLS session on every data connection, which servers like vsftpd (`require_ssl_reuse`) insist on.
+  SFTP logs in with the password in the link, else `~/.ssh/id_ed25519`, `id_ecdsa` or `id_rsa` (unencrypted), else
+  `ssh-agent`. A host listed in `~/.ssh/known_hosts` must show a listed key (`HOST_KEY_MISMATCH` otherwise); an
+  unlisted host is accepted and the result says `"host_key":"new"` with its fingerprint. dx never writes to
+  `known_hosts`.
 - **Input files** in aria2's format: tab-separated mirrors, then indented `dir=`, `out=`, `checksum=` and
   `select-file=` lines.
 - **Mirrors:** a link that fails, or is refused at once, moves on to the next mirror and keeps the bytes it already has.
 - **Work stealing:** a connection that finishes early takes the far half of the slowest connection's range, so one
   slow connection doesn't hold up the end of the download.
-- **`dx serve`:** aria2's JSON-RPC on `/jsonrpc`, over POST or the GET form, with CORS and `--rpc-secret` tokens.
-  Supported methods:
+- **`dx serve`:** aria2's JSON-RPC on `/jsonrpc`, over POST, the GET form or WebSocket (`ws://host:6800/jsonrpc`),
+  with CORS and `--rpc-secret` tokens. WebSocket clients get aria2's notifications as downloads change state:
+  `aria2.onDownloadStart`, `onDownloadPause`, `onDownloadStop`, `onDownloadComplete`, `onDownloadError`,
+  `onBtDownloadComplete`. Supported methods:
   - adding: `addUri`, `addTorrent`, `addMetalink`;
   - control: `pause`/`unpause` (and `…All`), `remove`, `shutdown`;
   - status: `tellStatus`, `tellActive`, `tellWaiting`, `tellStopped`, `getFiles`, `getUris`, `getGlobalStat`;
   - options: `getOption`/`getGlobalOption`, `changeGlobalOption`;
   - results: `purgeDownloadResult`, `removeDownloadResult`;
   - info: `getVersion`, `getSessionInfo`;
-  - `system.multicall`, `system.listMethods`.
+  - `system.multicall`, `system.listMethods`, `system.listNotifications`.
 
   `addUri` takes any link dx handles: a YouTube URL downloads the video, and a playlist adds one download per entry.
   Downloads left unfinished come back when the server restarts.
@@ -106,10 +119,12 @@ Both tools produced identical files.
 
 - **stdout:** one JSON object.
   - Success: `{"ok":true,"kind","id","name","folder","files":[absolute paths],"bytes","secs",…}`. Site downloads add
-    yt-dlp's info fields (`title`, `uploader`, `duration`, `format_id`, …).
+    yt-dlp's info fields (`title`, `uploader`, `duration`, `format_id`, …); SFTP adds `host_key` (`known` or `new`)
+    and `host_key_fingerprint`.
   - Several links: `{"ok","count","failed","results":[…]}`.
   - Failure: `{"ok":false,"code","message"}`. `code` is one of:
-    - engine and transfer codes: `HTTP_STATUS`, `NETWORK`, `NEEDS_LINK`, `CHECKSUM_MISMATCH`, `FTP_FAILED`;
+    - engine and transfer codes: `HTTP_STATUS`, `NETWORK`, `NOT_FOUND`, `NEEDS_LINK`, `CHECKSUM_MISMATCH`,
+      `FTP_FAILED`, `SFTP_FAILED`, `TLS_CERTIFICATE`, `HOST_KEY_MISMATCH`, `LOGIN_REQUIRED` (FTP/SFTP login refused);
     - site codes: `LOGIN_REQUIRED`, `GEO_BLOCKED`, `VIDEO_UNAVAILABLE`, `FORMAT_UNAVAILABLE`;
     - call codes: `USAGE`, `TIMEOUT`.
 - **stderr:** with `--progress N` (default 5, 0 = off), one JSON progress line every N seconds.
@@ -119,7 +134,7 @@ Both tools produced identical files.
 
 - **Resumable.** Each call keeps its state under `$DX_STATE` (default `~/.local/state/dx`). Run the same command again
   after a timeout or a kill and it picks up where it stopped. After a success the state is removed (`--keep-state`
-  keeps it). FTP keeps a small `.dx-ftp.json` sidecar next to the file until it is done.
+  keeps it). FTP and SFTP keep a small `.dx-ftp.json` sidecar next to the file until it is done.
 - **No seeding by default.** A finished torrent stops; `--seed-ratio` / `--seed-time` keep it seeding.
 - **Parallel-safe.** Every call listens on a random port, so several can run at once.
 - **Torrent file picks:** BitTorrent writes whole pieces, so small files next to the ones you picked may be written
@@ -127,20 +142,22 @@ Both tools produced identical files.
 
 ## Not done yet
 
-- **Formats and protocols:** SFTP, FTPS, and WebSocket for the RPC server (HTTP only).
 - **Re-encoding:** audio conversion (`--audio-format mp3`) and the rest of yt-dlp's post-processors that re-encode.
   `-x` keeps the original audio stream.
 - **Sites:** only the ones above. yt-dlp has well over a thousand extractors; dx covers the popular ones plus a
   generic page scan.
 - **Rewrapping other codecs:** HEVC, AC-3 or MP3 inside MPEG-TS still go through ffmpeg when it's installed, and
   otherwise stay a `.ts` file.
+- **FTP and SFTP extras:** `--limit-rate` doesn't apply to them, `dx info` doesn't read them, and `dx serve` can't
+  pause them (remove and add again: they resume). SFTP keys with a passphrase work only through `ssh-agent`.
 
 ## Credits and licence
 
 dx's download engine comes from [Maglev](https://github.com/Kaos599/Maglev), the Android app by Harsh Dayal
 ([@Kaos599](https://github.com/Kaos599)) and contributors, taken out of the app without its Android and JNI parts. The
-command line, the extractors (`src/extract/`), the muxers (`src/mux/`), FTP (`src/ftp.rs`) and the RPC server were
-written for dx, with yt-dlp's and aria2's behaviour as the reference.
+command line, the extractors (`src/extract/`), the muxers (`src/mux/`), FTP/FTPS (`src/ftp.rs`), SFTP (`src/sftp.rs`,
+on [russh](https://github.com/warp-tech/russh)) and the RPC server with its WebSocket were written for dx, with
+yt-dlp's and aria2's behaviour as the reference.
 
 - Maglev: GPL-3.0
 - [librqbit](https://github.com/ikatson/rqbit): Apache-2.0, vendored with Maglev's patches in `vendor/` (see `vendor/librqbit/MAGLEV_PATCH.md`)
