@@ -121,6 +121,7 @@ LINKS
   ftp:// -> FTP   ftps:// -> FTPS (implicit TLS on 990, AUTH TLS on any other port)   ftpes:// -> explicit FTPS
   sftp://[user[:pass]@]host[:port]/path -> SFTP (password, ~/.ssh/id_* keys or ssh-agent; checks known_hosts)
   .m3u8/.mpd -> stream   a page on a video site (YouTube, ...) or any page with a video -> site
+  (players embedded in a page go to their site's extractor; `dx extractors` lists the sites)
   ytsearchN:query -> the first N YouTube results       any other URL -> file
   --as torrent|file|stream|site|ftp|sftp|metalink overrides the guess.
 

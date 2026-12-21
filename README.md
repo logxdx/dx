@@ -47,10 +47,17 @@ cp target/release/dx ~/.local/bin/
 
 `--as torrent|file|stream|site|ftp|sftp|metalink` overrides the guess.
 
-**Sites:** YouTube (videos, playlists, channels, search), Vimeo, Dailymotion, Twitch (VODs, clips, live), Streamable,
-X/Twitter, Reddit, Bluesky, TikTok, Instagram, SoundCloud, Bandcamp, archive.org, Bilibili, Imgur, plus a generic
-extractor for pages that embed a video or a manifest. `dx extractors` lists them. Reddit and Instagram need
-`--cookies cookies.txt`; TikTok answers `GEO_BLOCKED` in some countries (use `--proxy`).
+**Sites:** YouTube (videos, playlists, channels, search), Vimeo (videos, showcases, channels, users), Dailymotion,
+Twitch (VODs, clips, live), Kick (VODs, clips, live), Streamable, X/Twitter, Reddit, Bluesky, TikTok, Instagram,
+Facebook (public videos and reels), Tumblr, Pinterest, 9GAG, Telegram (public channel posts), SoundCloud, Bandcamp,
+Mixcloud, archive.org, Bilibili, Niconico, Imgur, Coub, TED, Odysee/LBRY, BitChute, PeerTube (any instance), and the
+player platforms sites embed: JW Player, Brightcove, Wistia, Kaltura, Vidyard and Loom. The generic extractor reads
+any other page: a player of any site above embedded in it is handed to that site's extractor (several make a
+playlist), then JSON-LD `VideoObject`/`AudioObject`, `og:video`/`og:audio`, `<video>`/`<audio>` tags, HLS/DASH links
+in its scripts, and its oEmbed document. `dx extractors` lists them. Reddit and Instagram need
+`--cookies cookies.txt`; TikTok answers `GEO_BLOCKED` in some countries (use `--proxy`). A site behind a bot check
+(Cloudflare and the like, e.g. Rumble from some networks) answers `BLOCKED`; DRM-protected media answers
+`DRM_PROTECTED`.
 
 ## As a yt-dlp replacement
 
@@ -144,8 +151,9 @@ Both tools produced identical files.
 
 - **Re-encoding:** audio conversion (`--audio-format mp3`) and the rest of yt-dlp's post-processors that re-encode.
   `-x` keeps the original audio stream.
-- **Sites:** only the ones above. yt-dlp has well over a thousand extractors; dx covers the popular ones plus a
-  generic page scan.
+- **Sites:** only the ones above, plus the players they embed. yt-dlp has well over a thousand extractors; dx
+  covers the popular sites and player platforms plus a generic page scan. Not done: Rumble and Newgrounds (bot
+  checks), Audiomack (signed API), and anything that needs a login form or a JavaScript challenge.
 - **Rewrapping other codecs:** HEVC, AC-3 or MP3 inside MPEG-TS still go through ffmpeg when it's installed, and
   otherwise stay a `.ts` file.
 - **FTP and SFTP extras:** `--limit-rate` doesn't apply to them, `dx info` doesn't read them, and `dx serve` can't

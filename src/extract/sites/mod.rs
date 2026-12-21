@@ -44,7 +44,7 @@ use super::{Extracted, Http, Result};
 
 /// The extractors dx has, for `dx extractors`.
 pub const NAMES: &[&str] = &[
-    "youtube", "youtube:playlist", "youtube:tab", "youtube:search", "vimeo", "dailymotion", "twitch", "streamable",
+    "youtube", "youtube:playlist", "youtube:tab", "youtube:search", "vimeo", "vimeo:playlist", "dailymotion", "twitch", "streamable",
     "twitter", "reddit", "bluesky", "tiktok", "instagram", "facebook", "soundcloud", "bandcamp", "archive.org",
     "bilibili", "imgur", "telegram", "peertube", "peertube:playlist", "jwplatform", "brightcove", "wistia", "kaltura",
     "vidyard", "loom", "kick:live", "kick:vod", "kick:clip", "odysee", "mixcloud", "coub", "ted", "niconico", "bitchute",

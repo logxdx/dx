@@ -9,7 +9,81 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 pub fn matches(url: &str) -> bool {
-    video_ref(url).is_some()
+    video_ref(url).is_some() || list_ref(url).is_some()
+}
+
+const RESERVED: &[&str] = &[
+    "features", "upgrade", "watch", "log_in", "join", "solutions", "enterprise", "pricing", "about", "blog", "help",
+    "categories", "channels", "groups", "album", "showcase", "search", "settings", "upload", "home", "manage", "ott",
+    "stock", "create", "live", "event", "watchlater", "explore", "for-hire", "partners", "jobs", "legal", "terms",
+    "privacy", "cookie_policy", "site_map", "integrations", "professionals", "business", "plus", "pro", "premium",
+    "starter", "standard", "advanced", "api", "apps", "user", "ondemand", "tv", "_next", "people", "videoschool",
+];
+
+/// A showcase, channel or user, as (API path of its videos, API path of its name, page link).
+fn list_ref(url: &str) -> Option<(String, String, String)> {
+    if host(url) != "vimeo.com" || video_ref(url).is_some() {
+        return None;
+    }
+    let p = path_parts(url);
+    let p: Vec<&str> = p.iter().map(String::as_str).collect();
+    let ok = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    match p.as_slice() {
+        ["showcase" | "album", id, ..] if id.chars().all(|c| c.is_ascii_digit()) => {
+            Some((format!("albums/{id}/videos"), format!("albums/{id}"), format!("https://vimeo.com/showcase/{id}")))
+        }
+        ["channels", name] | ["channels", name, "videos"] if ok(name) => {
+            Some((format!("channels/{name}/videos"), format!("channels/{name}"), format!("https://vimeo.com/channels/{name}")))
+        }
+        [user] | [user, "videos"] if ok(user) && !user.chars().all(|c| c.is_ascii_digit()) && !RESERVED.contains(user) => {
+            Some((format!("users/{user}/videos"), format!("users/{user}"), format!("https://vimeo.com/{user}")))
+        }
+        _ => None,
+    }
+}
+
+async fn viewer_jwt(http: &Http) -> Result<String> {
+    let viewer = http.get_json("https://vimeo.com/_next/viewer", &[("Accept", "application/json")]).await?;
+    jstr(&viewer, &["jwt"]).ok_or_else(|| ExtractError::parse("Vimeo gave no viewer token"))
+}
+
+/// The videos of a showcase, channel or user, through the API (at most 5000).
+async fn extract_list(http: &Http, url: &str) -> Result<Extracted> {
+    let (videos, info, page) = list_ref(url).ok_or_else(|| ExtractError::unsupported(url))?;
+    let auth = format!("jwt {}", viewer_jwt(http).await?);
+    let h = [("Authorization", auth.as_str()), ("Accept", "application/vnd.vimeo.*+json; version=3.4.10")];
+    let meta = http.get_json(&format!("https://api.vimeo.com/{info}?fields=name,user.name"), &h).await.map_err(|e| {
+        if e.code == "NOT_FOUND" || e.code == "HTTP_FORBIDDEN" {
+            ExtractError::unavailable("Vimeo: not found, or private (a password-protected showcase needs a browser session: --cookies)")
+        } else {
+            e
+        }
+    })?;
+    let mut entries = Vec::new();
+    let mut next = Some(format!("/{videos}?fields=uri,name,duration,link,user.name&per_page=100"));
+    while let Some(path) = next.take() {
+        let d = http.get_json(&format!("https://api.vimeo.com{path}"), &h).await?;
+        for v in d["data"].as_array().into_iter().flatten() {
+            let Some(id) = jstr(v, &["uri"]).and_then(|u| u.rsplit('/').next().map(str::to_string)) else { continue };
+            entries.push(crate::extract::Entry {
+                url: jstr(v, &["link"]).filter(|l| l.contains("vimeo.com/")).unwrap_or_else(|| format!("https://vimeo.com/{id}")),
+                id: Some(id),
+                title: jstr(v, &["name"]),
+                duration: jnum(v, &["duration"]),
+                uploader: jstr(v, &["user", "name"]),
+            });
+        }
+        next = jstr(&d, &["paging", "next"]).filter(|_| entries.len() < 5000);
+    }
+    let id = page.rsplit('/').next().unwrap_or_default().to_string();
+    Ok(Extracted::Playlist(crate::extract::Playlist {
+        title: jstr(&meta, &["name"]).unwrap_or_else(|| id.clone()),
+        id,
+        extractor: "vimeo:playlist".into(),
+        webpage_url: page,
+        uploader: jstr(&meta, &["user", "name"]),
+        entries,
+    }))
 }
 
 /// The video id and the unlisted hash, if any.
@@ -19,7 +93,9 @@ fn video_ref(url: &str) -> Option<(String, Option<String>)> {
         return None;
     }
     let p = path_parts(url);
-    let i = p.iter().position(|s| s.len() >= 5 && s.chars().all(|c| c.is_ascii_digit()))?;
+    // `showcase/<showcase id>/video/<id>`: the number after `showcase` is not the video.
+    let skip = if matches!(p.first().map(String::as_str), Some("showcase" | "album")) { 2 } else { 0 };
+    let i = p.iter().skip(skip).position(|s| s.len() >= 5 && s.chars().all(|c| c.is_ascii_digit()))? + skip;
     if h == "vimeo.com" && i > 0 && !matches!(p[0].as_str(), "channels" | "groups" | "album" | "showcase" | "video") {
         return None;
     }
@@ -30,8 +106,7 @@ fn video_ref(url: &str) -> Option<(String, Option<String>)> {
 }
 
 async fn config_url_from_api(http: &Http, id: &str, hash: Option<&str>) -> Result<(String, Value)> {
-    let viewer = http.get_json("https://vimeo.com/_next/viewer", &[("Accept", "application/json")]).await?;
-    let jwt = jstr(&viewer, &["jwt"]).ok_or_else(|| ExtractError::parse("Vimeo gave no viewer token"))?;
+    let jwt = viewer_jwt(http).await?;
     let key = match hash {
         Some(h) => format!("{id}:{h}"),
         None => id.to_string(),
@@ -51,6 +126,9 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
     // An embed found by the generic extractor carries the page it was on: embed-only videos check it.
     let (url, embedder) = unsmuggle_referer(url);
     let url = url.as_str();
+    if video_ref(url).is_none() && list_ref(url).is_some() {
+        return extract_list(http, url).await;
+    }
     let (id, hash) = video_ref(url).ok_or_else(|| ExtractError::unsupported(url))?;
     let player_cfg = || {
         let mut u = format!("https://player.vimeo.com/video/{id}/config");
@@ -59,12 +137,20 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
         }
         u
     };
-    let (config, api) = match config_url_from_api(http, &id, hash.as_deref()).await {
-        Ok((cfg_url, api)) => (http.get_json(&cfg_url, &[]).await?, api),
-        // An embed-only or private-link video: the player config, as the embedding page would load it.
-        Err(e) => match http.get_json(&player_cfg(), &[("Referer", embedder.as_deref().unwrap_or("https://vimeo.com/"))]).await {
-            Ok(c) => (c, Value::Null),
-            Err(_) => return Err(e),
+    // Found embedded in a page: the player config as that page loads it (embed-only videos check the Referer).
+    let embedded = match &embedder {
+        Some(r) => http.get_json(&player_cfg(), &[("Referer", r)]).await.ok().filter(|c| c["request"]["files"].is_object()),
+        None => None,
+    };
+    let (config, api) = match embedded {
+        Some(c) => (c, Value::Null),
+        None => match config_url_from_api(http, &id, hash.as_deref()).await {
+            Ok((cfg_url, api)) => (http.get_json(&cfg_url, &[]).await?, api),
+            // An embed-only or private-link video: the player config, as the embedding page would load it.
+            Err(e) => match http.get_json(&player_cfg(), &[("Referer", embedder.as_deref().unwrap_or("https://vimeo.com/"))]).await {
+                Ok(c) => (c, Value::Null),
+                Err(_) => return Err(e),
+            },
         },
     };
     let video = &config["video"];
@@ -94,7 +180,9 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
         formats.push(f);
     }
     if formats.is_empty() {
-        return Err(ExtractError::unavailable("Vimeo returned no streams for this video"));
+        return Err(ExtractError::unavailable(
+            "Vimeo returned no streams for this video (private, removed, or embed-only: pass --referer with the page that embeds it)",
+        ));
     }
     let mut subtitles: BTreeMap<String, Vec<Subtitle>> = BTreeMap::new();
     for t in config["request"]["text_tracks"].as_array().into_iter().flatten() {
@@ -148,5 +236,15 @@ mod tests {
         assert_eq!(super::video_ref("https://vimeo.com/channels/keypeele/75629013"), Some(("75629013".into(), None)));
         assert_eq!(super::video_ref("https://vimeo.com/123456789/0a1b2c3d4e"), Some(("123456789".into(), Some("0a1b2c3d4e".into()))));
         assert_eq!(super::video_ref("https://vimeo.com/user12345678"), None);
+        assert_eq!(super::video_ref("https://vimeo.com/showcase/3253534/video/119195465"), Some(("119195465".into(), None)));
+        assert_eq!(super::video_ref("https://vimeo.com/showcase/3253534"), None);
+        let l = |u: &str| super::list_ref(u).map(|(v, _, _)| v);
+        assert_eq!(l("https://vimeo.com/showcase/3253534").as_deref(), Some("albums/3253534/videos"));
+        assert_eq!(l("https://vimeo.com/album/2632481").as_deref(), Some("albums/2632481/videos"));
+        assert_eq!(l("https://vimeo.com/channels/tributes").as_deref(), Some("channels/tributes/videos"));
+        assert_eq!(l("https://vimeo.com/user20132939/videos").as_deref(), Some("users/user20132939/videos"));
+        assert_eq!(l("https://vimeo.com/showcase/3253534/video/119195465"), None);
+        assert_eq!(l("https://vimeo.com/features"), None);
+        assert_eq!(l("https://vimeo.com/56015672"), None);
     }
 }
