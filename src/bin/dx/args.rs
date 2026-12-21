@@ -222,7 +222,7 @@ pub fn parse_args(args: &[String]) -> Result<Opts, String> {
             Some((f, v)) if f.starts_with("--") => (f.to_string(), Some(v.to_string())),
             _ => (a.clone(), None),
         };
-        let mut val = |it: &mut std::iter::Peekable<std::slice::Iter<String>>| -> Result<String, String> {
+        let val = |it: &mut std::iter::Peekable<std::slice::Iter<String>>| -> Result<String, String> {
             match &inline {
                 Some(v) => Ok(v.clone()),
                 None => need(it, &flag),

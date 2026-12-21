@@ -5,14 +5,17 @@
 //! `addUri` of a YouTube link downloads the video, and a playlist adds one download per entry).
 //!
 //! HTTP POST (or aria2's GET form) on `/jsonrpc`, port 6800 by default, localhost unless `--rpc-listen-all`,
-//! `--rpc-secret` checked as aria2 does (`"token:<secret>"` as the first parameter). WebSocket is not served.
+//! `--rpc-secret` checked as aria2 does (`"token:<secret>"` as the first parameter). The same path also speaks
+//! WebSocket (RFC 6455, written here by hand): each text message is a request or a batch, answered as over HTTP,
+//! and every open socket gets aria2's notifications (`aria2.onDownloadStart`, `onDownloadComplete`, ...) as
+//! downloads change state.
 
 use crate::args::{guess_kind, parse_index_list, parse_rate, Input, Kind, Opts};
 use crate::run::{Produced, Runner};
 use crate::{base_dir, http_for, produce, runtime, start_engine, stop_engine, Ctx, Outcome, Pending};
 use dx_core::MaglevEngine;
 use serde_json::{json, Value};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -27,7 +30,6 @@ struct Job {
     gid: String,
     /// The runner's id (engine id, or `ftp_...`); none while a site link is still being read.
     id: Option<String>,
-    input: String,
     uris: Vec<String>,
     dir: PathBuf,
     torrent: bool,
@@ -42,7 +44,22 @@ struct State {
     jobs: Vec<Job>,
     base: Opts,
     engine: Arc<MaglevEngine>,
+    /// What each gid last looked like to the notifier, so it reports changes rather than states.
+    seen: HashMap<String, Seen>,
 }
+
+/// The notifier's memory of one download.
+#[derive(Default)]
+struct Seen {
+    /// The aria2 status at the last pass; empty before the first.
+    status: &'static str,
+    started: bool,
+    /// `onBtDownloadComplete` went out (a torrent that keeps seeding gets it before its `onDownloadComplete`).
+    bt_done: bool,
+}
+
+/// A WebSocket's writing side, shared by its reader (answers) and the notifier.
+type WsWriter = Arc<Mutex<TcpStream>>;
 
 struct Server {
     state: Mutex<State>,
@@ -50,6 +67,9 @@ struct Server {
     session: String,
     gids: AtomicU64,
     quit: AtomicBool,
+    /// Open WebSockets, by a connection number.
+    sockets: Mutex<Vec<(u64, WsWriter)>>,
+    socket_n: AtomicU64,
 }
 
 #[derive(Debug)]
@@ -186,7 +206,6 @@ impl Server {
                 let mut job = Job {
                     gid: gid.clone(),
                     id: None,
-                    input: input.link.clone(),
                     uris: uris.clone(),
                     dir: base_dir(&o),
                     torrent,
@@ -227,30 +246,53 @@ fn pause_engine(engine: &Arc<MaglevEngine>, id: &str, torrent: bool) {
     }
 }
 
-/// aria2's status object for a job, every number as a string.
-fn status_of(st: &State, j: &Job) -> Value {
-    let item = j.id.as_deref().and_then(|id| st.runner.last(id)).cloned().unwrap_or(Value::Null);
-    let num = |v: &Value| v.as_u64().unwrap_or(0).to_string();
-    let (status, done, total, down, up, conns) = if let Some(r) = &j.result {
-        let ok = r["ok"].as_bool() == Some(true);
-        let bytes = r["bytes"].as_u64().unwrap_or(0).to_string();
-        (if j.removed { "removed" } else if ok { "complete" } else { "error" }, bytes.clone(), bytes, "0".into(), "0".into(), "0".into())
+/// The runner's last snapshot of a job (null before the first, or once it ended).
+fn item_of(st: &State, j: &Job) -> Value {
+    j.id.as_deref().and_then(|id| st.runner.last(id)).cloned().unwrap_or(Value::Null)
+}
+
+/// aria2's status word for a job: active, waiting, paused, complete, error or removed.
+fn status_name(j: &Job, item: &Value) -> &'static str {
+    let state = item["state"].as_str().unwrap_or("");
+    if let Some(r) = &j.result {
+        if j.removed {
+            "removed"
+        } else if r["ok"].as_bool() == Some(true) {
+            "complete"
+        } else {
+            "error"
+        }
     } else if j.torrent {
-        let total = item["included_bytes"].as_u64().filter(|b| *b > 0).or(item["total_bytes"].as_u64());
-        let state = item["state"].as_str().unwrap_or("");
-        let status = if j.paused { "paused" } else if item.is_null() || state == "QUEUED" { "waiting" } else { "active" };
-        (status, num(&item["progress_bytes"]), total.unwrap_or(0).to_string(), num(&item["down_bps"]), num(&item["up_bps"]), num(&item["peers_live"]))
-    } else {
-        let state = item["state"].as_str().unwrap_or("");
-        let status = if j.paused || state == "paused" {
+        if j.paused {
             "paused"
-        } else if item.is_null() || matches!(state, "queued" | "resolving") {
+        } else if item.is_null() || state == "QUEUED" {
             "waiting"
         } else {
             "active"
-        };
+        }
+    } else if j.paused || state == "paused" {
+        "paused"
+    } else if item.is_null() || matches!(state, "queued" | "resolving") {
+        "waiting"
+    } else {
+        "active"
+    }
+}
+
+/// aria2's status object for a job, every number as a string.
+fn status_of(st: &State, j: &Job) -> Value {
+    let item = item_of(st, j);
+    let num = |v: &Value| v.as_u64().unwrap_or(0).to_string();
+    let status = status_name(j, &item);
+    let (done, total, down, up, conns) = if let Some(r) = &j.result {
+        let bytes = r["bytes"].as_u64().unwrap_or(0).to_string();
+        (bytes.clone(), bytes, "0".into(), "0".into(), "0".into())
+    } else if j.torrent {
+        let total = item["included_bytes"].as_u64().filter(|b| *b > 0).or(item["total_bytes"].as_u64());
+        (num(&item["progress_bytes"]), total.unwrap_or(0).to_string(), num(&item["down_bps"]), num(&item["up_bps"]), num(&item["peers_live"]))
+    } else {
         let conns = item["connections"].as_u64().unwrap_or(if status == "active" { 1 } else { 0 });
-        (status, num(&item["downloaded"]), num(&item["size"]), num(&item["down_bps"]), "0".into(), conns.to_string())
+        (num(&item["downloaded"]), num(&item["size"]), num(&item["down_bps"]), "0".into(), conns.to_string())
     };
     let dir = item["folder"].as_str().or(item["output_folder"].as_str()).map(str::to_string)
         .or_else(|| j.result.as_ref().and_then(|r| r["folder"].as_str().map(str::to_string)))
@@ -524,7 +566,7 @@ impl Server {
                 Ok(json!("OK"))
             }
             "system.listMethods" => Ok(json!(METHODS)),
-            "system.listNotifications" => Ok(json!([])),
+            "system.listNotifications" => Ok(json!(NOTIFICATIONS)),
             "system.multicall" => {
                 let calls = p(0).as_array().cloned().unwrap_or_default();
                 Ok(json!(calls
@@ -571,6 +613,252 @@ const METHODS: &[&str] = &[
     "system.multicall", "system.listMethods", "system.listNotifications",
 ];
 
+const NOTIFICATIONS: &[&str] = &[
+    "aria2.onDownloadStart", "aria2.onDownloadPause", "aria2.onDownloadStop", "aria2.onDownloadComplete",
+    "aria2.onDownloadError", "aria2.onBtDownloadComplete",
+];
+
+/// The notifications a pass owes: every job's status against the last pass. aria2 sends them as things happen; dx
+/// sees state through the runner's poll, so a download that started and finished between two passes still gets its
+/// `onDownloadStart` (then `onDownloadComplete`), and a torrent its `onBtDownloadComplete` before the final one.
+fn transitions(st: &mut State) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    let mut seen = std::mem::take(&mut st.seen);
+    for j in &st.jobs {
+        let item = item_of(st, j);
+        let now = status_name(j, &item);
+        let s = seen.entry(j.gid.clone()).or_default();
+        let before = s.status;
+        if now == before {
+            // Still active: a torrent that has every piece and goes on seeding.
+            let seeding = item["state"] == "SEEDING" || item["finished"].as_bool() == Some(true);
+            if j.torrent && now == "active" && seeding && !s.bt_done {
+                s.bt_done = true;
+                out.push(("aria2.onBtDownloadComplete", j.gid.clone()));
+            }
+            continue;
+        }
+        s.status = now;
+        match now {
+            "active" => {
+                s.started = true;
+                out.push(("aria2.onDownloadStart", j.gid.clone()));
+            }
+            // A download added paused was never running, so there is nothing to report as paused.
+            "paused" if !before.is_empty() => out.push(("aria2.onDownloadPause", j.gid.clone())),
+            "complete" => {
+                if !s.started {
+                    s.started = true;
+                    out.push(("aria2.onDownloadStart", j.gid.clone()));
+                }
+                if j.torrent && !s.bt_done {
+                    s.bt_done = true;
+                    out.push(("aria2.onBtDownloadComplete", j.gid.clone()));
+                }
+                out.push(("aria2.onDownloadComplete", j.gid.clone()));
+            }
+            "error" => out.push(("aria2.onDownloadError", j.gid.clone())),
+            "removed" => out.push(("aria2.onDownloadStop", j.gid.clone())),
+            _ => {}
+        }
+    }
+    // Results the client cleared are forgotten.
+    seen.retain(|gid, _| st.jobs.iter().any(|j| &j.gid == gid));
+    st.seen = seen;
+    out
+}
+
+impl Server {
+    /// Sends each notification to every open WebSocket. One that can't take it (gone, or stuck past the write
+    /// timeout) is closed, which also ends its reader.
+    fn notify(&self, events: &[(&'static str, String)]) {
+        if events.is_empty() {
+            return;
+        }
+        let sockets: Vec<(u64, WsWriter)> = self.sockets.lock().unwrap().clone();
+        if sockets.is_empty() {
+            return;
+        }
+        let frames: Vec<Vec<u8>> = events
+            .iter()
+            .map(|(method, gid)| ws_frame(OP_TEXT, json!({"jsonrpc": "2.0", "method": method, "params": [{"gid": gid}]}).to_string().as_bytes()))
+            .collect();
+        let mut dead = Vec::new();
+        for (n, w) in &sockets {
+            let mut w = w.lock().unwrap();
+            if frames.iter().any(|f| w.write_all(f).is_err()) {
+                let _ = w.shutdown(std::net::Shutdown::Both);
+                dead.push(*n);
+            }
+        }
+        if !dead.is_empty() {
+            self.sockets.lock().unwrap().retain(|(n, _)| !dead.contains(n));
+        }
+    }
+}
+
+// WebSocket (RFC 6455), server side.
+
+const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const OP_CONT: u8 = 0x0;
+const OP_TEXT: u8 = 0x1;
+const OP_BINARY: u8 = 0x2;
+const OP_CLOSE: u8 = 0x8;
+const OP_PING: u8 = 0x9;
+const OP_PONG: u8 = 0xA;
+/// The largest message taken, the same cap as an HTTP body.
+const WS_MAX: usize = 64 << 20;
+
+/// Standard base64 with padding (the handshake's accept key).
+fn b64_encode(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            out.push(if i <= c.len() { T[(n >> (18 - 6 * i)) as usize & 63] as char } else { '=' });
+        }
+    }
+    out
+}
+
+/// `Sec-WebSocket-Accept` for a client's `Sec-WebSocket-Key`.
+fn ws_accept(key: &str) -> String {
+    use sha1::Digest;
+    b64_encode(&sha1::Sha1::digest(format!("{}{WS_GUID}", key.trim()).as_bytes()))
+}
+
+/// One server frame: final, unmasked (servers never mask).
+fn ws_frame(op: u8, payload: &[u8]) -> Vec<u8> {
+    let mut f = Vec::with_capacity(payload.len() + 10);
+    f.push(0x80 | op);
+    match payload.len() {
+        n if n < 126 => f.push(n as u8),
+        n if n <= 0xffff => {
+            f.push(126);
+            f.extend_from_slice(&(n as u16).to_be_bytes());
+        }
+        n => {
+            f.push(127);
+            f.extend_from_slice(&(n as u64).to_be_bytes());
+        }
+    }
+    f.extend_from_slice(payload);
+    f
+}
+
+struct WsFrame {
+    fin: bool,
+    op: u8,
+    payload: Vec<u8>,
+}
+
+/// Why a socket gets closed: the close code sent to the client.
+enum WsFail {
+    /// The connection ended or broke; nothing to send.
+    Gone,
+    Close(u16),
+}
+
+/// Reads one client frame and unmasks it. Clients must mask, control frames must be short and whole, and the
+/// reserved bits must be clear (no extension is negotiated).
+fn ws_read(r: &mut impl Read) -> Result<WsFrame, WsFail> {
+    let mut h = [0u8; 2];
+    r.read_exact(&mut h).map_err(|_| WsFail::Gone)?;
+    let (fin, op, masked) = (h[0] & 0x80 != 0, h[0] & 0x0f, h[1] & 0x80 != 0);
+    let mut len = (h[1] & 0x7f) as u64;
+    if len == 126 {
+        let mut b = [0u8; 2];
+        r.read_exact(&mut b).map_err(|_| WsFail::Gone)?;
+        len = u16::from_be_bytes(b) as u64;
+    } else if len == 127 {
+        let mut b = [0u8; 8];
+        r.read_exact(&mut b).map_err(|_| WsFail::Gone)?;
+        len = u64::from_be_bytes(b);
+    }
+    if h[0] & 0x70 != 0 || !masked || (op >= OP_CLOSE && (!fin || len > 125)) {
+        return Err(WsFail::Close(1002));
+    }
+    if len > WS_MAX as u64 {
+        return Err(WsFail::Close(1009));
+    }
+    let mut mask = [0u8; 4];
+    r.read_exact(&mut mask).map_err(|_| WsFail::Gone)?;
+    let mut payload = vec![0u8; len as usize];
+    r.read_exact(&mut payload).map_err(|_| WsFail::Gone)?;
+    for (i, b) in payload.iter_mut().enumerate() {
+        *b ^= mask[i & 3];
+    }
+    Ok(WsFrame { fin, op, payload })
+}
+
+/// A WebSocket after its handshake: requests in, answers and notifications out, until either side closes.
+fn serve_ws(server: &Server, mut r: BufReader<TcpStream>, stream: TcpStream, key: &str) {
+    let head = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+        ws_accept(key)
+    );
+    // An idle socket stays open as long as the client wants it; a client that stops reading is dropped.
+    let _ = stream.set_read_timeout(None);
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let w: WsWriter = Arc::new(Mutex::new(stream));
+    if w.lock().unwrap().write_all(head.as_bytes()).is_err() {
+        return;
+    }
+    let n = server.socket_n.fetch_add(1, Ordering::Relaxed);
+    server.sockets.lock().unwrap().push((n, w.clone()));
+    let send = |op: u8, payload: &[u8]| w.lock().unwrap().write_all(&ws_frame(op, payload)).is_ok();
+    // A message split over continuation frames, collected until its final frame.
+    let mut partial: Option<Vec<u8>> = None;
+    let close_code = loop {
+        let f = match ws_read(&mut r) {
+            Ok(f) => f,
+            Err(WsFail::Gone) => break None,
+            Err(WsFail::Close(code)) => break Some(code),
+        };
+        let message = match (f.op, partial.as_mut()) {
+            (OP_CLOSE, _) => {
+                // Echo the client's code (the first two bytes), as the closing handshake asks.
+                let _ = send(OP_CLOSE, f.payload.get(..2).unwrap_or(&[]));
+                break None;
+            }
+            (OP_PING, _) => {
+                if !send(OP_PONG, &f.payload) {
+                    break None;
+                }
+                continue;
+            }
+            (OP_PONG, _) => continue,
+            (OP_TEXT | OP_BINARY, None) if f.fin => f.payload,
+            (OP_TEXT | OP_BINARY, None) => {
+                partial = Some(f.payload);
+                continue;
+            }
+            (OP_CONT, Some(buf)) => {
+                if buf.len() + f.payload.len() > WS_MAX {
+                    break Some(1009);
+                }
+                buf.extend_from_slice(&f.payload);
+                if !f.fin {
+                    continue;
+                }
+                partial.take().unwrap_or_default()
+            }
+            // A continuation with nothing to continue, a new message inside another, an unknown opcode.
+            _ => break Some(1002),
+        };
+        let out = server.handle_body(&message);
+        if !send(OP_TEXT, out.to_string().as_bytes()) {
+            break None;
+        }
+    };
+    if let Some(code) = close_code {
+        let _ = send(OP_CLOSE, &code.to_be_bytes());
+    }
+    server.sockets.lock().unwrap().retain(|(k, _)| *k != n);
+    let _ = w.lock().unwrap().shutdown(std::net::Shutdown::Both);
+}
+
 fn respond(stream: &mut TcpStream, code: &str, body: &[u8], ctype: &str) {
     let head = format!(
         "HTTP/1.1 {code}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: POST, GET, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nAccess-Control-Max-Age: 1728000\r\nConnection: close\r\n\r\n",
@@ -598,6 +886,7 @@ fn serve_conn(server: &Server, mut stream: TcpStream) {
     let (method, target) = (parts.next().unwrap_or("").to_string(), parts.next().unwrap_or("/").to_string());
     let mut len = 0usize;
     let mut upgrade = false;
+    let (mut ws_key, mut ws_version) = (None, String::new());
     loop {
         let mut h = String::new();
         if r.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
@@ -607,6 +896,8 @@ fn serve_conn(server: &Server, mut stream: TcpStream) {
         match k.trim().to_ascii_lowercase().as_str() {
             "content-length" => len = v.trim().parse().unwrap_or(0),
             "upgrade" => upgrade = v.trim().eq_ignore_ascii_case("websocket"),
+            "sec-websocket-key" => ws_key = Some(v.trim().to_string()),
+            "sec-websocket-version" => ws_version = v.trim().to_string(),
             _ => {}
         }
     }
@@ -615,7 +906,14 @@ fn serve_conn(server: &Server, mut stream: TcpStream) {
         return respond(&mut stream, "404 Not Found", b"", "text/plain");
     }
     if upgrade {
-        return respond(&mut stream, "400 Bad Request", b"dx serves JSON-RPC over HTTP only (no WebSocket)", "text/plain");
+        let Some(key) = ws_key.filter(|_| method == "GET") else {
+            return respond(&mut stream, "400 Bad Request", b"a WebSocket handshake is a GET with Sec-WebSocket-Key", "text/plain");
+        };
+        if ws_version != "13" {
+            let _ = stream.write_all(b"HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+        }
+        return serve_ws(server, r, stream, &key);
     }
     match method.as_str() {
         "OPTIONS" => respond(&mut stream, "200 OK", b"", "text/plain"),
@@ -671,7 +969,6 @@ pub fn run(o: &Opts) -> Outcome {
                 jobs.push(Job {
                     gid: format!("{:016x}", crate::fnv64(id)),
                     id: Some(id.to_string()),
-                    input: input.clone(),
                     uris: vec![input],
                     dir: folder,
                     torrent,
@@ -683,27 +980,37 @@ pub fn run(o: &Opts) -> Outcome {
         }
     }
     let server = Arc::new(Server {
-        state: Mutex::new(State { runner, jobs, base: o.clone(), engine: engine.clone() }),
+        state: Mutex::new(State { runner, jobs, base: o.clone(), engine: engine.clone(), seen: HashMap::new() }),
         secret: o.rpc_secret.clone().filter(|s| !s.is_empty()),
         session: format!("{:016x}", crate::fnv64(&format!("{:?}{}", std::time::SystemTime::now(), std::process::id()))),
         gids: AtomicU64::new(0),
         quit: AtomicBool::new(false),
+        sockets: Mutex::new(Vec::new()),
+        socket_n: AtomicU64::new(0),
     });
-    eprintln!("{}", json!({"event": "listening", "rpc": format!("http://{host}:{port}/jsonrpc"), "dir": base.to_string_lossy(), "secret": server.secret.is_some()}));
+    eprintln!(
+        "{}",
+        json!({"event": "listening", "rpc": format!("http://{host}:{port}/jsonrpc"), "ws": format!("ws://{host}:{port}/jsonrpc"),
+            "dir": base.to_string_lossy(), "secret": server.secret.is_some()})
+    );
 
-    // The runner's pass: ended jobs get their result.
+    // The runner's pass: ended jobs get their result, and status changes go out to the WebSockets.
     {
         let server = server.clone();
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_millis(200));
-            let mut st = server.state.lock().unwrap();
-            if let Ok(done) = st.runner.step() {
-                for (id, v) in done {
-                    if let Some(j) = st.jobs.iter_mut().find(|j| j.id.as_deref() == Some(id.as_str()) && j.result.is_none()) {
-                        j.result = Some(v);
+            let events = {
+                let mut st = server.state.lock().unwrap();
+                if let Ok(done) = st.runner.step() {
+                    for (id, v) in done {
+                        if let Some(j) = st.jobs.iter_mut().find(|j| j.id.as_deref() == Some(id.as_str()) && j.result.is_none()) {
+                            j.result = Some(v);
+                        }
                     }
                 }
-            }
+                transitions(&mut st)
+            };
+            server.notify(&events);
         });
     }
     let _ = listener.set_nonblocking(true);
@@ -739,6 +1046,30 @@ mod tests {
         let l: Vec<Value> = (0..5).map(|i| json!(i)).collect();
         assert_eq!(page(l.clone(), 1, 2), vec![json!(1), json!(2)]);
         assert_eq!(page(l, -1, 2), vec![json!(4), json!(3)]);
+    }
+
+    #[test]
+    fn websocket_handshake_and_frames() {
+        // RFC 6455's own example.
+        assert_eq!(ws_accept("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+        for s in ["", "f", "fo", "foo", "foob", "fooba", "foobar"] {
+            assert_eq!(b64(&b64_encode(s.as_bytes())).unwrap(), s.as_bytes());
+        }
+        assert_eq!(b64_encode(b"fo"), "Zm8=");
+        // A masked client frame ("Hello", RFC 6455 5.7), then a 300-byte one with a 16-bit length.
+        let mut bytes = vec![0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58];
+        let long: Vec<u8> = (0..300u32).map(|i| i as u8).collect();
+        bytes.extend([0x02, 0xfe, 0x01, 0x2c, 1, 2, 3, 4]);
+        bytes.extend(long.iter().enumerate().map(|(i, b)| b ^ [1, 2, 3, 4][i & 3]));
+        let mut r = std::io::Cursor::new(bytes);
+        let f = ws_read(&mut r).ok().unwrap();
+        assert!(f.fin && f.op == OP_TEXT && f.payload == b"Hello");
+        let f = ws_read(&mut r).ok().unwrap();
+        assert!(!f.fin && f.op == OP_BINARY && f.payload == long);
+        // Unmasked: a protocol error.
+        assert!(matches!(ws_read(&mut std::io::Cursor::new(vec![0x81, 0x01, b'x'])), Err(WsFail::Close(1002))));
+        assert_eq!(ws_frame(OP_TEXT, b"Hi"), vec![0x81, 2, b'H', b'i']);
+        assert_eq!(&ws_frame(OP_TEXT, &[0; 200])[..4], &[0x81, 126, 0, 200]);
     }
 
     #[test]
