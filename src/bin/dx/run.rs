@@ -1,0 +1,486 @@
+//! Runs downloads through the engine: adds jobs as a producer yields them, polls the engine, joins split video and
+//! audio, falls back to mirrors, verifies checksums, and collects one result per job.
+
+use crate::args::{Kind, Opts};
+use crate::{mux, Outcome};
+use dx_core::{EngineError, MaglevEngine};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const POLL: Duration = Duration::from_millis(100);
+
+/// One download for the engine.
+#[derive(Debug, Clone)]
+pub enum JobSpec {
+    Torrent {
+        source: String,
+        folder: PathBuf,
+        files: Option<Vec<u32>>,
+    },
+    Link {
+        url: String,
+        folder: PathBuf,
+        name: Option<String>,
+        /// `Cookie`, `Referer`, `User-Agent`, `Origin`.
+        headers: BTreeMap<String, String>,
+        /// An HLS/DASH variant: `{"kind","variant_id","audio_id"}`.
+        stream: Option<Value>,
+        /// A video and an audio file to join: `{"video":{url,size},"audio":{url,size}}`.
+        parts: Option<Value>,
+        mirrors: Vec<String>,
+        checksum: Option<String>,
+        kind: Kind,
+    },
+}
+
+/// What a finished job reports besides its files (a site's title, extractor, chosen formats...).
+pub type Extra = serde_json::Map<String, Value>;
+
+pub struct Tracked {
+    id: String,
+    spec: JobSpec,
+    extra: Extra,
+    input: String,
+    resumed: bool,
+    retried: bool,
+    mirror: usize,
+    muxing: bool,
+    added: Instant,
+    last: Option<Value>,
+}
+
+impl Tracked {
+    fn is_torrent(&self) -> bool {
+        matches!(self.spec, JobSpec::Torrent { .. })
+    }
+    fn kind(&self) -> Kind {
+        match &self.spec {
+            JobSpec::Torrent { .. } => Kind::Torrent,
+            JobSpec::Link { kind, .. } => *kind,
+        }
+    }
+}
+
+/// Something to download, or a result already known (an extraction failure, a skipped item).
+pub enum Produced {
+    Job { spec: JobSpec, extra: Extra, input: String },
+    Done(Value),
+}
+
+fn engine_headers(h: &BTreeMap<String, String>) -> Option<Value> {
+    // The engine sends these four; any other header is dropped (sites rarely need more for the files themselves).
+    let mut m = serde_json::Map::new();
+    for (k, v) in h {
+        let key = match k.to_ascii_lowercase().as_str() {
+            "cookie" => "Cookie",
+            "referer" => "Referer",
+            "user-agent" => "User-Agent",
+            "origin" => "Origin",
+            _ => continue,
+        };
+        m.insert(key.into(), Value::String(v.clone()));
+    }
+    (!m.is_empty()).then_some(Value::Object(m))
+}
+
+fn link_options(o: &Opts, folder: &Path, name: &Option<String>, headers: &BTreeMap<String, String>, stream: &Option<Value>, parts: &Option<Value>) -> Value {
+    let mut opts = json!({ "folder": folder.to_string_lossy(), "sort": false });
+    if let Some(n) = name {
+        opts["name"] = json!(n);
+    }
+    if let Some(s) = o.segments {
+        opts["segments"] = json!(s.clamp(1, 32));
+    }
+    if let Some(b) = o.limit_bps {
+        opts["down_limit_bps"] = json!(b);
+    }
+    if let Some(h) = engine_headers(headers) {
+        opts["headers"] = h;
+    }
+    if let Some(s) = stream {
+        opts["stream"] = s.clone();
+    }
+    if let Some(p) = parts {
+        opts["parts"] = p.clone();
+    }
+    if stream.is_some() || parts.is_some() {
+        opts["stream_chunks"] = json!(o.stream_chunks.unwrap_or(12).clamp(1, 12));
+    }
+    opts
+}
+
+/// Adds a job. Returns its engine id; a job already in this state folder (an earlier run) is picked up, and reported
+/// as such so a failed one gets a fresh try.
+fn add(engine: &Arc<MaglevEngine>, o: &Opts, spec: &JobSpec) -> Result<(String, bool), Value> {
+    let err = |e: EngineError| serde_json::from_str::<Value>(&e.to_json()).unwrap_or_else(|_| json!({"ok":false,"code":e.code.as_str(),"message":e.message}));
+    match spec {
+        JobSpec::Torrent { source, folder, files } => {
+            let _ = std::fs::create_dir_all(folder);
+            let mut opts = json!({ "output_folder": folder.to_string_lossy(), "sort": false });
+            if let Some(f) = files {
+                opts["only_files"] = json!(f);
+            }
+            if let Some(b) = o.limit_bps {
+                opts["down_limit_bps"] = json!(b);
+            }
+            match engine.add_torrent(source, &opts.to_string()) {
+                Ok(r) => {
+                    if let Some(c) = r.needs_choice.as_deref() {
+                        return Err(json!({"ok":false,"code":"NEEDS_CHOICE","message":format!("{} already holds files for this torrent ({c}); pick another --dir", folder.display())}));
+                    }
+                    if !o.trackers.is_empty() {
+                        let _ = engine.add_trackers(&r.id, &json!(o.trackers).to_string());
+                    }
+                    Ok((r.id, false))
+                }
+                Err(e) if e.code.as_str() == "DUPLICATE" && e.id.is_some() => Ok((e.id.unwrap_or_default(), true)),
+                Err(e) => Err(err(e)),
+            }
+        }
+        JobSpec::Link { url, folder, name, headers, stream, parts, .. } => {
+            let _ = std::fs::create_dir_all(folder);
+            let opts = link_options(o, folder, name, headers, stream, parts);
+            match engine.add_download(url, &opts.to_string()) {
+                Ok(r) => Ok((r.id, false)),
+                Err(e) if e.code.as_str() == "DUPLICATE" && e.id.as_deref().is_some_and(|i| !i.is_empty()) => {
+                    Ok((e.id.unwrap_or_default(), true))
+                }
+                Err(e) => Err(err(e)),
+            }
+        }
+    }
+}
+
+fn find(list: &Value, key: &str, id: &str) -> Option<Value> {
+    list[key].as_array()?.iter().find(|t| t["id"].as_str() == Some(id)).cloned()
+}
+
+pub fn progress_line(t: &Tracked, item: &Value, started: Instant) -> Value {
+    let torrent = t.is_torrent();
+    let (done, total, bps, eta) = if torrent {
+        (
+            item["progress_bytes"].as_u64(),
+            item["included_bytes"].as_u64().filter(|b| *b > 0).or(item["total_bytes"].as_u64()),
+            item["down_bps"].as_u64(),
+            item["eta_secs"].as_i64(),
+        )
+    } else {
+        (item["downloaded"].as_u64(), item["size"].as_u64(), item["down_bps"].as_u64(), item["eta"].as_i64())
+    };
+    let mut v = json!({
+        "event": "progress",
+        "kind": t.kind().as_str(),
+        "id": t.id,
+        "state": item["state"],
+        "name": item["name"],
+        "done_bytes": done,
+        "total_bytes": total,
+        "bps": bps,
+        "eta_secs": eta.filter(|e| *e >= 0),
+        "elapsed_secs": started.elapsed().as_secs(),
+    });
+    if torrent {
+        v["peers"] = item["peers_live"].clone();
+    }
+    if let Some(s) = item.get("stream").filter(|s| !s.is_null()) {
+        v["segments"] = json!([s["segments_done"], s["segments_total"]]);
+    }
+    v
+}
+
+fn failure(t: &Tracked, code: &str, message: String) -> Value {
+    let mut v = json!({"ok": false, "code": code, "message": message, "id": t.id, "input": t.input, "kind": t.kind().as_str()});
+    for (k, x) in &t.extra {
+        v.as_object_mut().unwrap().entry(k.clone()).or_insert(x.clone());
+    }
+    v
+}
+
+fn error_from(t: &Tracked, item: &Value, fallback: &str) -> Value {
+    let e = &item["error"];
+    let code = e["code"].as_str().unwrap_or("FAILED").to_string();
+    let message = e["message"].as_str().or(e.as_str()).unwrap_or(fallback).to_string();
+    failure(t, &code, message)
+}
+
+/// Checks `--checksum alg=hex` on a finished file.
+pub fn verify_checksum(path: &Path, spec: &str) -> Result<(), String> {
+    use sha2::Digest;
+    let (alg, want) = spec.split_once('=').ok_or_else(|| format!("checksum `{spec}` is not ALG=HEX"))?;
+    let want = want.trim().to_ascii_lowercase();
+    let mut f = std::fs::File::open(path).map_err(|e| format!("can't read {}: {e}", path.display()))?;
+    fn run<D: sha2::Digest>(mut d: D, f: &mut std::fs::File) -> std::io::Result<String> {
+        let mut buf = vec![0u8; 1 << 20];
+        loop {
+            let n = std::io::Read::read(f, &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            d.update(&buf[..n]);
+        }
+        Ok(d.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    }
+    let got = match alg.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+        "md5" => run(md5::Md5::new(), &mut f),
+        "sha-1" | "sha1" => run(sha1::Sha1::new(), &mut f),
+        "sha-224" | "sha224" => run(sha2::Sha224::new(), &mut f),
+        "sha-256" | "sha256" => run(sha2::Sha256::new(), &mut f),
+        "sha-384" | "sha384" => run(sha2::Sha384::new(), &mut f),
+        "sha-512" | "sha512" => run(sha2::Sha512::new(), &mut f),
+        other => return Err(format!("unknown checksum algorithm `{other}` (md5, sha-1, sha-256, sha-384, sha-512)")),
+    }
+    .map_err(|e| format!("can't read {}: {e}", path.display()))?;
+    if got == want {
+        Ok(())
+    } else {
+        Err(format!("{alg} is {got}, expected {want}"))
+    }
+}
+
+fn torrent_done(engine: &Arc<MaglevEngine>, t: &Tracked, item: &Value, started: Instant, seeding: bool) -> Value {
+    let folder = item["output_folder"].as_str().unwrap_or("").to_string();
+    let files: Vec<String> = match engine.detail(&t.id) {
+        Ok(d) => d
+            .files
+            .iter()
+            .filter(|f| f.included)
+            .map(|f| Path::new(&folder).join(&f.path).to_string_lossy().into_owned())
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    let bytes = item["included_bytes"].as_u64().filter(|b| *b > 0).or(item["total_bytes"].as_u64());
+    let _ = engine.delete(&t.id, false);
+    let mut v = json!({
+        "ok": true, "kind": "torrent", "id": t.id, "input": t.input, "name": item["name"], "folder": folder,
+        "files": files, "bytes": bytes, "secs": started.elapsed().as_secs(),
+    });
+    if seeding {
+        v["uploaded_bytes"] = item["uploaded_bytes"].clone();
+        v["ratio"] = item["ratio"].clone();
+    }
+    v
+}
+
+fn link_done(engine: &Arc<MaglevEngine>, t: &Tracked, item: &Value, started: Instant) -> Value {
+    let folder = item["folder"].as_str().unwrap_or("");
+    let name = item["name"].as_str().unwrap_or("");
+    let path = Path::new(folder).join(name);
+    let bytes = std::fs::metadata(&path).map(|m| m.len()).ok().or(item["size"].as_u64());
+    let _ = engine.remove_download(&t.id, false);
+    if let JobSpec::Link { checksum: Some(c), .. } = &t.spec {
+        if let Err(e) = verify_checksum(&path, c) {
+            let mut f = failure(t, "CHECKSUM_MISMATCH", e);
+            f["files"] = json!([path.to_string_lossy()]);
+            return f;
+        }
+    }
+    let mut v = json!({
+        "ok": true, "kind": t.kind().as_str(), "id": t.id, "input": t.input, "name": name, "folder": folder,
+        "files": [path.to_string_lossy()], "bytes": bytes, "secs": started.elapsed().as_secs(),
+    });
+    for (k, x) in &t.extra {
+        v.as_object_mut().unwrap().entry(k.clone()).or_insert(x.clone());
+    }
+    v
+}
+
+/// Runs everything `next` produces, at most `jobs` at once, until all are done or the deadline passes. Returns the
+/// results in the order the jobs finished, and whether the deadline passed.
+pub fn run_all(engine: &Arc<MaglevEngine>, o: &Opts, mut next: impl FnMut() -> Option<Produced>) -> (Vec<Value>, bool) {
+    let started = Instant::now();
+    let deadline = o.timeout.filter(|t| *t > 0).map(|t| started + Duration::from_secs(t));
+    let every = Duration::from_secs(o.progress.unwrap_or(5));
+    let jobs = o.jobs.unwrap_or(5).max(1) as usize;
+    let seeding = o.seed_ratio.is_some() || o.seed_time_mins.is_some();
+    let mut results = Vec::new();
+    let mut active: Vec<Tracked> = Vec::new();
+    let mut exhausted = false;
+    let mut last_progress = Instant::now();
+    let mut mux_started: HashSet<String> = HashSet::new();
+    let mut mux_jobs: Vec<(String, std::thread::JoinHandle<Result<(), String>>)> = Vec::new();
+
+    loop {
+        // Fill free slots. The engine queues past its own limit too, so this mainly keeps extraction lazy.
+        while !exhausted && active.len() < jobs {
+            match next() {
+                None => exhausted = true,
+                Some(Produced::Done(v)) => results.push(v),
+                Some(Produced::Job { spec, extra, input }) => match add(engine, o, &spec) {
+                    Ok((id, picked_up)) => active.push(Tracked {
+                        id,
+                        spec,
+                        extra,
+                        input,
+                        resumed: false,
+                        retried: !picked_up,
+                        mirror: 0,
+                        muxing: false,
+                        added: Instant::now(),
+                        last: None,
+                    }),
+                    Err(mut v) => {
+                        v["input"] = json!(input);
+                        for (k, x) in extra {
+                            v.as_object_mut().unwrap().entry(k).or_insert(x);
+                        }
+                        results.push(v);
+                    }
+                },
+            }
+        }
+        if exhausted && active.is_empty() {
+            return (results, false);
+        }
+
+        // Joins that finished on their worker thread report back to the engine.
+        let mut k = 0;
+        while k < mux_jobs.len() {
+            if !mux_jobs[k].1.is_finished() {
+                k += 1;
+                continue;
+            }
+            let (id, h) = mux_jobs.swap_remove(k);
+            match h.join().unwrap_or_else(|_| Err("the join crashed".into())) {
+                Ok(()) => {
+                    let _ = engine.finish_mux(&id, true, "");
+                }
+                Err(m) => {
+                    let _ = engine.finish_mux(&id, false, &m);
+                }
+            }
+        }
+
+        let list = match engine.list() {
+            Ok(l) => l,
+            Err(e) => {
+                results.push(json!({"ok":false,"code":e.code.as_str(),"message":e.message}));
+                return (results, false);
+            }
+        };
+        let show = !every.is_zero() && last_progress.elapsed() >= every;
+        if show {
+            last_progress = Instant::now();
+        }
+        let mut finished: Vec<(usize, Value)> = Vec::new();
+        for (i, t) in active.iter_mut().enumerate() {
+            let key = if t.is_torrent() { "torrents" } else { "downloads" };
+            let Some(item) = find(&list, key, &t.id) else {
+                if t.added.elapsed() > Duration::from_secs(30) {
+                    finished.push((i, failure(t, "NOT_FOUND", "the download disappeared from the engine".into())));
+                }
+                continue;
+            };
+            if show {
+                eprintln!("{}", progress_line(t, &item, started));
+            }
+            t.last = Some(item.clone());
+            if t.is_torrent() {
+                let state = item["state"].as_str().unwrap_or("");
+                let done = item["finished"].as_bool() == Some(true) || state == "COMPLETED" || state == "SEEDING";
+                if done && !(seeding && state == "SEEDING") {
+                    finished.push((i, torrent_done(engine, t, &item, started, seeding)));
+                } else if state == "ERROR" {
+                    if !t.retried {
+                        t.retried = true;
+                        let _ = engine.resume(&t.id);
+                    } else {
+                        finished.push((i, error_from(t, &item, "the torrent stopped with an error")));
+                    }
+                } else if state == "PAUSED" {
+                    if let Some(h) = item["hold_reason"].as_str().or(item["health"].as_str()) {
+                        finished.push((i, failure(t, "NEEDS_CHOICE", format!("the torrent is held ({h}); pick another --dir"))));
+                    } else if !t.resumed {
+                        t.resumed = true;
+                        let _ = engine.resume(&t.id);
+                    }
+                }
+                continue;
+            }
+            let state = item["state"].as_str().unwrap_or("");
+            match state {
+                "finished" => finished.push((i, link_done(engine, t, &item, started))),
+                "error" | "needs_link" => {
+                    // Another mirror of the same file first, then one fresh try, then the error.
+                    let JobSpec::Link { mirrors, folder, name, headers, stream, parts, .. } = &t.spec else { continue };
+                    if t.mirror < mirrors.len() {
+                        let next_url = mirrors[t.mirror].clone();
+                        t.mirror += 1;
+                        let opts = link_options(o, folder, name, headers, stream, parts);
+                        let _ = engine.refresh_download_url(&t.id, &next_url, &opts.to_string());
+                        let _ = engine.retry_download(&t.id, false);
+                    } else if !t.retried && state == "error" {
+                        t.retried = true;
+                        if let Err(e) = engine.retry_download(&t.id, false) {
+                            finished.push((i, failure(t, e.code.as_str(), e.message)));
+                        }
+                    } else if state == "needs_link" {
+                        finished.push((i, failure(t, "NEEDS_LINK", "the link expired; run again with a fresh link".into())));
+                    } else {
+                        finished.push((i, error_from(t, &item, "the download failed")));
+                    }
+                }
+                "paused" if !t.resumed => {
+                    t.resumed = true;
+                    let _ = engine.resume_download(&t.id);
+                }
+                "verifying" if item["mux_needed"].as_bool() == Some(true) && mux_started.insert(t.id.clone()) => {
+                    t.muxing = true;
+                    let item = item.clone();
+                    let id = t.id.clone();
+                    if item["extract_audio"].as_bool() == Some(true) {
+                        let _ = engine.finish_mux(&id, false, "audio extraction runs after the download in dx");
+                    } else {
+                        mux_jobs.push((id, std::thread::spawn(move || mux::join_download(&item))));
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Remove finished ones, highest index first so the others keep their place.
+        finished.sort_by(|a, b| b.0.cmp(&a.0));
+        for (i, v) in finished {
+            active.remove(i);
+            results.push(v);
+        }
+
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            for t in &active {
+                let mut v = failure(t, "TIMEOUT", "timed out; run the same command again to resume".into());
+                if let Some(item) = &t.last {
+                    v["progress"] = progress_line(t, item, started);
+                }
+                results.push(v);
+            }
+            return (results, true);
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+/// The result of a whole call: the single result when there was one job, else a summary with every result.
+pub fn summarize(results: Vec<Value>, timed_out: bool, single: bool) -> Outcome {
+    let failed = results.iter().filter(|r| r["ok"].as_bool() != Some(true)).count();
+    let code = if timed_out { 3 } else if failed > 0 { 1 } else { 0 };
+    if single && results.len() == 1 {
+        return Outcome { code, value: results.into_iter().next().unwrap() };
+    }
+    if results.is_empty() {
+        return Outcome { code: 1, value: json!({"ok": false, "code": "NOTHING", "message": "nothing to download"}) };
+    }
+    let files: Vec<Value> = results.iter().flat_map(|r| r["files"].as_array().cloned().unwrap_or_default()).collect();
+    let bytes: u64 = results.iter().filter_map(|r| r["bytes"].as_u64()).sum();
+    Outcome {
+        code,
+        value: json!({
+            "ok": failed == 0 && !timed_out,
+            "count": results.len(),
+            "failed": failed,
+            "files": files,
+            "bytes": bytes,
+            "results": results,
+        }),
+    }
+}

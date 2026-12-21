@@ -1,0 +1,434 @@
+//! From an extracted media item to an engine job: stream manifests expanded into variants, the format picked with
+//! yt-dlp's selector, the file named from the output template, and the extra files (subtitles, thumbnail, info JSON).
+
+use crate::args::{Kind, Opts};
+use crate::run::{Extra, JobSpec};
+use dx_core::extract::select::{self, Pick};
+use dx_core::extract::util::{sanitize_filename, split_codecs};
+use dx_core::extract::{Format, Http, Media, Protocol};
+use dx_core::MaglevEngine;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// Headers for one file of `media`: its own, the media's, cookies for that URL, and the command line's.
+pub fn headers_for(http: &Http, o: &Opts, media: &Media, f: &Format) -> BTreeMap<String, String> {
+    let mut h = media.http_headers.clone();
+    h.extend(f.http_headers.clone());
+    if let Some(c) = http.cookie_header(&f.url) {
+        h.insert("Cookie".into(), c);
+    }
+    if let Some(r) = &o.referer {
+        h.insert("Referer".into(), r.clone());
+    }
+    if let Some(ua) = &o.user_agent {
+        h.entry("User-Agent".into()).or_insert(ua.clone());
+    }
+    for (k, v) in &o.headers {
+        h.insert(k.clone(), v.clone());
+    }
+    h
+}
+
+/// Replaces each HLS/DASH manifest format with one format per variant the engine finds in it.
+pub fn expand_streams(engine: &Arc<MaglevEngine>, http: &Http, o: &Opts, media: &mut Media) {
+    let mut out = Vec::with_capacity(media.formats.len());
+    for f in std::mem::take(&mut media.formats) {
+        if f.protocol == Protocol::Https || f.variant_id.is_some() {
+            out.push(f);
+            continue;
+        }
+        let headers = headers_for(http, o, media, &f);
+        let mut h = serde_json::Map::new();
+        for (k, v) in &headers {
+            h.insert(k.clone(), json!(v));
+        }
+        let probe = engine.probe_stream(&f.url, &json!({ "headers": h }).to_string(), 30_000);
+        let Ok(probe) = probe else {
+            out.push(f);
+            continue;
+        };
+        let p = serde_json::to_value(&probe).unwrap_or(Value::Null);
+        if media.duration.is_none() {
+            media.duration = p["duration_sec"].as_f64().filter(|d| *d > 0.0);
+        }
+        let best_audio = p["audio_tracks"]
+            .as_array()
+            .and_then(|a| a.iter().max_by_key(|t| t["bandwidth"].as_u64().unwrap_or(0)))
+            .and_then(|t| t["id"].as_str().map(str::to_string));
+        let prefix = if f.protocol == Protocol::M3u8 { "hls" } else { "dash" };
+        let kind = p["kind"].as_str().unwrap_or(prefix).to_string();
+        for v in p["variants"].as_array().into_iter().flatten() {
+            let id = v["id"].as_str().unwrap_or("v0").to_string();
+            let (vcodec, mut acodec) = v["codecs"].as_str().map(split_codecs).unwrap_or((None, None));
+            let audio = v["audio"].as_str().unwrap_or("muxed");
+            if audio == "separate" && best_audio.is_some() {
+                acodec = None; // joined from its own track: has sound, codec unknown here
+            } else if audio == "none" {
+                acodec = Some("none".into());
+            }
+            let height = v["height"].as_u64().map(|n| n as u32);
+            let tbr = v["bandwidth"].as_u64().map(|b| b as f64 / 1000.0);
+            let label = match height {
+                Some(h) => format!("{prefix}-{h}p"),
+                None => format!("{prefix}-{}", tbr.map(|t| t as u64).unwrap_or(0)),
+            };
+            let mut format_id = label.clone();
+            let mut n = 2;
+            while out.iter().any(|x: &Format| x.format_id == format_id) {
+                format_id = format!("{label}-{n}");
+                n += 1;
+            }
+            out.push(Format {
+                format_id,
+                url: f.url.clone(),
+                ext: if vcodec.as_deref() == Some("none") { "m4a".into() } else { "mp4".into() },
+                protocol: f.protocol,
+                vcodec,
+                acodec,
+                width: v["width"].as_u64().map(|n| n as u32),
+                height,
+                tbr,
+                filesize_approx: v["est_bytes"].as_u64(),
+                preference: f.preference,
+                variant_id: Some(id),
+                audio_id: if audio == "separate" { best_audio.clone() } else { None },
+                http_headers: f.http_headers.clone(),
+                format_note: Some(kind.clone()),
+                ..Default::default()
+            });
+        }
+    }
+    media.formats = out;
+}
+
+/// The selector for this call: `-f`, else `--quality`, else `-x`, else yt-dlp's default.
+pub fn format_spec(o: &Opts) -> String {
+    if let Some(f) = &o.format {
+        return f.clone();
+    }
+    if o.extract_audio {
+        return "ba/b".into();
+    }
+    match o.quality.as_deref().map(|q| q.trim().trim_end_matches('p').to_ascii_lowercase()) {
+        Some(q) if q == "worst" => "wv*+wa/w".into(),
+        Some(q) if q.parse::<u32>().is_ok() => format!("bv*[height<={q}]+ba/b[height<={q}]/bv*+ba/b"),
+        _ => select::DEFAULT.into(),
+    }
+}
+
+fn same_family(a: &str, b: &str) -> bool {
+    let mp4 = |e: &str| matches!(e, "mp4" | "m4a" | "m4v" | "mov");
+    (mp4(a) && mp4(b)) || (a == "webm" && b == "webm")
+}
+
+/// The pick for `media`. With the default selector, the audio is taken from the video's container family when that
+/// family has any (mp4+m4a, webm+webm), so the join needs no re-encode and no ffmpeg; yt-dlp would write an MKV.
+pub fn choose(o: &Opts, media: &Media) -> Result<Pick, String> {
+    let spec = format_spec(o);
+    let pick = select::select(&media.formats, &spec, true)?;
+    if o.format.is_none() && o.merge_format.as_deref().map_or(true, |m| m != "mkv") {
+        if let Pick::Merge { video, audio } = pick {
+            let vext = &media.formats[video].ext;
+            if !same_family(vext, &media.formats[audio].ext) {
+                let mut alts: Vec<usize> = (0..media.formats.len())
+                    .filter(|&i| media.formats[i].is_audio_only() && same_family(vext, &media.formats[i].ext) && media.formats[i].preference.unwrap_or(0) > -100)
+                    .collect();
+                alts.sort_by(|&x, &y| select::compare(&media.formats[x], &media.formats[y], true));
+                if let Some(&a) = alts.last() {
+                    return Ok(Pick::Merge { video, audio: a });
+                }
+            }
+        }
+    }
+    Ok(pick)
+}
+
+/// The media's JSON with the chosen format's fields merged in, as templates and `--print` see it.
+pub fn info_for(media: &Media, pick: Option<&Pick>, ext: &str) -> Value {
+    let mut v = serde_json::to_value(media).unwrap_or(json!({}));
+    let m = v.as_object_mut().unwrap();
+    m.remove("formats");
+    if let Some(p) = pick {
+        let fmts: Vec<&Format> = match p {
+            Pick::One(i) => vec![&media.formats[*i]],
+            Pick::Merge { video, audio } => vec![&media.formats[*video], &media.formats[*audio]],
+        };
+        let ids: Vec<&str> = fmts.iter().map(|f| f.format_id.as_str()).collect();
+        m.insert("format_id".into(), json!(ids.join("+")));
+        let main = fmts[0];
+        for (k, val) in [
+            ("width", json!(main.width)),
+            ("height", json!(main.height)),
+            ("fps", json!(main.fps)),
+            ("vcodec", json!(main.vcodec)),
+            ("acodec", json!(fmts.last().unwrap().acodec)),
+            ("tbr", json!(fmts.iter().filter_map(|f| f.tbr).sum::<f64>())),
+            ("format_note", json!(main.format_note)),
+            ("dynamic_range", json!(main.dynamic_range)),
+            ("url", json!(main.url)),
+        ] {
+            if !val.is_null() {
+                m.insert(k.into(), val);
+            }
+        }
+        if fmts.len() == 2 {
+            m.insert("requested_formats".into(), json!(fmts));
+        }
+        let size: Option<u64> = fmts.iter().map(|f| f.size_hint(media.duration)).sum();
+        if let Some(s) = size {
+            m.insert("filesize_approx".into(), json!(s));
+        }
+    }
+    m.insert("ext".into(), json!(ext));
+    if media.duration.is_some() {
+        let d = media.duration.unwrap_or(0.0) as u64;
+        m.insert("duration_string".into(), json!(if d >= 3600 { format!("{}:{:02}:{:02}", d / 3600, d / 60 % 60, d % 60) } else { format!("{}:{:02}", d / 60, d % 60) }));
+    }
+    v
+}
+
+/// The extension of the file a pick produces.
+pub fn pick_ext(o: &Opts, media: &Media, pick: &Pick) -> String {
+    match pick {
+        Pick::One(i) => {
+            let f = &media.formats[*i];
+            if f.protocol != Protocol::Https {
+                // A stream saved by the engine: MP4 when rewrapped, else the TS it is.
+                "mp4".into()
+            } else {
+                f.ext.clone()
+            }
+        }
+        Pick::Merge { video, audio } => o
+            .merge_format
+            .clone()
+            .unwrap_or_else(|| dx_core::extract::merge_ext(&media.formats[*video], &media.formats[*audio]).to_string()),
+    }
+}
+
+/// Splits a rendered template into (folder, file name) under `base`.
+pub fn place(base: &Path, rendered: &str) -> (PathBuf, String) {
+    let p = Path::new(rendered);
+    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| sanitize_filename(rendered));
+    let folder = match p.parent().filter(|d| !d.as_os_str().is_empty()) {
+        Some(d) if d.is_absolute() => d.to_path_buf(),
+        Some(d) => base.join(d),
+        None => base.to_path_buf(),
+    };
+    (folder, name)
+}
+
+fn lang_wanted(langs: &Option<String>, lang: &str) -> bool {
+    let spec = langs.as_deref().unwrap_or("en.*,en");
+    spec.split(',').map(str::trim).any(|p| {
+        if p == "all" {
+            true
+        } else if let Some(neg) = p.strip_prefix('-') {
+            !regex::Regex::new(&format!("^{neg}$")).map(|r| r.is_match(lang)).unwrap_or(false)
+        } else {
+            regex::Regex::new(&format!("^{p}$")).map(|r| r.is_match(lang)).unwrap_or(p == lang)
+        }
+    })
+}
+
+/// Writes the files asked for next to the download (`<folder>/<stem>.<lang>.vtt`, `.jpg`, `.info.json`,
+/// `.description`). Returns their paths and any failures.
+pub fn write_extras(rt: &tokio::runtime::Runtime, http: &Http, o: &Opts, media: &Media, info: &Value, folder: &Path, stem: &str) -> (Vec<String>, Vec<String>) {
+    let mut written = Vec::new();
+    let mut errors = Vec::new();
+    let _ = std::fs::create_dir_all(folder);
+    if o.write_info_json {
+        let p = folder.join(format!("{stem}.info.json"));
+        let mut full = info.clone();
+        full["formats"] = json!(media.formats);
+        match std::fs::write(&p, serde_json::to_vec_pretty(&full).unwrap_or_default()) {
+            Ok(()) => written.push(p.to_string_lossy().into_owned()),
+            Err(e) => errors.push(format!("info json: {e}")),
+        }
+    }
+    if o.write_description {
+        if let Some(d) = &media.description {
+            let p = folder.join(format!("{stem}.description"));
+            match std::fs::write(&p, d) {
+                Ok(()) => written.push(p.to_string_lossy().into_owned()),
+                Err(e) => errors.push(format!("description: {e}")),
+            }
+        }
+    }
+    let mut fetches: Vec<(String, PathBuf, BTreeMap<String, String>)> = Vec::new();
+    if o.write_subs || o.write_auto_subs {
+        let want_fmt = o.sub_format.clone().unwrap_or_else(|| "vtt".into());
+        let mut pools: Vec<&BTreeMap<String, Vec<dx_core::extract::Subtitle>>> = Vec::new();
+        if o.write_subs {
+            pools.push(&media.subtitles);
+        }
+        if o.write_auto_subs {
+            pools.push(&media.automatic_captions);
+        }
+        let mut done_langs = std::collections::HashSet::new();
+        for pool in pools {
+            for (lang, list) in pool {
+                if !lang_wanted(&o.sub_langs, lang) || !done_langs.insert(lang.clone()) {
+                    continue;
+                }
+                let sub = want_fmt
+                    .split('/')
+                    .find_map(|w| list.iter().find(|s| s.ext == w || w == "best"))
+                    .or_else(|| list.first());
+                if let Some(s) = sub {
+                    fetches.push((s.url.clone(), folder.join(format!("{stem}.{lang}.{}", s.ext)), media.http_headers.clone()));
+                }
+            }
+        }
+    }
+    if o.write_thumbnail {
+        if let Some(t) = media.thumbnails.last().map(|t| t.url.clone()).or_else(|| media.thumbnail.clone()) {
+            let ext = dx_core::extract::util::url_ext(&t).filter(|e| matches!(e.as_str(), "jpg" | "jpeg" | "png" | "webp")).unwrap_or_else(|| "jpg".into());
+            fetches.push((t, folder.join(format!("{stem}.{ext}")), media.http_headers.clone()));
+        }
+    }
+    for (url, path, headers) in fetches {
+        let r: Result<(), String> = rt.block_on(async {
+            let mut req = http.client().get(&url);
+            for (k, v) in &headers {
+                req = req.header(k.as_str(), v.as_str());
+            }
+            if let Some(c) = http.cookie_header(&url) {
+                req = req.header("Cookie", c);
+            }
+            let resp = req.header("User-Agent", http.user_agent.as_str()).send().await.map_err(|e| e.to_string())?;
+            if !resp.status().is_success() {
+                // A maxres thumbnail that doesn't exist: try the standard one.
+                return Err(format!("{} answered {}", url, resp.status()));
+            }
+            let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+            std::fs::write(&path, &bytes).map_err(|e| e.to_string())
+        });
+        match r {
+            Ok(()) => written.push(path.to_string_lossy().into_owned()),
+            Err(e) if url.contains("maxresdefault") => {
+                let alt = url.replace("maxresdefault", "hqdefault");
+                let ok = rt.block_on(async {
+                    let b = http.client().get(&alt).send().await.ok()?.error_for_status().ok()?.bytes().await.ok()?;
+                    std::fs::write(&path, &b).ok()
+                });
+                if ok.is_some() {
+                    written.push(path.to_string_lossy().into_owned());
+                } else {
+                    errors.push(format!("thumbnail: {e}"));
+                }
+            }
+            Err(e) => errors.push(e),
+        }
+    }
+    (written, errors)
+}
+
+/// The engine job for one picked media item, with the fields its result reports.
+pub fn job_for(http: &Http, o: &Opts, media: &Media, pick: &Pick, folder: PathBuf, name: String) -> JobSpec {
+    let (url, headers, stream, parts) = match pick {
+        Pick::One(i) => {
+            let f = &media.formats[*i];
+            let stream = f.variant_id.as_ref().map(|v| {
+                json!({"kind": if f.protocol == Protocol::Dash { "dash" } else { "hls" }, "variant_id": v, "audio_id": f.audio_id})
+            });
+            (f.url.clone(), headers_for(http, o, media, f), stream, None)
+        }
+        Pick::Merge { video, audio } => {
+            let (v, a) = (&media.formats[*video], &media.formats[*audio]);
+            let parts = json!({
+                "video": {"url": v.url, "size": v.filesize},
+                "audio": {"url": a.url, "size": a.filesize},
+            });
+            (v.url.clone(), headers_for(http, o, media, v), None, Some(parts))
+        }
+    };
+    let kind = if stream.is_some() { Kind::Stream } else { Kind::Site };
+    JobSpec::Link { url, folder, name: Some(name), headers, stream, parts, mirrors: Vec::new(), checksum: o.checksum.clone(), kind }
+}
+
+/// What a site job's result carries besides files.
+pub fn extra_for(media: &Media, info: &Value) -> Extra {
+    let mut e = Extra::new();
+    for k in ["title", "extractor", "webpage_url", "format_id", "duration", "uploader", "playlist", "playlist_index"] {
+        if let Some(v) = info.get(k).filter(|v| !v.is_null()) {
+            e.insert(k.into(), v.clone());
+        }
+    }
+    e.insert("media_id".into(), json!(media.id));
+    e
+}
+
+/// Parses `--playlist-items 1,3-5,-2` against a playlist of `n` entries into 1-based indexes.
+pub fn playlist_indexes(o: &Opts, n: usize) -> Vec<usize> {
+    let start = o.playlist_start.unwrap_or(1).max(1);
+    let end = o.playlist_end.unwrap_or(n).min(n);
+    let mut idx: Vec<usize> = match &o.playlist_items {
+        None => (start..=end).collect(),
+        Some(spec) => {
+            let mut v = Vec::new();
+            for part in spec.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+                let resolve = |s: &str| -> Option<usize> {
+                    let i: i64 = s.trim().parse().ok()?;
+                    let i = if i < 0 { n as i64 + i + 1 } else { i };
+                    (i >= 1 && i as usize <= n).then_some(i as usize)
+                };
+                match part.split_once('-').filter(|(a, _)| !a.is_empty()) {
+                    Some((a, b)) => {
+                        if let (Some(a), Some(b)) = (resolve(a), resolve(if b.is_empty() { "-1" } else { b })) {
+                            v.extend(a..=b);
+                        }
+                    }
+                    None => v.extend(resolve(part)),
+                }
+            }
+            v
+        }
+    };
+    idx.dedup();
+    idx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn playlist_items() {
+        let mut o = Opts::default();
+        assert_eq!(playlist_indexes(&o, 3), vec![1, 2, 3]);
+        o.playlist_items = Some("1,3-4,-1".into());
+        assert_eq!(playlist_indexes(&o, 5), vec![1, 3, 4, 5]);
+        o.playlist_items = None;
+        o.playlist_start = Some(2);
+        o.playlist_end = Some(3);
+        assert_eq!(playlist_indexes(&o, 5), vec![2, 3]);
+    }
+
+    #[test]
+    fn places_templates() {
+        let (f, n) = place(Path::new("/dl"), "Chan/Title [x].mp4");
+        assert_eq!((f, n.as_str()), (PathBuf::from("/dl/Chan"), "Title [x].mp4"));
+        let (f, n) = place(Path::new("/dl"), "a.mp4");
+        assert_eq!((f, n.as_str()), (PathBuf::from("/dl"), "a.mp4"));
+    }
+
+    #[test]
+    fn sub_langs() {
+        assert!(lang_wanted(&None, "en"));
+        assert!(lang_wanted(&None, "en-US"));
+        assert!(!lang_wanted(&None, "de"));
+        assert!(lang_wanted(&Some("all,-live_chat".into()), "de"));
+        assert!(lang_wanted(&Some("de,fr".into()), "fr"));
+    }
+
+    #[test]
+    fn quality_shortcut() {
+        let o = Opts { quality: Some("720p".into()), ..Default::default() };
+        assert!(format_spec(&o).starts_with("bv*[height<=720]+ba"));
+        let o = Opts { extract_audio: true, ..Default::default() };
+        assert_eq!(format_spec(&o), "ba/b");
+    }
+}

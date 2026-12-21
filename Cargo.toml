@@ -13,7 +13,7 @@ path = "src/lib.rs"
 
 [[bin]]
 name = "dx"
-path = "src/bin/dx.rs"
+path = "src/bin/dx/main.rs"
 
 [dependencies]
 # default-features = false drops `default-tls` (native-tls / OpenSSL) and `http-api-client`. `rust-tls` selects
@@ -27,7 +27,14 @@ parking_lot = "0.12"
 bytes = "1"
 tracing = "0.1"
 # File links and streams. `http2` is for hosts that serve only HTTP/2; the client starts on HTTP/1.1 and retries.
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "socks", "http2"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "socks", "http2", "gzip"] }
+# Site extraction (src/extract): page parsing and URL handling.
+regex = "1"
+url = "2"
+# --checksum (RustCrypto, pure Rust).
+md-5 = "0.10"
+sha1 = "0.10"
+sha2 = "0.10"
 libc = "0.2"
 # HLS and DASH: `roxmltree` parses the MPD, `aes` + `cbc` decrypt AES-128 HLS segments.
 roxmltree = "=0.21.2"

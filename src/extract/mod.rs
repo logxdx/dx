@@ -1,0 +1,266 @@
+//! Site extraction: turns a web page link (YouTube, Vimeo, X, Reddit, ...) into the media files behind it, the way
+//! yt-dlp does, in Rust. The engine then downloads what this module finds.
+//!
+//! The JSON form of [`Media`] uses yt-dlp's info-dict field names (`id`, `title`, `formats`, `format_id`, `vcodec`,
+//! `acodec`, `tbr`, `upload_date`, ...) so tools written against `yt-dlp -j` read it unchanged.
+
+pub mod http;
+pub mod select;
+pub mod sites;
+pub mod template;
+pub mod util;
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+pub use http::{Http, HttpOptions};
+
+/// How a format's bytes are fetched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Protocol {
+    /// One plain file over http(s).
+    #[default]
+    Https,
+    /// An HLS playlist (`url` is the playlist).
+    M3u8,
+    /// A DASH manifest (`url` is the MPD).
+    Dash,
+}
+
+/// One downloadable rendition of a media item.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Format {
+    pub format_id: String,
+    pub url: String,
+    pub ext: String,
+    pub protocol: Protocol,
+    /// `"none"` for an audio-only format; `None` when unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vcodec: Option<String>,
+    /// `"none"` for a video-only format; `None` when unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acodec: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fps: Option<f64>,
+    /// Total bitrate in kbit/s.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tbr: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub abr: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asr: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filesize: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filesize_approx: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format_note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic_range: Option<String>,
+    /// Higher is better among otherwise equal formats (yt-dlp's `preference`). Below -100 hides it from `best`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preference: Option<i32>,
+    /// For a variant inside an HLS or DASH manifest: the engine's variant id (`url` is then the manifest).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub variant_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_id: Option<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
+    pub http_headers: BTreeMap<String, String>,
+}
+
+impl Format {
+    pub fn has_video(&self) -> bool {
+        self.vcodec.as_deref() != Some("none")
+    }
+    pub fn has_audio(&self) -> bool {
+        self.acodec.as_deref() != Some("none")
+    }
+    pub fn is_audio_only(&self) -> bool {
+        self.vcodec.as_deref() == Some("none") && self.has_audio()
+    }
+    pub fn is_video_only(&self) -> bool {
+        self.acodec.as_deref() == Some("none") && self.has_video()
+    }
+    /// Size if known, else an estimate from bitrate and duration.
+    pub fn size_hint(&self, duration: Option<f64>) -> Option<u64> {
+        self.filesize
+            .or(self.filesize_approx)
+            .or_else(|| Some((self.tbr? * 1000.0 / 8.0 * duration?) as u64))
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Subtitle {
+    pub url: String,
+    pub ext: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Thumbnail {
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+}
+
+/// One video or track.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Media {
+    pub id: String,
+    pub title: String,
+    pub extractor: String,
+    pub webpage_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uploader: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uploader_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
+    /// `YYYYMMDD`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upload_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub view_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub like_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thumbnail: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub thumbnails: Vec<Thumbnail>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_live: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub age_limit: Option<u32>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub tags: Vec<String>,
+    pub formats: Vec<Format>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
+    pub subtitles: BTreeMap<String, Vec<Subtitle>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
+    pub automatic_captions: BTreeMap<String, Vec<Subtitle>>,
+    /// Headers every request for this media's files must carry (Referer, User-Agent, cookies).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
+    pub http_headers: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub playlist: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub playlist_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub playlist_index: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub playlist_count: Option<usize>,
+}
+
+/// A link inside a playlist, resolved later (lazily, so `--playlist-items` and `--flat-playlist` stay cheap).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Entry {
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uploader: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Playlist {
+    pub id: String,
+    pub title: String,
+    pub extractor: String,
+    pub webpage_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uploader: Option<String>,
+    pub entries: Vec<Entry>,
+}
+
+/// What a page holds.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "_type", rename_all = "snake_case")]
+pub enum Extracted {
+    Video(Media),
+    Playlist(Playlist),
+    /// The page only points somewhere else (an embed): extract that link instead.
+    Url { url: String },
+}
+
+/// Why extraction failed, with a stable code for scripts.
+#[derive(Debug, Clone, Serialize)]
+pub struct ExtractError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl ExtractError {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        ExtractError { code, message: message.into() }
+    }
+    pub fn unsupported(url: &str) -> Self {
+        Self::new("UNSUPPORTED_URL", format!("no media found at {url}"))
+    }
+    pub fn parse(what: impl Into<String>) -> Self {
+        Self::new("EXTRACT_FAILED", what)
+    }
+    pub fn unavailable(why: impl Into<String>) -> Self {
+        Self::new("VIDEO_UNAVAILABLE", why)
+    }
+    pub fn login(why: impl Into<String>) -> Self {
+        Self::new("LOGIN_REQUIRED", why)
+    }
+}
+
+impl std::fmt::Display for ExtractError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for ExtractError {}
+
+pub type Result<T> = std::result::Result<T, ExtractError>;
+
+/// Extracts `url`, following embeds up to a few hops.
+pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
+    let mut url = url.trim().to_string();
+    for _ in 0..4 {
+        match sites::extract_once(http, &url).await? {
+            Extracted::Url { url: next } if next != url => url = next,
+            Extracted::Url { .. } => return Err(ExtractError::unsupported(&url)),
+            other => return Ok(other),
+        }
+    }
+    Err(ExtractError::parse("too many redirects between embeds"))
+}
+
+/// The container that video `v` and audio `a` join into without re-encoding.
+pub fn merge_ext(v: &Format, a: &Format) -> &'static str {
+    let mp4ish = |e: &str| matches!(e, "mp4" | "m4a" | "m4v" | "mov");
+    if mp4ish(&v.ext) && mp4ish(&a.ext) {
+        "mp4"
+    } else if v.ext == "webm" && a.ext == "webm" {
+        "webm"
+    } else {
+        "mkv"
+    }
+}

@@ -1,0 +1,228 @@
+//! The HTTP side of extraction: one shared client, cookies from a Netscape `cookies.txt`, a proxy, and small helpers
+//! that turn failures into [`ExtractError`]s.
+
+use super::{ExtractError, Result};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use serde_json::Value;
+use std::time::Duration;
+
+/// A desktop browser's User-Agent; most sites serve their normal page to it.
+pub const BROWSER_UA: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36";
+
+#[derive(Debug, Clone, Default)]
+pub struct HttpOptions {
+    pub proxy: Option<String>,
+    pub user_agent: Option<String>,
+    pub cookies_file: Option<String>,
+    /// Extra headers sent on every request (`Name`, `value`).
+    pub headers: Vec<(String, String)>,
+    pub timeout_secs: Option<u64>,
+    pub geo_country: Option<String>,
+}
+
+/// One cookie from a `cookies.txt` line.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cookie {
+    pub domain: String,
+    pub include_subdomains: bool,
+    pub path: String,
+    pub secure: bool,
+    pub name: String,
+    pub value: String,
+}
+
+pub struct Http {
+    client: reqwest::Client,
+    pub user_agent: String,
+    cookies: Vec<Cookie>,
+    pub extra_headers: Vec<(String, String)>,
+}
+
+impl Http {
+    pub fn new(opts: &HttpOptions) -> Result<Self> {
+        let mut b = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(20))
+            .timeout(Duration::from_secs(opts.timeout_secs.unwrap_or(60)))
+            .redirect(reqwest::redirect::Policy::limited(10))
+            .gzip(true);
+        if let Some(p) = opts.proxy.as_deref().filter(|p| !p.is_empty()) {
+            let proxy = reqwest::Proxy::all(p).map_err(|e| ExtractError::new("BAD_PROXY", e.to_string()))?;
+            b = b.proxy(proxy);
+        }
+        let client = b.build().map_err(|e| ExtractError::new("NETWORK", e.to_string()))?;
+        let cookies = match opts.cookies_file.as_deref() {
+            Some(path) => {
+                let text = std::fs::read_to_string(path)
+                    .map_err(|e| ExtractError::new("COOKIES", format!("can't read {path}: {e}")))?;
+                parse_cookies_txt(&text)
+            }
+            None => Vec::new(),
+        };
+        Ok(Http {
+            client,
+            user_agent: opts.user_agent.clone().unwrap_or_else(|| BROWSER_UA.to_string()),
+            cookies,
+            extra_headers: opts.headers.clone(),
+        })
+    }
+
+    pub fn client(&self) -> &reqwest::Client {
+        &self.client
+    }
+
+    /// The `Cookie` header value for `url`, from the loaded cookies.txt.
+    pub fn cookie_header(&self, url: &str) -> Option<String> {
+        let u = url::Url::parse(url).ok()?;
+        let host = u.host_str()?.to_ascii_lowercase();
+        let path = u.path();
+        let secure = u.scheme() == "https";
+        let pairs: Vec<String> = self
+            .cookies
+            .iter()
+            .filter(|c| {
+                let d = c.domain.trim_start_matches('.').to_ascii_lowercase();
+                let domain_ok = host == d || ((c.include_subdomains || c.domain.starts_with('.')) && host.ends_with(&format!(".{d}")));
+                domain_ok && path.starts_with(&c.path) && (!c.secure || secure)
+            })
+            .map(|c| format!("{}={}", c.name, c.value))
+            .collect();
+        (!pairs.is_empty()).then(|| pairs.join("; "))
+    }
+
+    /// Whether any cookie applies to `url` (some sites change behaviour when signed in).
+    pub fn has_cookies_for(&self, url: &str) -> bool {
+        self.cookie_header(url).is_some()
+    }
+
+    fn headers_for(&self, url: &str, extra: &[(&str, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        let mut put = |k: &str, v: &str| {
+            if let (Ok(k), Ok(v)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
+                h.insert(k, v);
+            }
+        };
+        put("User-Agent", &self.user_agent);
+        put("Accept-Language", "en-US,en;q=0.9");
+        for (k, v) in &self.extra_headers {
+            put(k, v);
+        }
+        if let Some(c) = self.cookie_header(url) {
+            put("Cookie", &c);
+        }
+        for (k, v) in extra {
+            put(k, v);
+        }
+        h
+    }
+
+    async fn send(&self, rb: reqwest::RequestBuilder, url: &str) -> Result<reqwest::Response> {
+        let r = rb.send().await.map_err(|e| ExtractError::new("NETWORK", format!("{url}: {}", short_err(&e))))?;
+        let status = r.status();
+        if !status.is_success() {
+            let code = match status.as_u16() {
+                401 | 403 => "HTTP_FORBIDDEN",
+                404 | 410 => "NOT_FOUND",
+                429 => "RATE_LIMITED",
+                451 => "GEO_BLOCKED",
+                _ => "HTTP_STATUS",
+            };
+            return Err(ExtractError::new(code, format!("{url} answered {status}")));
+        }
+        Ok(r)
+    }
+
+    /// GET a page; returns the final URL (after redirects) and the body.
+    pub async fn get_text(&self, url: &str, headers: &[(&str, &str)]) -> Result<(String, String)> {
+        let r = self.send(self.client.get(url).headers(self.headers_for(url, headers)), url).await?;
+        let final_url = r.url().to_string();
+        let body = r.text().await.map_err(|e| ExtractError::new("NETWORK", short_err(&e)))?;
+        Ok((final_url, body))
+    }
+
+    pub async fn get_json(&self, url: &str, headers: &[(&str, &str)]) -> Result<Value> {
+        let (_, body) = self.get_text(url, headers).await?;
+        serde_json::from_str(&body).map_err(|e| ExtractError::parse(format!("{url}: not JSON ({e})")))
+    }
+
+    pub async fn post_json(&self, url: &str, body: &Value, headers: &[(&str, &str)]) -> Result<Value> {
+        let mut h = self.headers_for(url, headers);
+        h.insert(reqwest::header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let r = self.send(self.client.post(url).headers(h).body(body.to_string()), url).await?;
+        let text = r.text().await.map_err(|e| ExtractError::new("NETWORK", short_err(&e)))?;
+        serde_json::from_str(&text).map_err(|e| ExtractError::parse(format!("{url}: not JSON ({e})")))
+    }
+
+    pub async fn post_form(&self, url: &str, form: &[(&str, &str)], headers: &[(&str, &str)]) -> Result<String> {
+        let mut h = self.headers_for(url, headers);
+        h.insert(
+            reqwest::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/x-www-form-urlencoded"),
+        );
+        let body = url::form_urlencoded::Serializer::new(String::new()).extend_pairs(form).finish();
+        let r = self.send(self.client.post(url).headers(h).body(body), url).await?;
+        r.text().await.map_err(|e| ExtractError::new("NETWORK", short_err(&e)))
+    }
+
+    /// The final URL and Content-Type of `url`, without reading the body (a HEAD, or a GET cut short).
+    pub async fn probe(&self, url: &str, headers: &[(&str, &str)]) -> Result<(String, Option<String>, Option<u64>)> {
+        let r = self.send(self.client.get(url).headers(self.headers_for(url, headers)), url).await?;
+        let ct = r
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_ascii_lowercase());
+        Ok((r.url().to_string(), ct, r.content_length()))
+    }
+}
+
+fn short_err(e: &reqwest::Error) -> String {
+    let mut s = e.to_string();
+    let mut src = std::error::Error::source(e);
+    while let Some(inner) = src {
+        s = format!("{s}: {inner}");
+        src = inner.source();
+    }
+    s.chars().take(300).collect()
+}
+
+/// Parses a Netscape/Mozilla `cookies.txt` (the format browser extensions and yt-dlp export).
+pub fn parse_cookies_txt(text: &str) -> Vec<Cookie> {
+    text.lines()
+        .filter_map(|line| {
+            let line = line.strip_prefix("#HttpOnly_").unwrap_or(line);
+            if line.starts_with('#') || line.trim().is_empty() {
+                return None;
+            }
+            let f: Vec<&str> = line.split('\t').collect();
+            if f.len() < 7 {
+                return None;
+            }
+            Some(Cookie {
+                domain: f[0].to_string(),
+                include_subdomains: f[1].eq_ignore_ascii_case("TRUE"),
+                path: f[2].to_string(),
+                secure: f[3].eq_ignore_ascii_case("TRUE"),
+                name: f[5].to_string(),
+                value: f[6].trim_end_matches('\r').to_string(),
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_cookies_txt_and_matches_domains() {
+        let txt = "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tabc\n#HttpOnly_www.x.com\tFALSE\t/\tFALSE\t0\tauth\t1\n";
+        let c = parse_cookies_txt(txt);
+        assert_eq!(c.len(), 2);
+        let http = Http { client: reqwest::Client::new(), user_agent: String::new(), cookies: c, extra_headers: vec![] };
+        assert_eq!(http.cookie_header("https://www.youtube.com/watch").as_deref(), Some("SID=abc"));
+        assert_eq!(http.cookie_header("http://www.youtube.com/watch"), None, "secure cookie over http");
+        assert_eq!(http.cookie_header("https://www.x.com/a").as_deref(), Some("auth=1"));
+        assert_eq!(http.cookie_header("https://api.x.com/a"), None, "host-only cookie");
+    }
+}
