@@ -189,6 +189,18 @@ fn run(o: Opts) -> Outcome {
             Outcome::ok(json!({ "version": env!("CARGO_PKG_VERSION"), "engine": engine }))
         }
         "extractors" => Outcome::ok(json!({ "extractors": extract::sites::NAMES })),
+        "mux" => {
+            let p = |i: usize| PathBuf::from(&o.inputs[i].link);
+            let started = std::time::Instant::now();
+            match dx_core::mux::join_av(&p(0), &p(1), &p(2)) {
+                Ok(()) => Outcome::ok(json!({
+                    "files": [p(2).to_string_lossy()],
+                    "bytes": std::fs::metadata(p(2)).map(|m| m.len()).ok(),
+                    "secs": started.elapsed().as_secs_f64(),
+                })),
+                Err(e) => Outcome::fail(1, "MUX_FAILED", e),
+            }
+        }
         "info" => info(&o),
         _ => get(&o),
     }

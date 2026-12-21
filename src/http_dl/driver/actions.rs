@@ -106,6 +106,7 @@ impl Downloads {
                 state,
                 folder,
                 requested_name,
+                keep_name: opts.keep_name,
                 base_folder: stored_base,
                 sort_pending,
                 sorted_into,

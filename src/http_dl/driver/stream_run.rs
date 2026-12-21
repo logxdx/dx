@@ -242,8 +242,8 @@ impl Downloads {
 
     /// Reads the playlist, picks the file name once, and stores the estimate as the size.
     pub(super) async fn do_probe_stream(&self, id: &str) -> Result<(), ProbeFail> {
-        let (url, st, requested) = self
-            .update(id, |r, _| (r.url.clone(), r.stream.clone(), r.requested_name.clone()))
+        let (url, st, requested, keep_name) = self
+            .update(id, |r, _| (r.url.clone(), r.stream.clone(), r.requested_name.clone(), r.keep_name))
             .ok_or(ProbeFail::Net)?;
         let st = st.ok_or(ProbeFail::Net)?;
         if self.pin_lan_host(id).await.is_err() {
@@ -267,7 +267,10 @@ impl Downloads {
             _ if rewrap => "mp4",
             _ => resolved.extension(),
         };
-        let wanted = sanitize_filename(&plan::output_name(&base, resolved.height, ext));
+        let wanted = match requested.as_deref().filter(|n| keep_name && !n.trim().is_empty()) {
+            Some(exact) => sanitize_filename(exact),
+            None => sanitize_filename(&plan::output_name(&base, resolved.height, ext)),
+        };
         let total_items = resolved.total_items();
         // An estimate larger than the whole volume is no size at all: it is not stored, so no space check refuses on it.
         let est = plan::usable_est(resolved.est_bytes, self.estimate_volume_total());

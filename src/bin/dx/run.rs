@@ -108,6 +108,10 @@ fn link_options(o: &Opts, folder: &Path, name: &Option<String>, headers: &BTreeM
     }
     if stream.is_some() || parts.is_some() {
         opts["stream_chunks"] = json!(o.stream_chunks.unwrap_or(12).clamp(1, 12));
+        // The output template's name, exactly (the engine would otherwise write `<title> <h>p.mp4`).
+        if name.is_some() {
+            opts["keep_name"] = json!(true);
+        }
     }
     opts
 }

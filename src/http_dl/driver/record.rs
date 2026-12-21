@@ -22,6 +22,8 @@ pub struct DlRecord {
     /// Empty until the probe has run.
     pub name: String,
     pub requested_name: Option<String>,
+    /// Use `requested_name` exactly (extension included) for a stream or joined pair, instead of `<base>[ <h>p].mp4`.
+    pub keep_name: bool,
     pub folder: String,
     pub state: State,
     pub paused_tag: Option<String>,
@@ -167,6 +169,7 @@ impl Default for DlRecord {
             final_url: None,
             name: String::new(),
             requested_name: None,
+            keep_name: false,
             folder: String::new(),
             state: State::Resolving,
             paused_tag: None,

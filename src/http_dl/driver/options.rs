@@ -85,6 +85,8 @@ pub struct DownloadOptions {
     /// The link is a secret handed out by a debrid service. It lives in memory only: the saved record keeps the host
     /// only, never the path or query, and after a restart the download waits for a fresh link.
     pub secret_link: bool,
+    /// Name a stream or joined pair exactly `name` (the command line's output template), not `<base>[ <h>p].<ext>`.
+    pub keep_name: bool,
     /// The debrid job that started this download, and the file it is for.
     pub debrid_job_id: Option<String>,
     pub file_key: Option<String>,

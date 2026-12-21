@@ -107,6 +107,7 @@ USAGE
   dx [get] <link>... [options]    Download and wait until done
   dx info  <link> [options]       What a link holds: torrent files, stream qualities, a site's formats
   dx serve [--rpc-listen-port N]  aria2-compatible JSON-RPC server (aria2.addUri, tellStatus, ...)
+  dx mux <video> <audio> <out>    Join a video and an audio file without re-encoding (mp4 or webm)
   dx extractors | version
 
 LINKS
@@ -200,7 +201,7 @@ pub fn parse_args(args: &[String]) -> Result<Opts, String> {
         "" | "-h" | "--help" | "help" => return Err(String::new()),
         "version" | "--version" | "-V" => return Ok(Opts { cmd: "version".into(), ..Default::default() }),
         "extractors" | "--list-extractors" => return Ok(Opts { cmd: "extractors".into(), ..Default::default() }),
-        "get" | "info" | "serve" => {
+        "get" | "info" | "serve" | "mux" => {
             let c = first.to_string();
             it.next();
             c
@@ -319,6 +320,9 @@ pub fn parse_args(args: &[String]) -> Result<Opts, String> {
     }
     if o.cmd == "info" && o.inputs.len() > 1 {
         return Err("`dx info` takes one link".into());
+    }
+    if o.cmd == "mux" && o.inputs.len() != 3 {
+        return Err("`dx mux` takes a video file, an audio file and the output file".into());
     }
     Ok(o)
 }
