@@ -121,6 +121,11 @@ impl Tracked {
     }
 }
 
+/// The host of an http(s) link, lowercased.
+fn host_of(url: &str) -> Option<String> {
+    url::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+}
+
 fn is_sftp(url: &str) -> bool {
     url.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("sftp://"))
 }
@@ -173,7 +178,7 @@ fn engine_headers(h: &BTreeMap<String, String>) -> Option<Value> {
     (!m.is_empty()).then_some(Value::Object(m))
 }
 
-fn link_options(o: &Opts, folder: &Path, name: &Option<String>, headers: &BTreeMap<String, String>, stream: &Option<Value>, parts: &Option<Value>) -> Value {
+fn link_options(o: &Opts, url: &str, folder: &Path, name: &Option<String>, headers: &BTreeMap<String, String>, stream: &Option<Value>, parts: &Option<Value>) -> Value {
     let mut opts = json!({ "folder": folder.to_string_lossy(), "sort": false });
     if let Some(n) = name {
         opts["name"] = json!(n);
@@ -182,6 +187,11 @@ fn link_options(o: &Opts, folder: &Path, name: &Option<String>, headers: &BTreeM
     // speed of the fast connections. Files under 8 MiB, servers without ranges and servers that refuse extra
     // connections still get fewer.
     opts["segments"] = json!(o.segments.unwrap_or(8).clamp(1, 32));
+    // YouTube's file servers answer parallel ranges of one link with 403 and then refuse the link altogether (every
+    // fresh link too, while it keeps happening), so its files go over one connection, as yt-dlp fetches them.
+    if host_of(url).is_some_and(|h| h.ends_with(".googlevideo.com")) {
+        opts["segments"] = json!(1);
+    }
     if let Some(b) = o.limit_bps {
         opts["down_limit_bps"] = json!(b);
     }
@@ -237,7 +247,7 @@ fn add(engine: &Arc<MaglevEngine>, o: &Opts, spec: &JobSpec) -> Result<(String, 
         }
         JobSpec::Link { url, folder, name, headers, stream, parts, .. } => {
             let _ = std::fs::create_dir_all(folder);
-            let opts = link_options(o, folder, name, headers, stream, parts);
+            let opts = link_options(o, url, folder, name, headers, stream, parts);
             match engine.add_download(url, &opts.to_string()) {
                 Ok(r) => Ok((r.id, false)),
                 Err(e) if e.code.as_str() == "DUPLICATE" && e.id.as_deref().is_some_and(|i| !i.is_empty()) => {
@@ -718,7 +728,7 @@ impl Runner {
                     if t.mirror < mirrors.len() {
                         let next_url = mirrors[t.mirror].clone();
                         t.mirror += 1;
-                        let opts = link_options(&self.o, folder, name, headers, stream, parts);
+                        let opts = link_options(&self.o, &next_url, folder, name, headers, stream, parts);
                         // The same download on the next mirror keeps its bytes; one that never reached the file (a
                         // 404 at the first request) has none, and the engine won't re-point it: start it afresh.
                         let moved = engine.refresh_download_url(&t.id, &next_url, &opts.to_string()).is_ok()
@@ -762,7 +772,7 @@ impl Runner {
                         };
                         let moved = match &fresh {
                             Some(JobSpec::Link { url, folder, name, headers, stream, parts, .. }) => {
-                                let opts = link_options(&self.o, folder, name, headers, stream, parts);
+                                let opts = link_options(&self.o, url, folder, name, headers, stream, parts);
                                 let r = engine.refresh_download_url(&t.id, url, &opts.to_string());
                                 if std::env::var_os("DX_TIMING").is_some() {
                                     eprintln!("relink {}: {:?}", t.id, r.as_ref().map_err(|e| e.message.clone()));
@@ -819,7 +829,7 @@ impl Runner {
                     if t.mirror < mirrors.len() {
                         let next_url = mirrors[t.mirror].clone();
                         t.mirror += 1;
-                        let opts = link_options(&self.o, folder, name, headers, stream, parts);
+                        let opts = link_options(&self.o, &next_url, folder, name, headers, stream, parts);
                         let _ = engine.pause_download(&t.id);
                         if engine.refresh_download_url(&t.id, &next_url, &opts.to_string()).is_ok() {
                             let _ = engine.resume_download(&t.id);
