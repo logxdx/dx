@@ -49,6 +49,8 @@ pub struct Tags {
     pub chapters: Vec<(u64, String)>,
     /// Subtitle tracks, for a video (MP4, Matroska, WebM); left out of audio files.
     pub subs: Vec<remux::SubTrack>,
+    /// Files attached to a Matroska file (`info.json` for `--embed-info-json`); other containers leave them out.
+    pub attachments: Vec<remux::Attachment>,
 }
 
 impl Tags {
@@ -140,6 +142,7 @@ fn tag_mkv(path: &Path, tags: &Tags) -> Res<()> {
         chapters: tags.chapters.clone(),
         cover: tags.cover.clone(),
         subs: tags.subs.clone(),
+        attachments: tags.attachments.clone(),
     };
     let tmp = path.with_extension(format!("dx-tags.{ext}"));
     remux::write_with(&tracks, &tmp, &extras)?;

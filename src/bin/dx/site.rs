@@ -79,6 +79,8 @@ pub fn expand_streams(engine: &Arc<MaglevEngine>, http: &Http, o: &Opts, media: 
             out.push(a);
             continue;
         }
+        let separate = variants.iter().any(|v| v["audio"].as_str() == Some("separate"));
+        let start = out.len();
         for v in &variants {
             let id = v["id"].as_str().unwrap_or("v0").to_string();
             let (vcodec, mut acodec) = v["codecs"].as_str().map(split_codecs).unwrap_or((None, None));
@@ -120,8 +122,59 @@ pub fn expand_streams(engine: &Arc<MaglevEngine>, http: &Http, o: &Opts, media: 
                 ..Default::default()
             });
         }
+        // The manifest's own audio tracks, as audio-only formats, so `ba` and `bv*+ba` find sound (not a second
+        // video) and a join of a video variant with one of them is one stream job (`job_for`).
+        if separate {
+            let extra = audio_track_formats(&f, &tracks, prefix, &out[start..], best_audio.as_deref());
+            out.extend(extra);
+        }
     }
     media.formats = out;
+}
+
+/// The prefix of `variant_id` that marks an audio track of a manifest (not a variant the engine can save alone).
+pub const AUDIO_TRACK: &str = "audio:";
+
+/// The engine's id of the audio track `f` stands for, when it is one.
+pub fn audio_track(f: &Format) -> Option<&str> {
+    f.variant_id.as_deref()?.strip_prefix(AUDIO_TRACK)
+}
+
+/// One audio-only format per audio track the engine found in the manifest `f` (`tracks`: `{id, lang, name,
+/// bandwidth}`); `made` are the formats already made from it, for unique ids. `best` is the track the variants were
+/// given (the format's language, else the best): the others rank one below it, so `ba` keeps that language.
+pub fn audio_track_formats(f: &Format, tracks: &[Value], prefix: &str, made: &[Format], best: Option<&str>) -> Vec<Format> {
+    let mut out: Vec<Format> = Vec::new();
+    for t in tracks {
+        let Some(id) = t["id"].as_str() else { continue };
+        let lang = t["lang"].as_str().map(str::to_string);
+        let label = format!("{prefix}-audio-{}", lang.as_deref().unwrap_or(id));
+        let mut format_id = label.clone();
+        let mut n = 2;
+        while made.iter().chain(out.iter()).any(|x| x.format_id == format_id) {
+            format_id = format!("{label}-{n}");
+            n += 1;
+        }
+        let tbr = t["bandwidth"].as_u64().map(|b| b as f64 / 1000.0);
+        out.push(Format {
+            format_id,
+            url: f.url.clone(),
+            ext: "m4a".into(),
+            protocol: f.protocol,
+            vcodec: Some("none".into()),
+            acodec: None,
+            tbr,
+            abr: tbr,
+            preference: if best.is_none_or(|b| b == id) { f.preference } else { Some(f.preference.unwrap_or(0) - 1) },
+            variant_id: Some(format!("{AUDIO_TRACK}{id}")),
+            audio_id: Some(id.to_string()),
+            http_headers: f.http_headers.clone(),
+            language: lang.or_else(|| f.language.clone()),
+            format_note: t["name"].as_str().map(str::to_string).or_else(|| Some("audio track".into())),
+            ..Default::default()
+        });
+    }
+    out
 }
 
 /// The selector for this call: `-f`, else `--quality`, else `-x`, else yt-dlp's default.
@@ -142,8 +195,54 @@ pub fn format_spec(o: &Opts) -> String {
 /// The pick for `media`, as yt-dlp makes it: the best video and the best audio whatever their containers (a mixed
 /// pair is joined into an MKV, in Rust).
 pub fn choose(o: &Opts, media: &Media) -> Result<Pick, String> {
+    let sort = sort_for(o)?;
+    let pick = choose_sorted(o, media, sort.as_ref())?;
+    Ok(fit_tracks(media, pick))
+}
+
+/// The `-S` order, when the call changes the default ranking (`-S`, `--format-sort-force`, `--prefer-free-formats`).
+pub fn sort_for(o: &Opts) -> Result<Option<select::FormatSort>, String> {
+    if o.format_sort.is_empty() && !o.format_sort_force && !o.prefer_free_formats {
+        return Ok(None);
+    }
+    select::FormatSort::new(&o.format_sort, o.format_sort_force, o.prefer_free_formats).map(Some)
+}
+
+/// A pick that names a manifest's audio track turned into one the engine can save: a track alone goes with the
+/// smallest video variant of the same manifest that takes a separate audio track (the engine saves a variant and its
+/// sound together; `-x` then keeps only the sound), and a join with a video from another manifest gives way to the
+/// video alone when it has sound of its own.
+fn fit_tracks(media: &Media, pick: Pick) -> Pick {
+    let fs = &media.formats;
+    match pick {
+        Pick::One(a) if audio_track(&fs[a]).is_some() => {
+            let host = (0..fs.len())
+                .filter(|&i| fs[i].url == fs[a].url && fs[i].variant_id.is_some() && audio_track(&fs[i]).is_none() && fs[i].audio_id.is_some())
+                .min_by(|&x, &y| fs[x].tbr.unwrap_or(0.0).partial_cmp(&fs[y].tbr.unwrap_or(0.0)).unwrap_or(std::cmp::Ordering::Equal));
+            match host {
+                Some(v) => Pick::Merge { video: v, audio: a },
+                None => Pick::One(a),
+            }
+        }
+        Pick::Merge { video, audio } if audio_track(&fs[audio]).is_some() && !same_manifest(&fs[video], &fs[audio]) => {
+            if fs[video].has_audio() || fs[video].audio_id.is_some() {
+                Pick::One(video)
+            } else {
+                Pick::Merge { video, audio }
+            }
+        }
+        p => p,
+    }
+}
+
+/// Two variants of one HLS or DASH manifest, which one stream job saves together.
+pub fn same_manifest(v: &Format, a: &Format) -> bool {
+    v.protocol != Protocol::Https && v.protocol == a.protocol && v.url == a.url && v.variant_id.is_some() && a.variant_id.is_some()
+}
+
+fn choose_sorted(o: &Opts, media: &Media, sort: Option<&select::FormatSort>) -> Result<Pick, String> {
     let spec = format_spec(o);
-    let pick = select::select(&media.formats, &spec, true)?;
+    let pick = select::select_sorted(&media.formats, &spec, true, sort)?;
     // The default `bv*+ba` may pick a video that already carries sound (an HLS variant with its audio muxed in, as
     // on Twitch); joining a second audio track to it only doubles the sound, so that video is taken alone.
     if o.format.is_none() {
@@ -172,7 +271,10 @@ pub fn choose(o: &Opts, media: &Media) -> Result<Pick, String> {
                 let mut alts: Vec<usize> = (0..media.formats.len())
                     .filter(|&i| plain(i) && media.formats[i].is_audio_only() && media.formats[i].preference.unwrap_or(0) > -100)
                     .collect();
-                alts.sort_by(|&x, &y| select::compare(&media.formats[x], &media.formats[y], true));
+                alts.sort_by(|&x, &y| match sort {
+                    Some(s) => s.compare(&media.formats[x], &media.formats[y]),
+                    None => select::compare(&media.formats[x], &media.formats[y], true),
+                });
                 if let Some(&a) = alts.last() {
                     return Ok(Pick::Merge { video, audio: a });
                 }
@@ -180,7 +282,18 @@ pub fn choose(o: &Opts, media: &Media) -> Result<Pick, String> {
             if media.formats[video].acodec.as_deref() != Some("none") {
                 return Ok(Pick::One(video));
             }
-            if let Ok(p @ Pick::One(_)) = select::select(&media.formats, "b", false) {
+            if let Ok(p @ Pick::One(_)) = select::select_sorted(&media.formats, "b", false, sort) {
+                return Ok(p);
+            }
+        }
+        // Two manifest variants from different manifests: the engine saves one manifest per job. The video alone
+        // when it has sound, else the best single format.
+        if !plain(video) && !plain(audio) && !same_manifest(&media.formats[video], &media.formats[audio]) && audio_track(&media.formats[audio]).is_none() {
+            let v = &media.formats[video];
+            if v.has_audio() || v.audio_id.is_some() {
+                return Ok(Pick::One(video));
+            }
+            if let Ok(p @ Pick::One(_)) = select::select_sorted(&media.formats, "b", false, sort) {
                 return Ok(p);
             }
         }
@@ -244,11 +357,34 @@ pub fn pick_ext(o: &Opts, media: &Media, pick: &Pick) -> String {
                 f.ext.clone()
             }
         }
+        // A variant and an audio track of one manifest: one stream job, rewrapped into MP4 like any stream.
+        Pick::Merge { video, audio } if same_manifest(&media.formats[*video], &media.formats[*audio]) => "mp4".into(),
         Pick::Merge { video, audio } => o
             .merge_format
             .clone()
             .unwrap_or_else(|| dx_core::extract::merge_ext(&media.formats[*video], &media.formats[*audio]).to_string()),
     }
+}
+
+/// A template rendered into a relative path the way the call wants names: `--restrict-filenames` for the fields,
+/// then `--windows-filenames` for the whole path and `--trim-filenames` for the file name.
+pub fn name_for(o: &Opts, tpl: &str, info: &Value) -> String {
+    let mut s = dx_core::extract::template::render_with(tpl, info, o.restrict_filenames);
+    if o.windows_filenames {
+        s = dx_core::extract::util::windows_path(&s);
+    }
+    if let Some(n) = o.trim_filenames {
+        let (dir, file) = match s.rsplit_once('/') {
+            Some((d, f)) => (Some(d.to_string()), f.to_string()),
+            None => (None, s.clone()),
+        };
+        let file = dx_core::extract::util::trim_filename(&file, n);
+        s = match dir {
+            Some(d) => format!("{d}/{file}"),
+            None => file,
+        };
+    }
+    s
 }
 
 /// Splits a rendered template into (folder, file name) under `base`.
@@ -283,7 +419,9 @@ pub fn write_extras(rt: &tokio::runtime::Runtime, http: &Http, o: &Opts, media: 
     let mut errors = Vec::new();
     let _ = std::fs::create_dir_all(folder);
     if o.write_info_json {
-        let p = folder.join(format!("{stem}.info.json"));
+        let p = o.type_path("infojson").map(|p| folder.join(p)).unwrap_or_else(|| folder.to_path_buf());
+        let _ = std::fs::create_dir_all(&p);
+        let p = p.join(format!("{stem}.info.json"));
         let mut full = info.clone();
         full["formats"] = json!(media.formats);
         match std::fs::write(&p, serde_json::to_vec_pretty(&full).unwrap_or_default()) {
@@ -293,14 +431,43 @@ pub fn write_extras(rt: &tokio::runtime::Runtime, http: &Http, o: &Opts, media: 
     }
     if o.write_description {
         if let Some(d) = &media.description {
-            let p = folder.join(format!("{stem}.description"));
+            let p = o.type_path("description").map(|p| folder.join(p)).unwrap_or_else(|| folder.to_path_buf());
+            let _ = std::fs::create_dir_all(&p);
+            let p = p.join(format!("{stem}.description"));
             match std::fs::write(&p, d) {
                 Ok(()) => written.push(p.to_string_lossy().into_owned()),
                 Err(e) => errors.push(format!("description: {e}")),
             }
         }
     }
-    let mut fetches: Vec<(String, PathBuf, BTreeMap<String, String>)> = Vec::new();
+    // `-P TYPE:PATH`: that kind of file goes to its own folder (relative to the video's).
+    let place = |kind: &str| -> PathBuf {
+        let d = o.type_path(kind).map(|p| folder.join(p)).unwrap_or_else(|| folder.to_path_buf());
+        let _ = std::fs::create_dir_all(&d);
+        d
+    };
+    for kind in &o.write_links {
+        let url = media.webpage_url.as_str();
+        let (ext, body) = match kind.as_str() {
+            // yt-dlp's templates: `.url` with CRLF line ends, a property list for `.webloc`, a freedesktop entry.
+            "url" => ("url", format!("[InternetShortcut]\r\nURL={url}\r\n")),
+            "webloc" => (
+                "webloc",
+                format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>URL</key>\n\t<string>{}</string>\n</dict>\n</plist>\n",
+                    url.replace('&', "&amp;").replace('<', "&lt;")
+                ),
+            ),
+            _ => ("desktop", format!("[Desktop Entry]\nEncoding=UTF-8\nName={stem}\nType=Link\nURL={url}\nIcon=text-html\n")),
+        };
+        let p = place("link").join(format!("{stem}.{ext}"));
+        match std::fs::write(&p, body) {
+            Ok(()) => written.push(p.to_string_lossy().into_owned()),
+            Err(e) => errors.push(format!("link: {e}")),
+        }
+    }
+    // (url, path, headers, kind)
+    let mut fetches: Vec<(String, PathBuf, BTreeMap<String, String>, &str)> = Vec::new();
     if o.write_subs || o.write_auto_subs {
         let want_fmt = o.sub_format.clone().unwrap_or_else(|| "vtt".into());
         let mut pools: Vec<&BTreeMap<String, Vec<dx_core::extract::Subtitle>>> = Vec::new();
@@ -321,7 +488,7 @@ pub fn write_extras(rt: &tokio::runtime::Runtime, http: &Http, o: &Opts, media: 
                     .find_map(|w| list.iter().find(|s| s.ext == w || w == "best"))
                     .or_else(|| list.first());
                 if let Some(s) = sub {
-                    fetches.push((s.url.clone(), folder.join(format!("{stem}.{lang}.{}", s.ext)), media.http_headers.clone()));
+                    fetches.push((s.url.clone(), place("subtitle").join(format!("{stem}.{lang}.{}", s.ext)), media.http_headers.clone(), "subtitle"));
                 }
             }
         }
@@ -329,10 +496,15 @@ pub fn write_extras(rt: &tokio::runtime::Runtime, http: &Http, o: &Opts, media: 
     if o.write_thumbnail {
         if let Some(t) = media.thumbnails.last().map(|t| t.url.clone()).or_else(|| media.thumbnail.clone()) {
             let ext = dx_core::extract::util::url_ext(&t).filter(|e| matches!(e.as_str(), "jpg" | "jpeg" | "png" | "webp")).unwrap_or_else(|| "jpg".into());
-            fetches.push((t, folder.join(format!("{stem}.{ext}")), media.http_headers.clone()));
+            fetches.push((t, place("thumbnail").join(format!("{stem}.{ext}")), media.http_headers.clone(), "thumbnail"));
         }
     }
-    for (url, path, headers) in fetches {
+    for (url, path, headers, kind) in fetches {
+        if kind == "subtitle" {
+            if let Some(s) = o.sleep_subtitles.filter(|s| *s > 0.0) {
+                std::thread::sleep(std::time::Duration::from_secs_f64(s));
+            }
+        }
         let r: Result<(), String> = rt.block_on(async {
             let mut req = http.client().get(&url);
             for (k, v) in &headers {
@@ -349,8 +521,8 @@ pub fn write_extras(rt: &tokio::runtime::Runtime, http: &Http, o: &Opts, media: 
             let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
             std::fs::write(&path, &bytes).map_err(|e| e.to_string())
         });
-        match r {
-            Ok(()) => written.push(path.to_string_lossy().into_owned()),
+        let got = match r {
+            Ok(()) => Some(path),
             Err(e) if url.contains("maxresdefault") => {
                 let alt = url.replace("maxresdefault", "hqdefault");
                 let ok = rt.block_on(async {
@@ -358,15 +530,88 @@ pub fn write_extras(rt: &tokio::runtime::Runtime, http: &Http, o: &Opts, media: 
                     std::fs::write(&path, &b).ok()
                 });
                 if ok.is_some() {
-                    written.push(path.to_string_lossy().into_owned());
+                    Some(path)
                 } else {
                     errors.push(format!("thumbnail: {e}"));
+                    None
                 }
             }
-            Err(e) => errors.push(e),
+            Err(e) => {
+                errors.push(e);
+                None
+            }
+        };
+        let Some(path) = got else { continue };
+        let converted = match (kind, &o.convert_subs, &o.convert_thumbnails) {
+            ("subtitle", Some(to), _) => convert_sub(&path, to),
+            ("thumbnail", _, Some(to)) => convert_thumbnail(&path, to),
+            _ => Ok(path.clone()),
+        };
+        match converted {
+            Ok(p) => written.push(p.to_string_lossy().into_owned()),
+            Err(e) => {
+                errors.push(e);
+                written.push(path.to_string_lossy().into_owned());
+            }
         }
     }
     (written, errors)
+}
+
+/// `--convert-subs`: the subtitle file at `path` written again as `to` (`srt`, `vtt`, `ass`, `lrc`) beside it, and
+/// the original removed, as yt-dlp does. Reads WebVTT and SRT (what sites serve as `vtt`/`srt`).
+pub fn convert_sub(path: &Path, to: &str) -> Result<PathBuf, String> {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    if ext == to {
+        return Ok(path.to_path_buf());
+    }
+    let cues = dx_core::subtitle_cues::read_file(path);
+    if cues.is_empty() {
+        return Err(format!("--convert-subs: {} has no cues dx can read (WebVTT or SRT; pick --sub-format vtt)", path.display()));
+    }
+    let body = dx_core::subtitle_cues::write_as(&cues, to).ok_or_else(|| format!("--convert-subs: can't write {to}"))?;
+    let out = path.with_extension(to);
+    std::fs::write(&out, body).map_err(|e| format!("{}: {e}", out.display()))?;
+    let _ = std::fs::remove_file(path);
+    Ok(out)
+}
+
+/// Image bytes re-encoded as `to` (`jpg`, `png`, `webp`; WebP is written lossless). Pure Rust (`image`).
+pub fn convert_image(bytes: &[u8], to: &str) -> Result<Vec<u8>, String> {
+    let img = image::load_from_memory(bytes).map_err(|e| format!("can't read the image: {e}"))?;
+    let mut out = std::io::Cursor::new(Vec::new());
+    match to {
+        // JPEG has no alpha channel.
+        "jpg" | "jpeg" => image::DynamicImage::ImageRgb8(img.to_rgb8()).write_to(&mut out, image::ImageFormat::Jpeg),
+        "png" => img.write_to(&mut out, image::ImageFormat::Png),
+        "webp" => image::DynamicImage::ImageRgba8(img.to_rgba8()).write_to(&mut out, image::ImageFormat::WebP),
+        other => return Err(format!("can't write .{other} images")),
+    }
+    .map_err(|e| format!("can't write {to}: {e}"))?;
+    Ok(out.into_inner())
+}
+
+/// `--convert-thumbnails`: the thumbnail at `path` re-encoded as `to` beside it, the original removed.
+pub fn convert_thumbnail(path: &Path, to: &str) -> Result<PathBuf, String> {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let same = ext == to || (to == "jpg" && ext == "jpeg");
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    // A file named .jpg may hold WebP (YouTube serves some that way): the bytes decide.
+    let already = match to {
+        "jpg" => bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
+        "png" => bytes.starts_with(b"\x89PNG"),
+        _ => bytes.len() > 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
+    };
+    if same && already {
+        return Ok(path.to_path_buf());
+    }
+    let out_bytes = convert_image(&bytes, to).map_err(|e| format!("--convert-thumbnails: {e}"))?;
+    let out = path.with_extension(to);
+    std::fs::write(&out, out_bytes).map_err(|e| format!("{}: {e}", out.display()))?;
+    if out != path {
+        let _ = std::fs::remove_file(path);
+    }
+    Ok(out)
 }
 
 /// The engine job for one picked media item, with the fields its result reports.
@@ -419,6 +664,14 @@ pub fn job_for(http: &Http, o: &Opts, media: &Media, pick: &Pick, folder: PathBu
             });
             (f.url.clone(), headers_for(http, o, media, f), stream, None)
         }
+        Pick::Merge { video, audio } if same_manifest(&media.formats[*video], &media.formats[*audio]) => {
+            // One stream job: the engine saves the variant with the audio track asked for and joins them.
+            let (v, a) = (&media.formats[*video], &media.formats[*audio]);
+            let audio_id = audio_track(a).map(str::to_string).or_else(|| a.audio_id.clone());
+            let variant = v.variant_id.clone().unwrap_or_default();
+            let stream = json!({"kind": if v.protocol == Protocol::Dash { "dash" } else { "hls" }, "variant_id": variant, "audio_id": audio_id});
+            (v.url.clone(), headers_for(http, o, media, v), Some(stream), None)
+        }
         Pick::Merge { video, audio } => {
             let (v, a) = (&media.formats[*video], &media.formats[*audio]);
             let parts = json!({
@@ -439,7 +692,9 @@ fn fetch_cover(rt: &tokio::runtime::Runtime, http: &Http, media: &Media) -> Opti
         .iter()
         .rev()
         .map(|t| t.url.clone())
+        // WebP thumbnails last: they are converted to JPEG (cover art wants JPEG or PNG).
         .filter(|u| !matches!(dx_core::extract::util::url_ext(u).as_deref(), Some("webp")))
+        .chain(media.thumbnails.iter().rev().map(|t| t.url.clone()).filter(|u| matches!(dx_core::extract::util::url_ext(u).as_deref(), Some("webp"))))
         .collect();
     urls.extend(media.thumbnail.clone());
     for url in urls.into_iter().take(4) {
@@ -451,21 +706,80 @@ fn fetch_cover(rt: &tokio::runtime::Runtime, http: &Http, media: &Media) -> Opti
             let resp = req.header("User-Agent", http.user_agent.as_str()).send().await.ok()?.error_for_status().ok()?;
             resp.bytes().await.ok().map(|b| b.to_vec())
         });
-        if let Some(b) = got.filter(|b| b.starts_with(&[0xFF, 0xD8, 0xFF]) || b.starts_with(b"\x89PNG")) {
+        let Some(b) = got else { continue };
+        if b.starts_with(&[0xFF, 0xD8, 0xFF]) || b.starts_with(b"\x89PNG") {
             return Some(b);
+        }
+        if let Ok(j) = convert_image(&b, "jpg") {
+            return Some(j);
         }
     }
     None
 }
 
 /// What runs after the download (`post::run`): the audio taken out, tags, cover art. None when nothing does.
-pub fn post_plan(rt: &tokio::runtime::Runtime, http: &Http, o: &Opts, media: &Media, folder: &Path, stem: &str) -> Option<Value> {
+pub fn post_plan(rt: &tokio::runtime::Runtime, http: &Http, o: &Opts, media: &Media, info: &Value, folder: &Path, stem: &str) -> Option<Value> {
     let want_chapters = o.embed_chapters.unwrap_or(o.embed_metadata) || o.sponsorblock_mark.is_some();
     let sponsor = media.extractor == "youtube" && (o.sponsorblock_mark.is_some() || o.sponsorblock_remove.is_some());
-    if !(o.extract_audio || o.embed_metadata || o.embed_thumbnail || o.embed_subs || want_chapters || sponsor || o.remux_video.is_some()) {
+    let removing = !o.remove_chapters.is_empty() && !media.chapters.is_empty();
+    let splitting = o.split_chapters && !media.chapters.is_empty();
+    if !(o.extract_audio
+        || o.embed_metadata
+        || o.embed_thumbnail
+        || o.embed_subs
+        || want_chapters
+        || sponsor
+        || o.remux_video.is_some()
+        || removing
+        || splitting
+        || o.embed_info_json)
+    {
         return None;
     }
     let mut plan = json!({"keep": o.keep_video, "duration": media.duration});
+    if removing {
+        // yt-dlp's `--remove-chapters REGEX`: the chapters whose title matches any of the patterns are cut out.
+        let res: Vec<regex::Regex> = o.remove_chapters.iter().filter_map(|r| regex::Regex::new(r).ok()).collect();
+        let cuts: Vec<Value> =
+            media.chapters.iter().filter(|c| res.iter().any(|r| r.is_match(&c.title))).map(|c| json!([c.start_time, c.end_time])).collect();
+        if !cuts.is_empty() {
+            plan["remove"] = json!(cuts);
+        }
+    }
+    if splitting {
+        // yt-dlp's chapter template: `%(title)s - %(section_number)03d %(section_title)s [%(id)s].%(ext)s`.
+        let tpl = o.chapter_template();
+        let names: Vec<String> = media
+            .chapters
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let mut v = info.clone();
+                v["section_number"] = json!(i + 1);
+                v["section_title"] = json!(c.title);
+                v["section_start"] = json!(c.start_time);
+                v["section_end"] = json!(c.end_time);
+                v["ext"] = json!(crate::post::EXT_MARK);
+                let rendered = name_for(o, &tpl, &v);
+                Path::new(&rendered).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(rendered)
+            })
+            .collect();
+        let folder = o.type_path("chapter").map(|p| folder.join(p)).unwrap_or_else(|| folder.to_path_buf());
+        plan["split"] = json!({
+            "chapters": media.chapters.iter().map(|c| json!([c.start_time, c.end_time, c.title])).collect::<Vec<_>>(),
+            "names": names,
+            "folder": folder.to_string_lossy(),
+        });
+    }
+    if o.embed_info_json {
+        let _ = std::fs::create_dir_all(folder);
+        let p = folder.join(format!(".{stem}.dx-info.json"));
+        let mut full = info.clone();
+        full["formats"] = json!(media.formats);
+        if std::fs::write(&p, serde_json::to_vec(&full).unwrap_or_default()).is_ok() {
+            plan["info_json"] = json!(p.to_string_lossy());
+        }
+    }
     if let Some(r) = &o.remux_video {
         plan["remux"] = json!(r);
     }
@@ -688,6 +1002,65 @@ mod tests {
         assert_eq!((f, n.as_str()), (PathBuf::from("/dl/Chan"), "Title [x].mp4"));
         let (f, n) = place(Path::new("/dl"), "a.mp4");
         assert_eq!((f, n.as_str()), (PathBuf::from("/dl"), "a.mp4"));
+    }
+
+    /// A master playlist as `expand_streams` turns it into formats: two video variants whose sound is a separate
+    /// rendition, plus that manifest's two audio tracks.
+    fn hls_media() -> Media {
+        let master = Format { format_id: "hls".into(), url: "https://cdn/master.m3u8".into(), protocol: Protocol::M3u8, ..Default::default() };
+        let variant = |id: &str, h: u32, tbr: f64| Format {
+            format_id: format!("hls-{h}p"),
+            url: master.url.clone(),
+            ext: "mp4".into(),
+            protocol: Protocol::M3u8,
+            vcodec: Some("avc1.4d401f".into()),
+            acodec: None,
+            height: Some(h),
+            tbr: Some(tbr),
+            variant_id: Some(id.into()),
+            audio_id: Some("a0".into()),
+            ..Default::default()
+        };
+        let mut formats = vec![variant("v0", 360, 800.0), variant("v1", 720, 2500.0)];
+        let tracks = vec![json!({"id": "a0", "lang": "en", "name": "English", "bandwidth": 128000}), json!({"id": "a1", "lang": "de", "name": "Deutsch", "bandwidth": 96000})];
+        let extra = audio_track_formats(&master, &tracks, "hls", &formats, Some("a0"));
+        formats.extend(extra);
+        Media { id: "x".into(), title: "T".into(), formats, ..Default::default() }
+    }
+
+    #[test]
+    fn manifest_audio_tracks_become_audio_formats() {
+        let m = hls_media();
+        let ids: Vec<&str> = m.formats.iter().map(|f| f.format_id.as_str()).collect();
+        assert_eq!(ids, ["hls-360p", "hls-720p", "hls-audio-en", "hls-audio-de"]);
+        assert_eq!(audio_track(&m.formats[2]), Some("a0"));
+        assert!(m.formats[2].is_audio_only());
+        // The track that isn't the chosen language ranks below it.
+        assert!(m.formats[3].preference.unwrap_or(0) < m.formats[2].preference.unwrap_or(0));
+        assert!(same_manifest(&m.formats[1], &m.formats[3]));
+    }
+
+    #[test]
+    fn join_of_two_variants_of_one_manifest_is_one_stream_job() {
+        let m = hls_media();
+        let http = Http::new(&Default::default()).unwrap();
+        let o = Opts { format: Some("bv*+ba".into()), ..Default::default() };
+        let pick = choose(&o, &m).unwrap();
+        assert_eq!(pick, Pick::Merge { video: 1, audio: 2 });
+        assert_eq!(pick_ext(&o, &m, &pick), "mp4");
+        let JobSpec::Link { url, stream, parts, kind, .. } = job_for(&http, &o, &m, &pick, PathBuf::from("/dl"), "T.mp4".into()) else { panic!("not a link job") };
+        assert_eq!(url, "https://cdn/master.m3u8");
+        assert_eq!(stream, Some(json!({"kind": "hls", "variant_id": "v1", "audio_id": "a0"})));
+        assert!(parts.is_none());
+        assert_eq!(kind, Kind::Stream);
+        // Another language's track: the same video variant with that track.
+        let o = Opts { format: Some("bv*[height<=360]+ba[language=de]".into()), ..Default::default() };
+        let pick = choose(&o, &m).unwrap();
+        let JobSpec::Link { stream, .. } = job_for(&http, &o, &m, &pick, PathBuf::from("/dl"), "T.mp4".into()) else { panic!() };
+        assert_eq!(stream, Some(json!({"kind": "hls", "variant_id": "v0", "audio_id": "a1"})));
+        // An audio track alone rides on the smallest variant (the engine saves a variant with its sound).
+        let o = Opts { format: Some("ba".into()), ..Default::default() };
+        assert_eq!(choose(&o, &m).unwrap(), Pick::Merge { video: 0, audio: 2 });
     }
 
     #[test]

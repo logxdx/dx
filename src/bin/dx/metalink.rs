@@ -84,6 +84,7 @@ pub fn parse(xml: &str) -> Result<Vec<Input>, String> {
             out: rel.file_name().map(|n| n.to_string_lossy().into_owned()),
             checksum: best_hash.map(|(_, h)| h),
             files: None,
+            ..Default::default()
         });
     }
     if inputs.is_empty() {

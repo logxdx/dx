@@ -22,10 +22,13 @@ pub use http::{Http, HttpOptions, Peek};
 pub enum Protocol {
     /// One plain file over http(s).
     #[default]
+    #[serde(alias = "http")]
     Https,
     /// An HLS playlist (`url` is the playlist).
+    #[serde(alias = "m3u8_native")]
     M3u8,
     /// A DASH manifest (`url` is the MPD).
+    #[serde(alias = "http_dash_segments")]
     Dash,
 }
 

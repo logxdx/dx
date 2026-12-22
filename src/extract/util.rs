@@ -418,6 +418,108 @@ pub fn sanitize_filename(s: &str) -> String {
     out
 }
 
+/// yt-dlp's `sanitize_filename(restricted=True)` (`--restrict-filenames`): ASCII only, accented letters spelled
+/// without their accents, no spaces, `&` or other characters shells care about (each becomes `_`), `:` as `_-`.
+/// (yt-dlp also applies Unicode NFKC first; dx leaves that out, so full-width look-alikes become `_`.)
+pub fn sanitize_filename_restricted(s: &str) -> String {
+    const ACCENTS: &str = "ÂÃÄÀÁÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖŐØŒÙÚÛÜŰÝÞßàáâãäåæçèéêëìíîïðñòóôõöőøœùúûüűýþÿ";
+    const PLAIN: [&str; 68] = [
+        "A", "A", "A", "A", "A", "A", "AE", "C", "E", "E", "E", "E", "I", "I", "I", "I", "D", "N", "O", "O", "O", "O", "O", "O", "O", "OE",
+        "U", "U", "U", "U", "U", "Y", "TH", "ss", "a", "a", "a", "a", "a", "a", "ae", "c", "e", "e", "e", "e", "i", "i", "i", "i", "o", "n",
+        "o", "o", "o", "o", "o", "o", "o", "oe", "u", "u", "u", "u", "u", "y", "th", "y",
+    ];
+    if s.is_empty() {
+        return String::new();
+    }
+    // `12:34` timestamps keep their digits apart: `12_34`.
+    let mut text = String::with_capacity(s.len());
+    let chars: Vec<char> = s.chars().collect();
+    for (i, c) in chars.iter().enumerate() {
+        let digit_around = i > 0 && chars[i - 1].is_ascii_digit() && chars.get(i + 1).is_some_and(|n| n.is_ascii_digit());
+        text.push(if *c == ':' && digit_around { '_' } else { *c });
+    }
+    // (text, is a substitute) pieces, so repeated and edge substitutes can go as yt-dlp's do.
+    let mut parts: Vec<(String, bool)> = Vec::new();
+    for c in text.chars() {
+        if let Some(i) = ACCENTS.chars().position(|a| a == c) {
+            parts.push((PLAIN.get(i).copied().unwrap_or("_").to_string(), false));
+            continue;
+        }
+        match c {
+            '?' | '"' => {}
+            c if (c as u32) < 32 || c as u32 == 127 => {}
+            ':' => {
+                parts.push(("_".into(), true));
+                parts.push(("-".into(), true));
+            }
+            '\\' | '/' | '|' | '*' | '<' | '>' => parts.push(("_".into(), true)),
+            c if "!&'()[]{}$;`^,#".contains(c) || c.is_whitespace() || (c as u32) > 127 => parts.push(("_".into(), true)),
+            c => parts.push((c.to_string(), false)),
+        }
+    }
+    parts.dedup_by(|b, a| a.1 && b.1 && a.0 == b.0);
+    let edge = |p: &(String, bool)| p.1 || matches!(p.0.as_str(), " " | "_" | "-");
+    if parts.first().is_some_and(|p| p.1) {
+        while parts.first().is_some_and(edge) {
+            parts.remove(0);
+        }
+    }
+    if parts.last().is_some_and(|p| p.1) {
+        while parts.last().is_some_and(edge) {
+            parts.pop();
+        }
+    }
+    let mut out: String = parts.into_iter().map(|p| p.0).collect();
+    while out.contains("__") {
+        out = out.replace("__", "_");
+    }
+    let mut out = out.trim_matches('_').to_string();
+    if let Some(r) = out.strip_prefix("-_") {
+        out = r.to_string();
+    }
+    if let Some(r) = out.strip_prefix('-') {
+        out = format!("_{r}");
+    }
+    let out = out.trim_start_matches('.').to_string();
+    if out.is_empty() {
+        "_".into()
+    } else {
+        out
+    }
+}
+
+/// yt-dlp's `--windows-filenames`: each part of a relative path with `<>:"|\?*` and a trailing dot or space
+/// replaced by `#`, so the name is valid on Windows too.
+pub fn windows_path(p: &str) -> String {
+    let root = if p.starts_with('/') { "/" } else { "" };
+    let parts: Vec<String> = p
+        .split('/')
+        .filter(|x| !x.is_empty() && *x != ".")
+        .map(|part| {
+            let mut s: String = part.chars().map(|c| if "<>:\"|\\?*".contains(c) { '#' } else { c }).collect();
+            if s.ends_with(['.', ' ']) && part != ".." {
+                s.pop();
+                s.push('#');
+            }
+            s
+        })
+        .collect();
+    format!("{root}{}", parts.join("/"))
+}
+
+/// yt-dlp's `--trim-filenames N`: the file name cut to N characters, its extension kept.
+pub fn trim_filename(name: &str, n: usize) -> String {
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && e.len() <= 6 => (s, Some(e)),
+        _ => (name, None),
+    };
+    let stem: String = stem.chars().take(n).collect();
+    match ext {
+        Some(e) => format!("{stem}.{e}"),
+        None => stem,
+    }
+}
+
 /// Percent-encodes `s` for a query string value.
 pub fn enc(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()

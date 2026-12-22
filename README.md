@@ -102,17 +102,33 @@ Independent and CNBC (also as MP3). Vice's videos are YouTube embeds, which the 
 ## As a yt-dlp replacement
 
 - **Format selection:** yt-dlp's selector language (`bv*+ba/b`, `[height<=720]`, `[ext=mp4]`, `best`/`worst`,
-  `/` fallbacks, `+` merges), `--quality 720` as a shortcut, `-F` to list.
+  `/` fallbacks, `+` merges), `--quality 720` as a shortcut, `-F` to list. `-S`/`--format-sort` takes yt-dlp's sort
+  fields and limits (`res:720`, `+size`, `vcodec:h264`, `ext:mp4:m4a`) on top of its default order, with
+  `--format-sort-force` and `--prefer-free-formats`. `--check-formats` tries each picked file with a one-byte request
+  and picks again without a dead one. The audio half of a `+` join is always an audio-only format, and a video
+  variant and an audio track of the same HLS/DASH manifest are joined in one stream download.
 - **Output templates:** `-o '%(title)s [%(id)s].%(ext)s'` with yt-dlp's field names, `%(field)05d`-style formats,
-  and `-P/--paths`.
-- **Info without downloading:** `-j`, `-J`, `-g`, `--print`, `-s`, `--skip-download`; the info JSON uses yt-dlp's
-  field names.
-- **Playlists:** `-I 1,3-5`, `--playlist-start/end`, `--flat-playlist`, `--match-title`.
+  `-P/--paths` (also `-P subtitle:`, `thumbnail:`, `description:`, `infojson:`, `link:`, `chapter:`),
+  `-o chapter:TEMPLATE`, `--restrict-filenames`, `--windows-filenames` and `--trim-filenames`.
+- **Info without downloading:** `-j`, `-J`, `-g`, `--print`, `--print-to-file`, `-s`, `--skip-download`,
+  `--list-subs`; the info JSON uses yt-dlp's field names, and `--load-info-json` downloads from a saved one.
+- **Playlists:** `-I 1,3-5`, `--playlist-start/end`, `--playlist-reverse`, `--playlist-random`, `--flat-playlist`,
+  `--match-title`, `--yes-playlist`/`--no-playlist`. Entries are always read lazily (`--lazy-playlist` is accepted).
+- **Filters and stopping:** `--match-filters` and `--break-match-filters` in yt-dlp's language,
+  `--date`/`--datebefore`/`--dateafter`, `--min-filesize`/`--max-filesize`, `--age-limit`, `--download-archive` (the
+  same `extractor id` lines, so an archive is shared with yt-dlp) with `--force-download-archive`,
+  `--break-on-existing` and `--break-per-input`, `--max-downloads` (exit 101 as yt-dlp), `-i`/`--ignore-errors`,
+  `--abort-on-error`, `--wait-for-video MIN[-MAX]`.
 - **Extras:** `--write-info-json`, `--write-subs`, `--write-auto-subs`, `--sub-langs`, `--write-thumbnail`,
-  `--write-description`, `--no-overwrites`.
+  `--write-description`, `--write-link` (and the url/webloc/desktop forms), `--convert-subs srt|vtt|ass|lrc` and
+  `--convert-thumbnails jpg|png|webp` (in Rust).
+- **Existing files:** `--no-overwrites`, `--force-overwrites`, `-c`/`--no-continue`, `--mtime` (off by default, as
+  in current yt-dlp). `--no-part` is accepted and changes nothing: dx always downloads into `<name>.part`.
 - **Network:** `--cookies`, `--proxy` (http/https/socks5), `-U`, `--referer`, `--header`, `--limit-rate`,
-  `--retries`/`-m`, `--retry-wait`, `--socket-timeout`/`--connect-timeout`. A signed site link that expires mid-download
-  (YouTube's) is read again from the page and the download carries on.
+  `--retries`/`-m`, `--retry-wait`, `--socket-timeout`/`--connect-timeout`, `--sleep-interval`,
+  `--max-sleep-interval`, `--sleep-requests`, `--sleep-subtitles`. `-u`/`-p` and `--netrc` give the login for plain
+  file, FTP and SFTP links (dx has no site logins). A signed site link that expires mid-download (YouTube's) is read
+  again from the page and the download carries on.
   `--cookies-from-browser BROWSER[+KEYRING][:PROFILE][::CONTAINER]` reads your signed-in cookies straight from a
   browser profile, as yt-dlp does: Firefox, LibreWolf and Zen (with Multi-Account Containers, `::none` for none),
   Chrome, Chromium, Brave, Edge, Opera, Vivaldi and Whale, and Safari (`Cookies.binarycookies`). Linux reads
@@ -146,7 +162,9 @@ Independent and CNBC (also as MP3). Vice's videos are YouTube embeds, which the 
 - **Subtitles and chapters:** `--embed-subs` puts the `--sub-langs` picks (automatic captions too with
   `--write-auto-subs`) into the video as soft tracks: tx3g in MP4, `S_TEXT/UTF8` in MKV, WebVTT in WebM.
   `--embed-chapters` (on with `--embed-metadata`, as in yt-dlp) writes the site's chapters, or the timestamps listed in
-  the description, into MP4, Matroska/WebM or Ogg; `-j` shows them as `chapters`.
+  the description, into MP4, Matroska/WebM or Ogg; `-j` shows them as `chapters`. `--split-chapters` writes each
+  chapter to its own file and `--remove-chapters REGEX` cuts chapters out, both without re-encoding (cuts at
+  keyframes). `--embed-info-json` attaches the info JSON to MKV/MKA files.
 - **SponsorBlock:** `--sponsorblock-mark` adds the video's segments as chapters (`[SponsorBlock]: Sponsor`, splitting
   the chapter they fall in), `--sponsorblock-remove` cuts them out without re-encoding: each end moves to the nearest
   keyframe, and chapters and subtitles move with the cut. Categories as in yt-dlp (`all`, `default`, `-name`);
@@ -156,9 +174,18 @@ Independent and CNBC (also as MP3). Vice's videos are YouTube embeds, which the 
 
 ## As an aria2c replacement
 
-- **aria2's flag names:** `-x`/`-s`/`--split`, `-i`, `-d`, `--max-concurrent-downloads`, `--max-download-limit`,
-  `--checksum`, `--select-file`, `--seed-ratio`, `--seed-time`, `--bt-tracker`, `--all-proxy`, `--ca-certificate`,
-  `--check-certificate=false` (the last two for FTPS).
+- **aria2's flag names:** `-x`/`-s`/`--split`, `-k`/`--min-split-size`, `-i`, `-d`, `-M`/`--metalink-file`,
+  `--max-concurrent-downloads`, `--max-download-limit`, `--lowest-speed-limit`, `--checksum`, `--select-file`,
+  `--seed-ratio`, `--seed-time`, `--bt-tracker`, `--bt-max-peers`, `--dht-listen-port`, `--follow-torrent`,
+  `--follow-metalink`, `--all-proxy`, `--ca-certificate`, `--check-certificate=false` (the last two for FTPS),
+  `--http-user`/`--http-passwd`/`--ftp-user`/`--ftp-passwd`.
+- **Files and sessions:** `--file-allocation none|trunc|prealloc|falloc`, `--allow-overwrite`,
+  `--auto-file-renaming=false` (fails with `FILE_EXISTS`; with renaming on, dx names a different file
+  `name (1).ext`, where aria2 writes `name.1.ext`), `--conditional-get`, `--remote-time`/`-R`, `-c`/`--continue`,
+  `--save-session FILE` (failed and unfinished downloads in aria2's input format), and the event hooks
+  `--on-download-complete`/`--on-download-error` (run directly, with aria2's three arguments: id, file count, path).
+  `--uri-selector` and `--stream-piece-selector` are accepted and change nothing: mirrors are tried in order, and
+  connections split the file evenly and take over the slowest part.
 - **FTP, FTPS and SFTP:** split over several connections (SFTP: several open handles, each with 1 MiB of reads in
   flight) and resumable. FTPS checks certificates against the bundled Mozilla roots and resumes the control
   connection's TLS session on every data connection, which servers like vsftpd (`require_ssl_reuse`) insist on.
@@ -248,7 +275,12 @@ BitTorrent, the Debian 13.8 netinst ISO (795 MB, from `.torrent`), whole file to
 
 - **Video re-encoding:** `--recode-video` and `--sponsorblock-remove` with `--force-keyframes-at-cuts` would need
   H.264/VP9/AV1 decoders and encoders; Rust has no mature pure-Rust H.264 or VP9 ones, so dx only stream-copies video
-  (`--remux-video`) and cuts at keyframes. `--convert-subs`, `--split-chapters` and `--embed-info-json` aren't there.
+  (`--remux-video`) and cuts at keyframes.
+- **yt-dlp options left out:** `--video-password` (no extractor here reads one), `--live-from-start`, site logins
+  with `-u`/`-p` (they apply to plain file, FTP and SFTP links only), `-P temp:` (the `.part` file always sits next
+  to its final name), `--geo-bypass*`. `--no-playlist` is dx's default (yt-dlp's default is `--yes-playlist`), and
+  `.netrc` is read only with `--netrc` (aria2 reads it unless `-n`; dx's `-n` is yt-dlp's `--netrc`).
+  `--load-info-json` takes dx's own info JSON; one written by yt-dlp works when its formats' fields fit dx's.
 - **Decoding limits:** multichannel sources are folded to stereo for MP3, AAC and Opus. E-AC-3 frames using the
   adaptive hybrid transform or enhanced coupling (rare) are skipped as silence; surround Opus decodes with
   rusty-opus's multistream decoder (front and surround channels match libopus; the centre channel less closely).

@@ -7,6 +7,8 @@
 //! 1 failed, 2 bad usage, 3 timed out.
 
 mod args;
+mod filter;
+mod flow;
 mod metalink;
 mod mux;
 mod post;
@@ -71,7 +73,7 @@ fn main() -> ExitCode {
 }
 
 /// FNV-1a, so a call maps to the same state folder on every build.
-fn fnv64(s: &str) -> u64 {
+pub fn fnv64(s: &str) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for b in s.as_bytes() {
         h ^= *b as u64;
@@ -122,7 +124,12 @@ pub struct Engine {
 pub fn start_engine(o: &Opts, key: &str, default_dir: &Path) -> Result<Engine, Outcome> {
     let root = state_root(o);
     let session = root.join(format!("{:016x}", fnv64(key)));
+    if o.no_continue && session.file_name().is_some_and(|n| n.len() == 16) {
+        // `--no-continue`: this call's saved downloads start over (the DHT table is shared and stays).
+        let _ = std::fs::remove_dir_all(&session);
+    }
     let _ = std::fs::create_dir_all(&session);
+    apply_globals(o);
     let shared_dht = root.join("dht.json");
     if shared_dht.is_file() && !session.join("dht.json").exists() {
         let _ = std::fs::copy(&shared_dht, session.join("dht.json"));
@@ -132,8 +139,10 @@ pub fn start_engine(o: &Opts, key: &str, default_dir: &Path) -> Result<Engine, O
         "listen_port": o.listen_port.unwrap_or(0),
         "stop_when_done": !seeding,
         "enable_upnp": o.upnp,
-        "max_connections_per_torrent": 200,
+        // aria2's `--bt-max-peers` (0 = no limit).
+        "max_connections_per_torrent": o.bt_max_peers.unwrap_or(200),
         "max_active_downloads": o.jobs.unwrap_or(5).max(1),
+        "dht_listen_port": o.dht_listen_port.unwrap_or(0),
     });
     if let Some(b) = o.limit_bps {
         cfg["download_limit_bps"] = json!(b);
@@ -166,6 +175,25 @@ pub fn start_engine(o: &Opts, key: &str, default_dir: &Path) -> Result<Engine, O
         return Err(Outcome::fail(1, e.code.as_str(), e.message));
     }
     Ok(Engine { engine, session, root })
+}
+
+/// The process-wide settings the command line gives the engine and the extractors.
+fn apply_globals(o: &Opts) {
+    use dx_core::http_dl::driver;
+    if let Some(k) = o.min_split_size {
+        driver::set_min_split_size(k);
+    }
+    if let Some(f) = o.file_allocation.as_deref() {
+        driver::set_file_allocation(match f {
+            "none" => driver::FileAllocation::None,
+            "trunc" => driver::FileAllocation::Trunc,
+            _ => driver::FileAllocation::Falloc,
+        });
+    }
+    driver::set_hold_every_existing(o.existing_policy() != args::Existing::Default);
+    if let Some(s) = o.sleep_requests.filter(|s| *s > 0.0) {
+        dx_core::extract::http::set_request_pause(std::time::Duration::from_secs_f64(s));
+    }
 }
 
 pub fn stop_engine(e: Engine, clean: bool, keep: bool) {
@@ -252,7 +280,15 @@ fn run(o: Opts) -> Outcome {
 }
 
 fn kind_of(o: &Opts, input: &Input) -> Kind {
-    o.kind.unwrap_or_else(|| guess_kind(&input.link))
+    let k = input.kind.or(o.kind).unwrap_or_else(|| guess_kind(&input.link));
+    // aria2's `--follow-torrent=false` and `--follow-metalink=false`: the .torrent or .meta4 file itself is the
+    // download.
+    let remote = input.link.contains("://");
+    match k {
+        Kind::Torrent if remote && o.follow_torrent.as_deref() == Some("false") && !input.link.starts_with("magnet:") => Kind::File,
+        Kind::Metalink if remote && o.follow_metalink.as_deref() == Some("false") => Kind::File,
+        k => k,
+    }
 }
 
 /// The engine wants an absolute path for a local .torrent file.
@@ -292,12 +328,29 @@ fn stream_media(link: &str) -> Media {
 
 /// `--print`, `-j`, `-g`, `-F` and friends: the call prints instead of downloading.
 fn printing(o: &Opts) -> bool {
-    o.dump_json || o.dump_single_json || o.get_url || o.list_formats || !o.print.is_empty() || o.simulate
+    o.dump_json || o.dump_single_json || o.get_url || o.list_formats || o.list_subs || !o.print.is_empty() || o.simulate
 }
 
+/// Something to turn into a download. `origin` is the index of the command-line link it came from
+/// (`--break-per-input`).
 enum Pending {
-    Input(Input),
-    Entry { url: String, playlist: String, playlist_id: String, index: usize, count: usize, dir: Option<PathBuf> },
+    Input(Input, usize),
+    Entry { url: String, playlist: String, playlist_id: String, index: usize, count: usize, dir: Option<PathBuf>, origin: usize },
+    /// A video read from a saved info JSON (`--load-info-json` of a playlist).
+    Media { media: Box<Media>, dir: Option<PathBuf>, origin: usize },
+}
+
+/// What a `dx get` call keeps across its downloads.
+#[derive(Default)]
+pub struct Shared {
+    archive: Option<flow::Archive>,
+    /// Videos that passed the filters (yt-dlp's count for `--max-downloads`).
+    processed: usize,
+    /// Why no further download starts: `max-downloads`, `break-on-existing`, `break-match-filters`,
+    /// `abort-on-error`.
+    stop: Option<&'static str>,
+    /// Command-line links whose remaining entries are skipped (`--break-on-existing --break-per-input`).
+    broken: std::collections::HashSet<usize>,
 }
 
 struct Ctx<'a> {
@@ -309,6 +362,67 @@ struct Ctx<'a> {
     printed: Vec<Value>,
     single_json: Option<Value>,
     title_filter: Option<regex::Regex>,
+    shared: std::rc::Rc<std::cell::RefCell<Shared>>,
+}
+
+/// What happens to each result as it comes: the file's time from the server, the archive line, `--exec`, aria2's
+/// hooks, `-i` and `--abort-on-error`.
+fn finish_result(o: &Opts, http: &Http, rt: &tokio::runtime::Runtime, shared: &std::cell::RefCell<Shared>, r: &mut Value) {
+    let (mtime, archive) = match r.as_object_mut() {
+        Some(m) => (m.remove("_mtime"), m.remove("_archive")),
+        None => (None, None),
+    };
+    // yt-dlp's `-i`: a post-processing failure doesn't fail the download (its file is there).
+    if o.ignore_errors && r["code"].as_str() == Some("POSTPROCESS_FAILED") {
+        let msg = r["message"].clone();
+        if let Some(m) = r.as_object_mut() {
+            m.remove("code");
+            m.remove("message");
+            m.insert("ok".into(), json!(true));
+            m.entry("warnings").or_insert(json!([])).as_array_mut().map(|w| w.push(msg));
+        }
+    }
+    let ok = r["ok"].as_bool() == Some(true);
+    if ok {
+        if let (Some(m), Some(path)) = (mtime.filter(|_| o.mtime), r["files"][0].as_str().map(PathBuf::from)) {
+            let headers: std::collections::BTreeMap<String, String> = serde_json::from_value(m["headers"].clone()).unwrap_or_default();
+            match m["url"].as_str().and_then(|u| rt.block_on(flow::last_modified(http, u, &headers))) {
+                Some(t) => {
+                    if let Err(e) = flow::set_file_time(&path, t) {
+                        r["warnings"] = json!([e]);
+                    } else {
+                        r["mtime"] = json!(t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
+                    }
+                }
+                None => {}
+            }
+        }
+        if let Some(id) = archive.as_ref().and_then(|a| a.as_str()) {
+            if let Some(a) = shared.borrow_mut().archive.as_mut() {
+                if let Err(e) = a.record(id) {
+                    r["warnings"] = json!([e]);
+                }
+            }
+        }
+        if !o.exec.is_empty() {
+            run_exec(&o.exec, r);
+        }
+    }
+    let downloaded = r["files"].as_array().is_some_and(|f| !f.is_empty()) && r.get("skipped").is_none();
+    if r["ok"].as_bool() == Some(true) {
+        if let Some(cmd) = o.on_download_complete.as_deref().filter(|_| downloaded) {
+            if let Err(e) = flow::run_hook(cmd, r) {
+                r["warnings"] = json!([format!("--on-download-complete: {e}")]);
+            }
+        }
+    } else {
+        if let Some(cmd) = o.on_download_error.as_deref() {
+            let _ = flow::run_hook(cmd, r);
+        }
+        if o.abort_on_error {
+            shared.borrow_mut().stop.get_or_insert("abort-on-error");
+        }
+    }
 }
 
 fn get(o: &Opts) -> Outcome {
@@ -317,6 +431,16 @@ fn get(o: &Opts) -> Outcome {
         Ok(h) => h,
         Err(e) => return e,
     };
+    let archive = match o.download_archive.as_deref().map(flow::Archive::load).transpose() {
+        Ok(a) => a,
+        Err(e) => return Outcome::fail(2, "USAGE", e),
+    };
+    let shared = std::rc::Rc::new(std::cell::RefCell::new(Shared { archive, ..Default::default() }));
+    let hook_http = match http_for(o) {
+        Ok(h) => h,
+        Err(e) => return e,
+    };
+    let hook_rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
     let key = format!(
         "get\n{}\n{}\n{}",
         o.inputs.iter().map(|i| i.link.trim()).collect::<Vec<_>>().join("\n"),
@@ -343,27 +467,60 @@ fn get(o: &Opts) -> Outcome {
         http,
         rt: runtime(),
         base,
-        queue: o.inputs.iter().cloned().map(Pending::Input).collect(),
+        queue: o.inputs.iter().cloned().enumerate().map(|(i, x)| Pending::Input(x, i)).collect(),
         printed: Vec::new(),
         single_json: None,
         title_filter,
+        shared: shared.clone(),
     };
     let engine = eng.engine.clone();
     let mut produced_jobs = 0usize;
-    let (mut results, timed_out) = run::run_all(&engine, o, || loop {
-        let p = ctx.queue.pop_front()?;
-        if let Some(x) = produce(&mut ctx, &engine, p) {
-            if matches!(x, Produced::Job { .. }) {
-                produced_jobs += 1;
+    let (results, timed_out) = run::run_all(
+        &engine,
+        o,
+        || loop {
+            if ctx.shared.borrow().stop.is_some() {
+                return None;
             }
-            return Some(x);
-        }
-    });
-    if !o.exec.is_empty() {
-        for r in results.iter_mut() {
-            run_exec(&o.exec, r);
+            let p = ctx.queue.pop_front()?;
+            if let Some(x) = produce(&mut ctx, &engine, p) {
+                if matches!(x, Produced::Job { .. }) {
+                    produced_jobs += 1;
+                    // yt-dlp's `--sleep-interval`: a pause before each download (the first included).
+                    if o.sleep_interval.is_some() {
+                        flow::pause_before_download(o);
+                    }
+                }
+                return Some(x);
+            }
+        },
+        |r| finish_result(o, &hook_http, &hook_rt, &shared, r),
+    );
+    if let Some(p) = &o.save_session {
+        // aria2 writes the file on every exit, empty when nothing is left to do.
+        if let Err(e) = std::fs::write(p, flow::session_text(&results, &o.inputs, o)) {
+            eprintln!("dx: --save-session {}: {e}", p.display());
         }
     }
+    let stopped = shared.borrow().stop;
+    let mut out = finish(o, &mut ctx, results, timed_out, single && produced_jobs <= 1, eng);
+    if let Some(s) = stopped {
+        // A printing run that went well prints only its lines; the exit status says it stopped.
+        if !out.value.is_null() {
+            out.value["stopped"] = json!(s);
+        }
+        // yt-dlp's exit status when --max-downloads, --break-on-existing or --break-match-filters ended the run.
+        if out.code == 0 && s != "abort-on-error" {
+            out.code = 101;
+        }
+    }
+    out
+}
+
+/// The call's outcome once every job ended.
+fn finish(o: &Opts, ctx: &mut Ctx, results: Vec<Value>, timed_out: bool, single: bool, eng: Engine) -> Outcome {
+    let timing = std::env::var_os("DX_TIMING").is_some();
+    let t0 = std::time::Instant::now();
     let ok = results.iter().all(|r| r["ok"].as_bool() == Some(true)) && !timed_out;
     if timing {
         eprintln!("timing: jobs done {:?}", t0.elapsed());
@@ -390,7 +547,7 @@ fn get(o: &Opts) -> Outcome {
         }
         return run::summarize(failed, timed_out, true);
     }
-    run::summarize(results, timed_out, single && produced_jobs <= 1)
+    run::summarize(results, timed_out, single)
 }
 
 /// A path quoted for `sh`.
@@ -436,8 +593,20 @@ fn run_exec(cmds: &[String], r: &mut Value) {
 /// Turns one pending item into a job, a known result, or nothing (a playlist that queued its entries).
 fn produce(ctx: &mut Ctx, engine: &Arc<MaglevEngine>, p: Pending) -> Option<Produced> {
     let o = ctx.o;
+    let origin = match &p {
+        Pending::Input(_, i) | Pending::Entry { origin: i, .. } | Pending::Media { origin: i, .. } => *i,
+    };
+    if ctx.shared.borrow().broken.contains(&origin) {
+        // `--break-on-existing --break-per-input`: the rest of this link's entries are skipped.
+        return None;
+    }
     match p {
-        Pending::Input(input) => {
+        Pending::Media { media, dir, origin } => {
+            let input = media.webpage_url.clone();
+            Some(media_job(ctx, engine, *media, &input, dir, origin))
+        }
+        Pending::Input(input, _) if input.info_json => load_info_json(ctx, engine, input, origin),
+        Pending::Input(mut input, _) => {
             let kind = kind_of(o, &input);
             let folder = input.dir.clone().map(|d| ctx.base.join(d)).unwrap_or_else(|| ctx.base.clone());
             match kind {
@@ -445,8 +614,17 @@ fn produce(ctx: &mut Ctx, engine: &Arc<MaglevEngine>, p: Pending) -> Option<Prod
                     if printing(o) {
                         return Some(Produced::Done(json!({"ok":true,"input":input.link,"kind":"torrent","skipped":"printing mode"})));
                     }
+                    let mut source = torrent_source(&input.link);
+                    // aria2's `--follow-torrent=true` (its default) keeps the .torrent file it downloaded; `mem`, dx's
+                    // default, reads it without saving it.
+                    if o.follow_torrent.as_deref() == Some("true") && (input.link.starts_with("http://") || input.link.starts_with("https://")) {
+                        match save_torrent_file(ctx, &input.link, &folder) {
+                            Ok(p) => source = p.to_string_lossy().into_owned(),
+                            Err(e) => return Some(Produced::Done(json!({"ok":false,"code":"NETWORK","message":e,"input":input.link}))),
+                        }
+                    }
                     Some(Produced::Job {
-                        spec: JobSpec::Torrent { source: torrent_source(&input.link), folder, files: input.files.clone().or(o.files.clone()) },
+                        spec: JobSpec::Torrent { source, folder, files: input.files.clone().or(o.files.clone()) },
                         extra: Default::default(),
                         input: input.link,
                     })
@@ -457,8 +635,16 @@ fn produce(ctx: &mut Ctx, engine: &Arc<MaglevEngine>, p: Pending) -> Option<Prod
                         return Some(Produced::Done(json!({"ok":true,"input":input.link,"kind":kind.as_str(),"skipped":"printing mode"})));
                     }
                     let name = input.out.clone().or_else(|| if o.inputs.len() == 1 { output_name(o) } else { None });
+                    let url = flow::login_url(o, &input.link);
+                    if o.no_continue {
+                        // `--no-continue`: without its resume record the FTP/SFTP client starts the file over.
+                        let default = if kind == Kind::Sftp { dx_core::sftp::default_name(&input.link) } else { dx_core::ftp::default_name(&input.link) };
+                        if let Some(n) = name.clone().or(default) {
+                            let _ = std::fs::remove_file(folder.join(format!("{n}.dx-ftp.json")));
+                        }
+                    }
                     Some(Produced::Job {
-                        spec: JobSpec::Ftp { url: input.link.clone(), folder, name, checksum: input.checksum.clone().or(o.checksum.clone()) },
+                        spec: JobSpec::Ftp { url, folder, name, checksum: input.checksum.clone().or(o.checksum.clone()) },
                         extra: Default::default(),
                         input: input.link,
                     })
@@ -476,7 +662,7 @@ fn produce(ctx: &mut Ctx, engine: &Arc<MaglevEngine>, p: Pending) -> Option<Prod
                                 if let Some(d) = &input.dir {
                                     f.dir = Some(f.dir.map(|x| d.join(x)).unwrap_or_else(|| d.clone()));
                                 }
-                                ctx.queue.push_front(Pending::Input(f));
+                                ctx.queue.push_front(Pending::Input(f, origin));
                             }
                             None
                         }
@@ -488,14 +674,20 @@ fn produce(ctx: &mut Ctx, engine: &Arc<MaglevEngine>, p: Pending) -> Option<Prod
                     if let Some(n) = &input.out {
                         media.title = n.clone();
                     }
-                    Some(media_job(ctx, engine, media, &input.link, input.dir.clone()))
+                    Some(media_job(ctx, engine, media, &input.link, input.dir.clone(), origin))
                 }
                 Kind::Site => {
-                    let extracted = ctx.rt.block_on(extract::extract(&ctx.http, &input.link));
+                    // `--yes-playlist` on a watch link inside a playlist: the playlist.
+                    if o.yes_playlist {
+                        if let Some(pl) = flow::playlist_link(&input.link) {
+                            input.link = pl;
+                        }
+                    }
+                    let extracted = extract_waiting(ctx, &input.link);
                     match extracted {
-                        Ok(Extracted::Video(m)) => Some(media_job(ctx, engine, m, &input.link, input.dir.clone())),
+                        Ok(Extracted::Video(m)) => Some(media_job(ctx, engine, m, &input.link, input.dir.clone(), origin)),
                         Ok(Extracted::Playlist(pl)) => {
-                            queue_playlist(ctx, pl, input.dir.clone());
+                            queue_playlist(ctx, pl, input.dir.clone(), origin);
                             None
                         }
                         Ok(Extracted::Url { url }) => Some(Produced::Done(json!({"ok":false,"code":"UNSUPPORTED_URL","message":format!("only an embed of {url}"),"input":input.link}))),
@@ -506,21 +698,103 @@ fn produce(ctx: &mut Ctx, engine: &Arc<MaglevEngine>, p: Pending) -> Option<Prod
                 }
             }
         }
-        Pending::Entry { url, playlist, playlist_id, index, count, dir } => match ctx.rt.block_on(extract::extract(&ctx.http, &url)) {
+        Pending::Entry { url, playlist, playlist_id, index, count, dir, origin } => match extract_waiting(ctx, &url) {
             Ok(Extracted::Video(mut m)) => {
                 m.playlist = Some(playlist);
                 m.playlist_id = Some(playlist_id);
                 m.playlist_index = Some(index);
                 m.playlist_count = Some(count);
-                Some(media_job(ctx, engine, m, &url, dir))
+                Some(media_job(ctx, engine, m, &url, dir, origin))
             }
             Ok(Extracted::Playlist(pl)) => {
-                queue_playlist(ctx, pl, dir);
+                queue_playlist(ctx, pl, dir, origin);
                 None
             }
             Ok(Extracted::Url { url: u }) => Some(Produced::Done(json!({"ok":false,"code":"UNSUPPORTED_URL","message":format!("only an embed of {u}"),"input":url}))),
             Err(e) => Some(Produced::Done(err_value(&e, &url))),
         },
+    }
+}
+
+/// Extracts `url`; with `--wait-for-video MIN[-MAX]`, a scheduled premiere or live stream that isn't on yet is read
+/// again after a wait (a random time in the range, as yt-dlp waits when the start time isn't known), until it is.
+fn extract_waiting(ctx: &Ctx, url: &str) -> extract::Result<Extracted> {
+    loop {
+        let r = ctx.rt.block_on(extract::extract(&ctx.http, url));
+        let Some((min, max)) = ctx.o.wait_for_video else { return r };
+        match &r {
+            Err(e) if flow::not_yet(e) => {
+                let secs = flow::random_between(min as f64, max.unwrap_or(min).max(min) as f64).max(1.0);
+                if ctx.o.progress != Some(0) {
+                    eprintln!("{}", json!({"event": "wait_for_video", "input": url, "secs": secs.round(), "reason": e.message}));
+                }
+                std::thread::sleep(std::time::Duration::from_secs_f64(secs));
+            }
+            _ => return r,
+        }
+    }
+}
+
+/// aria2's `--follow-torrent=true`: the .torrent file saved in the folder, then its contents downloaded.
+fn save_torrent_file(ctx: &Ctx, link: &str, folder: &Path) -> Result<PathBuf, String> {
+    let bytes = ctx.rt.block_on(async {
+        let r = ctx.http.client().get(link).send().await.map_err(|e| e.to_string())?.error_for_status().map_err(|e| e.to_string())?;
+        r.bytes().await.map_err(|e| e.to_string())
+    })?;
+    let name = dx_core::http_dl::content_disposition::filename_from_url(link).unwrap_or_else(|| "download.torrent".into());
+    let name = dx_core::http_dl::content_disposition::sanitize_filename(&name);
+    let _ = std::fs::create_dir_all(folder);
+    let path = folder.join(name);
+    std::fs::write(&path, &bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(path)
+}
+
+/// yt-dlp's `--load-info-json FILE`: the download from a saved info JSON (`--write-info-json`, `-j`, `-J`) without
+/// reading the page again. A playlist's entries that carry their formats go straight to download; the others are
+/// read from their links.
+fn load_info_json(ctx: &mut Ctx, engine: &Arc<MaglevEngine>, input: Input, origin: usize) -> Option<Produced> {
+    let fail = |m: String| Some(Produced::Done(json!({"ok": false, "code": "BAD_INFO_JSON", "message": m, "input": input.link})));
+    let text = match std::fs::read_to_string(&input.link) {
+        Ok(t) => t,
+        Err(e) => return fail(format!("{}: {e}", input.link)),
+    };
+    let v: Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(e) => return fail(format!("{}: not JSON ({e})", input.link)),
+    };
+    if v["_type"].as_str() == Some("playlist") {
+        let entries = v["entries"].as_array().cloned().unwrap_or_default();
+        let (title, id) = (v["title"].as_str().unwrap_or("").to_string(), v["id"].as_str().unwrap_or("").to_string());
+        let n = entries.len();
+        // `-I`, `--playlist-start/end`, `--playlist-reverse` and `--playlist-random` as for a playlist read from its page.
+        let mut picked = site::playlist_indexes(ctx.o, n);
+        if ctx.o.playlist_reverse {
+            picked.reverse();
+        }
+        if ctx.o.playlist_random {
+            flow::shuffle(&mut picked);
+        }
+        for i in picked.into_iter().rev().map(|k| k - 1) {
+            let e = entries[i].clone();
+            let item = if e.get("formats").is_some_and(|f| f.is_array()) {
+                match serde_json::from_value::<Media>(e) {
+                    Ok(m) => Pending::Media { media: Box::new(m), dir: input.dir.clone(), origin },
+                    Err(_) => continue,
+                }
+            } else {
+                let Some(url) = e["url"].as_str().or(e["webpage_url"].as_str()) else { continue };
+                Pending::Entry { url: url.to_string(), playlist: title.clone(), playlist_id: id.clone(), index: i + 1, count: n, dir: input.dir.clone(), origin }
+            };
+            ctx.queue.push_front(item);
+        }
+        return None;
+    }
+    match serde_json::from_value::<Media>(v) {
+        Ok(m) => {
+            let link = if m.webpage_url.is_empty() { input.link.clone() } else { m.webpage_url.clone() };
+            Some(media_job(ctx, engine, m, &link, input.dir.clone(), origin))
+        }
+        Err(e) => fail(format!("{}: not a video's info JSON ({e})", input.link)),
     }
 }
 
@@ -531,9 +805,15 @@ fn is_not_html(ctx: &Ctx, link: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn queue_playlist(ctx: &mut Ctx, pl: extract::Playlist, dir: Option<PathBuf>) {
+fn queue_playlist(ctx: &mut Ctx, pl: extract::Playlist, dir: Option<PathBuf>, origin: usize) {
     let n = pl.entries.len();
-    let picked = site::playlist_indexes(ctx.o, n);
+    let mut picked = site::playlist_indexes(ctx.o, n);
+    if ctx.o.playlist_reverse {
+        picked.reverse();
+    }
+    if ctx.o.playlist_random {
+        flow::shuffle(&mut picked);
+    }
     if ctx.o.flat_playlist || ctx.o.dump_single_json {
         let entries: Vec<Value> = picked.iter().map(|i| json!(pl.entries[i - 1])).collect();
         let mut v = json!(pl);
@@ -564,25 +844,85 @@ fn queue_playlist(ctx: &mut Ctx, pl: extract::Playlist, dir: Option<PathBuf>) {
         v["entries"] = json!([]);
         ctx.single_json = Some(v);
     }
+    // An entry already in the archive is skipped before its page is read, as yt-dlp does with the entry's id (the
+    // playlist's site, `youtube` for `youtube:playlist`, names its videos' extractor).
+    let family = pl.extractor.split(':').next().unwrap_or("").to_string();
+    let mut items: Vec<Pending> = Vec::new();
+    for i in picked {
+        let e = &pl.entries[i - 1];
+        let t = e.title.as_deref().unwrap_or("");
+        if !ctx.title_filter.as_ref().map_or(true, |r| r.is_match(t)) {
+            continue;
+        }
+        if let Some(id) = e.id.as_deref() {
+            let mut sh = ctx.shared.borrow_mut();
+            if sh.archive.as_ref().is_some_and(|a| a.has(&flow::archive_id(&family, id))) {
+                if ctx.o.break_on_existing {
+                    if ctx.o.break_per_input {
+                        sh.broken.insert(origin);
+                    } else {
+                        sh.stop.get_or_insert("break-on-existing");
+                    }
+                    break;
+                }
+                continue;
+            }
+        }
+        items.push(Pending::Entry { url: e.url.clone(), playlist: pl.title.clone(), playlist_id: pl.id.clone(), index: i, count: n, dir: dir.clone(), origin });
+    }
     // Queued at the front, in order, so a playlist finishes before the next link starts.
-    let items: Vec<Pending> = picked
-        .into_iter()
-        .filter(|i| {
-            let t = pl.entries[i - 1].title.as_deref().unwrap_or("");
-            ctx.title_filter.as_ref().map_or(true, |r| r.is_match(t))
-        })
-        .map(|i| Pending::Entry {
-            url: pl.entries[i - 1].url.clone(),
-            playlist: pl.title.clone(),
-            playlist_id: pl.id.clone(),
-            index: i,
-            count: n,
-            dir: dir.clone(),
-        })
-        .collect();
     for it in items.into_iter().rev() {
         ctx.queue.push_front(it);
     }
+}
+
+/// A one-byte ranged request's answer for `--check-formats`: the format can be downloaded.
+async fn format_works(http: &Http, url: &str, headers: &std::collections::BTreeMap<String, String>) -> bool {
+    let mut req = http.client().get(url).header("Range", "bytes=0-0").header("Accept-Encoding", "identity");
+    for (k, v) in headers {
+        req = req.header(k.as_str(), v.as_str());
+    }
+    matches!(req.send().await.map(|r| r.status().as_u16()), Ok(200 | 206))
+}
+
+/// The pick for `media`; with `--check-formats` each picked file is tried with a ranged request first, and a dead one
+/// is dropped and the choice made again (yt-dlp tests its formats the same way, by downloading a little of each).
+fn choose_checked(ctx: &Ctx, media: &mut Media) -> Result<Pick, String> {
+    let o = ctx.o;
+    for _ in 0..16 {
+        let pick = site::choose(o, media)?;
+        if !o.check_formats {
+            return Ok(pick);
+        }
+        let idx = match pick {
+            Pick::One(i) => vec![i],
+            Pick::Merge { video, audio } => vec![video, audio],
+        };
+        let mut dead = None;
+        for i in idx {
+            let f = &media.formats[i];
+            // Manifest variants were read by the engine already (`expand_streams`); plain files are tried here.
+            if f.protocol != extract::Protocol::Https {
+                continue;
+            }
+            let headers = site::headers_for(&ctx.http, o, media, f);
+            if !ctx.rt.block_on(format_works(&ctx.http, &f.url, &headers)) {
+                dead = Some(i);
+                break;
+            }
+        }
+        match dead {
+            None => return Ok(pick),
+            Some(i) => {
+                if o.progress != Some(0) {
+                    eprintln!("{}", json!({"event": "format_unavailable", "format_id": media.formats[i].format_id}));
+                }
+                // Hidden from every selector, as yt-dlp drops a format that fails its test.
+                media.formats[i].preference = Some(-1000);
+            }
+        }
+    }
+    Err("no working format left (--check-formats)".into())
 }
 
 fn file_job(ctx: &Ctx, input: Input, folder: PathBuf) -> Produced {
@@ -607,51 +947,169 @@ fn file_job(ctx: &Ctx, input: Input, folder: PathBuf) -> Produced {
     // also gets file hosts' direct download instead of their browser page.
     headers.entry("User-Agent".into()).or_insert_with(|| format!("dx/{}", env!("CARGO_PKG_VERSION")));
     let name = input.out.clone().or_else(|| if o.inputs.len() == 1 { output_name(o) } else { None });
+    // The name the file would get: the one asked for, else the link's (aria2 uses the same for --conditional-get).
+    let guess = name.clone().or_else(|| dx_core::http_dl::content_disposition::filename_from_url(&input.link)).map(|n| dx_core::http_dl::content_disposition::sanitize_filename(&n));
+    if let Some(g) = &guess {
+        if o.no_continue {
+            // `--no-continue`: the part and its resume record go, so the file starts over.
+            let _ = std::fs::remove_file(dx_core::http_dl::sidecar::part_path(&folder, g));
+            let _ = std::fs::remove_file(dx_core::http_dl::sidecar::sidecar_path(&folder, g));
+        }
+        let local = folder.join(g);
+        if o.conditional_get && local.is_file() && !dx_core::http_dl::sidecar::sidecar_path(&folder, g).exists() {
+            let h: std::collections::BTreeMap<String, String> = headers.clone();
+            if !ctx.rt.block_on(flow::newer_than(&ctx.http, &flow::login_url(o, &input.link), &h, &local)) {
+                return Produced::Done(json!({
+                    "ok": true, "kind": "file", "input": input.link, "name": g, "folder": folder.to_string_lossy(),
+                    "files": [local.to_string_lossy()], "bytes": std::fs::metadata(&local).map(|m| m.len()).ok(),
+                    "skipped": "not modified (--conditional-get)",
+                }));
+            }
+        }
+    }
+    let mut extra = run::Extra::new();
+    if o.mtime {
+        extra.insert("_mtime".into(), json!({"url": flow::login_url(o, &input.link), "headers": headers}));
+    }
     Produced::Job {
         spec: JobSpec::Link {
-            url: input.link.clone(),
+            url: flow::login_url(o, &input.link),
             folder,
             name,
             headers,
             stream: None,
             parts: None,
-            mirrors: input.mirrors.clone(),
+            mirrors: input.mirrors.iter().map(|m| flow::login_url(o, m)).collect(),
             checksum: input.checksum.clone().or(o.checksum.clone()),
             kind: Kind::File,
         },
-        extra: Default::default(),
+        extra,
         input: input.link,
     }
 }
 
-fn media_job(ctx: &mut Ctx, engine: &Arc<MaglevEngine>, mut media: Media, input: &str, dir: Option<PathBuf>) -> Produced {
+/// Why yt-dlp's `_match_entry` would pass over this video before its formats are looked at (dates, age, archive),
+/// or None. Sets the call's stop for `--break-on-existing`.
+fn skip_reason(ctx: &Ctx, media: &Media, origin: usize) -> Option<String> {
     let o = ctx.o;
+    if let Some(d) = media.upload_date.as_deref() {
+        if o.date_after.as_deref().is_some_and(|a| d < a) || o.date_before.as_deref().is_some_and(|b| d > b) {
+            return Some(format!("upload date {d} is not in range {} - {}", o.date_after.as_deref().unwrap_or("-inf"), o.date_before.as_deref().unwrap_or("inf")));
+        }
+    }
+    if let (Some(limit), Some(age)) = (o.age_limit, media.age_limit) {
+        if age > limit {
+            return Some(format!("{} is not suitable for your age ({age}+)", media.title));
+        }
+    }
+    let mut sh = ctx.shared.borrow_mut();
+    if sh.archive.as_ref().is_some_and(|a| a.has(&flow::archive_id(&media.extractor, &media.id))) {
+        if o.break_on_existing {
+            if o.break_per_input {
+                sh.broken.insert(origin);
+            } else {
+                sh.stop.get_or_insert("break-on-existing");
+            }
+        }
+        return Some(format!("{}: {} has already been recorded in the archive", media.id, media.title));
+    }
+    None
+}
+
+/// `--print-to-file TEMPLATE FILE`: the template's line appended to the file (whose name is a template too).
+fn print_to_file(o: &Opts, info: &Value) -> Vec<String> {
+    let mut errors = Vec::new();
+    for (tpl, file) in &o.print_to_file {
+        let tpl = if tpl.contains("%(") { tpl.clone() } else { format!("%({tpl})s") };
+        let line = extract::template::render(&tpl, info);
+        let path = PathBuf::from(site::name_for(o, file, info));
+        if let Some(d) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let r = std::fs::OpenOptions::new().create(true).append(true).open(&path).and_then(|mut f| std::io::Write::write_all(&mut f, format!("{line}\n").as_bytes()));
+        if let Err(e) = r {
+            errors.push(format!("--print-to-file {}: {e}", path.display()));
+        }
+    }
+    errors
+}
+
+fn media_job(ctx: &mut Ctx, engine: &Arc<MaglevEngine>, mut media: Media, input: &str, dir: Option<PathBuf>, origin: usize) -> Produced {
+    let o = ctx.o;
+    let skipped = |media: &Media, reason: String| Produced::Done(json!({"ok": true, "input": input, "title": media.title, "media_id": media.id, "skipped": reason}));
+    if let Some(r) = skip_reason(ctx, &media, origin) {
+        return skipped(&media, r);
+    }
     site::expand_streams(engine, &ctx.http, o, &mut media);
     if o.list_formats {
         ctx.printed.push(json!({"id": media.id, "title": media.title, "formats": media.formats}));
         eprintln!("{}", format_table(&media));
         return Produced::Done(json!({"ok": true, "input": input}));
     }
-    let pick = match site::choose(o, &media) {
+    if o.list_subs {
+        ctx.printed.push(flow::subs_json(&media));
+        eprint!("{}", flow::subs_table(&media));
+        return Produced::Done(json!({"ok": true, "input": input}));
+    }
+    let pick = match choose_checked(ctx, &mut media) {
         Ok(p) => p,
         Err(e) => return Produced::Done(json!({"ok": false, "code": "FORMAT_UNAVAILABLE", "message": e, "input": input, "title": media.title})),
     };
     let ext = site::pick_ext(o, &media, &pick);
     let info = site::info_for(&media, Some(&pick), &ext);
+    // yt-dlp's match filters see the chosen format's fields too (`filesize`, `height`, `ext`).
+    if let Some(r) = filter::rejects(&o.match_filters, &info) {
+        return skipped(&media, r);
+    }
+    if let Some(r) = filter::rejects(&o.break_match_filters, &info) {
+        ctx.shared.borrow_mut().stop.get_or_insert("break-match-filters");
+        return skipped(&media, r);
+    }
+    // `--min-filesize`/`--max-filesize` on the size the site states or the bit rate gives; unknown passes.
+    let size = info["filesize"].as_u64().or(info["filesize_approx"].as_u64());
+    if let Some(s) = size {
+        if o.min_filesize.is_some_and(|m| s < m) {
+            return skipped(&media, format!("File is smaller than min-filesize ({s} bytes < {} bytes)", o.min_filesize.unwrap_or(0)));
+        }
+        if o.max_filesize.is_some_and(|m| s > m) {
+            return skipped(&media, format!("File is larger than max-filesize ({s} bytes > {} bytes)", o.max_filesize.unwrap_or(0)));
+        }
+    }
+    {
+        // yt-dlp's count for `--max-downloads`: every video that got this far; the run stops once it is reached.
+        let mut sh = ctx.shared.borrow_mut();
+        sh.processed += 1;
+        if o.max_downloads.is_some_and(|m| sh.processed >= m) {
+            sh.stop.get_or_insert("max-downloads");
+        }
+    }
     let rendered = match (output_name(o), host_file_name(&media, &pick)) {
         // A file host's file keeps its own name, as a browser or aria2 would save it.
+        (None, Some(n)) if o.restrict_filenames => dx_core::extract::util::sanitize_filename_restricted(&n),
         (None, Some(n)) => n,
         (tpl, _) => {
             let tpl = tpl.unwrap_or_else(|| extract::template::DEFAULT.to_string());
-            let rendered = extract::template::render(&tpl, &info);
+            let rendered = site::name_for(o, &tpl, &info);
             // A template that names another extension (`-o x.mkv`) still gets the real one.
             if rendered.ends_with(&format!(".{ext}")) { rendered } else { format!("{rendered}.{ext}") }
         }
     };
     let base = dir.map(|d| ctx.base.join(d)).unwrap_or_else(|| ctx.base.clone());
     let (folder, name) = site::place(&base, &rendered);
+    let archive_key = flow::archive_id(&media.extractor, &media.id);
+    let print_errors = {
+        let mut v = info.clone();
+        v["_filename"] = json!(folder.join(&name).to_string_lossy());
+        v["filepath"] = v["_filename"].clone();
+        print_to_file(o, &v)
+    };
 
     if printing(o) {
+        if o.force_download_archive {
+            if let Some(a) = ctx.shared.borrow_mut().archive.as_mut() {
+                let _ = a.record(&archive_key);
+            }
+        }
         let mut v = info.clone();
         v["_filename"] = json!(folder.join(&name).to_string_lossy());
         if o.dump_json {
@@ -685,7 +1143,8 @@ fn media_job(ctx: &mut Ctx, engine: &Arc<MaglevEngine>, mut media: Media, input:
     }
 
     let stem = name.rsplit_once('.').map(|(s, _)| s.to_string()).unwrap_or_else(|| name.clone());
-    let (extras, extra_errors) = site::write_extras(&ctx.rt, &ctx.http, o, &media, &info, &folder, &stem);
+    let (extras, mut extra_errors) = site::write_extras(&ctx.rt, &ctx.http, o, &media, &info, &folder, &stem);
+    extra_errors.extend(print_errors);
     let target = folder.join(&name);
     let mut extra = site::extra_for(&media, &info);
     if !extras.is_empty() {
@@ -694,8 +1153,21 @@ fn media_job(ctx: &mut Ctx, engine: &Arc<MaglevEngine>, mut media: Media, input:
     if !extra_errors.is_empty() {
         extra.insert("warnings".into(), json!(extra_errors));
     }
+    if ctx.shared.borrow().archive.is_some() {
+        // Written to the archive once the download (and its post-processing) succeeds (`finish_result`).
+        extra.insert("_archive".into(), json!(archive_key));
+    }
+    if o.mtime {
+        // yt-dlp's `--mtime`: the time of the file the server sends (a plain file; a stream has no one time).
+        let main = match pick {
+            Pick::One(i) | Pick::Merge { video: i, .. } => &media.formats[i],
+        };
+        if main.protocol == extract::Protocol::Https {
+            extra.insert("_mtime".into(), json!({"url": main.url, "headers": site::headers_for(&ctx.http, o, &media, main)}));
+        }
+    }
     if !o.skip_download {
-        if let Some(plan) = site::post_plan(&ctx.rt, &ctx.http, o, &media, &folder, &stem) {
+        if let Some(plan) = site::post_plan(&ctx.rt, &ctx.http, o, &media, &info, &folder, &stem) {
             extra.insert(post::KEY.into(), plan);
         }
     }
@@ -704,7 +1176,27 @@ fn media_job(ctx: &mut Ctx, engine: &Arc<MaglevEngine>, mut media: Media, input:
         for (k, x) in extra {
             v[k] = x;
         }
+        if !o.force_download_archive {
+            v.as_object_mut().map(|m| m.remove("_archive"));
+        }
         return Produced::Done(v);
+    }
+    if o.force_overwrites {
+        // yt-dlp's `--force-overwrites`: the file from an earlier run is replaced.
+        let _ = std::fs::remove_file(&target);
+    }
+    if o.no_continue {
+        // `--no-continue`: the parts of an earlier, unfinished run go, so the download starts over.
+        for n in [name.clone(), format!("{name}.dx-encrypted")] {
+            for p in [
+                dx_core::http_dl::sidecar::part_path(&folder, &n),
+                dx_core::http_dl::sidecar::sidecar_path(&folder, &n),
+                folder.join(format!("{n}.video.part")),
+                folder.join(format!("{n}.audio.part")),
+            ] {
+                let _ = std::fs::remove_file(p);
+            }
+        }
     }
     if target.is_file() && std::fs::metadata(&target).map(|m| m.len() > 0).unwrap_or(false) {
         // Already downloaded (yt-dlp skips it the same way: "has already been downloaded").

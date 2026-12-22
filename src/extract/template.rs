@@ -2,7 +2,7 @@
 //! `%(uploader|Unknown)s/%(title)s.%(ext)s`. Values are made safe as file names; a `/` in the template itself makes
 //! folders. A missing field reads `NA`, as in yt-dlp.
 
-use super::util::sanitize_filename;
+use super::util::{sanitize_filename, sanitize_filename_restricted};
 use regex::Regex;
 use serde_json::Value;
 use std::sync::OnceLock;
@@ -11,6 +11,11 @@ pub const DEFAULT: &str = "%(title)s [%(id)s].%(ext)s";
 
 /// Fills `tpl` from the fields of `info` (a media's JSON with `ext` and the chosen format's fields merged in).
 pub fn render(tpl: &str, info: &Value) -> String {
+    render_with(tpl, info, false)
+}
+
+/// [`render`], with each field made safe the `--restrict-filenames` way when `restricted`.
+pub fn render_with(tpl: &str, info: &Value, restricted: bool) -> String {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| Regex::new(r"%%|%\(([^)]+)\)([-0-9.#+ ]*)([sdfrj])").expect("valid regex"));
     let out = re.replace_all(tpl, |c: &regex::Captures| {
@@ -29,7 +34,11 @@ pub fn render(tpl: &str, info: &Value) -> String {
             None => default.unwrap_or("NA").to_string(),
             Some(v) => format_value(&v, flags, conv),
         };
-        sanitize_filename(&text)
+        if restricted {
+            sanitize_filename_restricted(&text)
+        } else {
+            sanitize_filename(&text)
+        }
     });
     out.into_owned()
 }
@@ -118,5 +127,17 @@ mod tests {
         assert_eq!(render("%(uploader|Unknown)s/%(id)s.%(ext)s", &info), "Unknown/xyz.mp4");
         assert_eq!(render("%(uploader)s %(resolution)s 100%%", &info), "NA 720p 100%");
         assert_eq!(render("%(channel,uploader,id)s", &info), "xyz");
+    }
+
+    #[test]
+    fn restricted_names_like_yt_dlp() {
+        let info = json!({"title":"Café: Ünïcode & spaces (live) 12:30!","id":"a b","ext":"mp4"});
+        assert_eq!(render_with(DEFAULT, &info, true), "Cafe_-_Unicode_spaces_live_12_30 [a_b].mp4");
+        use crate::extract::util::{sanitize_filename_restricted as r, trim_filename, windows_path};
+        assert_eq!(r("-Foo bar-"), "_Foo_bar-");
+        assert_eq!(r("日本語"), "_");
+        assert_eq!(r("Ærø"), "AEro");
+        assert_eq!(windows_path("a:b/c?d./e "), "a#b/c#d#/e#");
+        assert_eq!(trim_filename("A very long title [id].mp4", 6), "A very.mp4");
     }
 }

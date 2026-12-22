@@ -1,7 +1,7 @@
 //! Runs downloads through the engine: adds jobs as a producer yields them, polls the engine, joins split video and
 //! audio, falls back to mirrors, verifies checksums, and collects one result per job.
 
-use crate::args::{Kind, Opts};
+use crate::args::{Existing, Kind, Opts};
 use crate::{mux, Outcome};
 use dx_core::{EngineError, MaglevEngine};
 use serde_json::{json, Value};
@@ -74,9 +74,37 @@ pub struct Tracked {
     muxing: bool,
     added: Instant,
     last: Option<Value>,
+    /// The answer about a file already at the name was given (`--allow-overwrite`, `--no-overwrites`, ...).
+    answered: bool,
+    /// `--lowest-speed-limit`: when the download started moving, and since when it has been too slow.
+    moving_since: Option<Instant>,
+    slow_since: Option<Instant>,
 }
 
+/// aria2's `--startup-idle-time` default: a download's speed is judged only after it has run this long.
+const STARTUP_IDLE: Duration = Duration::from_secs(10);
+/// How long the speed must stay at or under `--lowest-speed-limit` before the connection is given up.
+const SLOW_FOR: Duration = Duration::from_secs(5);
+
 impl Tracked {
+    fn new(id: String, spec: JobSpec, extra: Extra, input: String) -> Tracked {
+        Tracked {
+            id,
+            spec,
+            extra,
+            input,
+            resumed: false,
+            retried: false,
+            mirror: 0,
+            relinks: 0,
+            muxing: false,
+            added: Instant::now(),
+            last: None,
+            answered: false,
+            moving_since: None,
+            slow_since: None,
+        }
+    }
     fn is_torrent(&self) -> bool {
         matches!(self.spec, JobSpec::Torrent { .. })
     }
@@ -360,6 +388,58 @@ fn link_done(engine: &Arc<MaglevEngine>, t: &Tracked, item: &Value, started: Ins
     v
 }
 
+/// What to do with a file already at a download's name (`item["existing"]`), as the flags say (`Opts::
+/// existing_policy`). Returns the job's result when it ends here (the file kept, or `FILE_EXISTS`).
+fn answer_existing(engine: &Arc<MaglevEngine>, o: &Opts, t: &Tracked, item: &Value, started: Instant) -> Option<Value> {
+    let ex = &item["existing"];
+    let folder = item["folder"].as_str().unwrap_or("");
+    let name = item["name"].as_str().unwrap_or("");
+    let path = Path::new(folder).join(name);
+    if ex["kind"].as_str() == Some("part") {
+        // A part this download can continue: `-c` (the default) goes on, `--no-continue` starts over. Another
+        // program's part can't be taken over from the command line: the download starts beside it.
+        let answer = if o.no_continue { "start_over" } else { "continue" };
+        if engine.resolve_existing_download(&t.id, answer).is_err() {
+            let _ = engine.resolve_existing_download(&t.id, "start_over");
+        }
+        return None;
+    }
+    let keep = |engine: &Arc<MaglevEngine>| -> Value {
+        let _ = engine.remove_download(&t.id, false);
+        let mut v = json!({
+            "ok": true, "kind": t.kind().as_str(), "id": t.id, "input": t.input, "name": name, "folder": folder,
+            "files": [path.to_string_lossy()], "bytes": std::fs::metadata(&path).map(|m| m.len()).ok(),
+            "secs": started.elapsed().as_secs(), "already_downloaded": true,
+        });
+        for (k, x) in &t.extra {
+            v.as_object_mut().unwrap().entry(k.clone()).or_insert(x.clone());
+        }
+        v
+    };
+    match o.existing_policy() {
+        Existing::Overwrite => {
+            let _ = std::fs::remove_file(&path);
+            match engine.resolve_existing_download(&t.id, "again") {
+                Ok(()) => None,
+                Err(e) => Some(failure(t, e.code.as_str(), e.message)),
+            }
+        }
+        Existing::Keep => Some(keep(engine)),
+        Existing::Fail => {
+            let _ = engine.remove_download(&t.id, false);
+            let mut f = failure(t, "FILE_EXISTS", format!("{} is already there (--auto-file-renaming=false; --allow-overwrite replaces it)", path.display()));
+            f["files"] = json!([path.to_string_lossy()]);
+            Some(f)
+        }
+        // The engine compared the file with the link: the same file is kept, anything else gets a free name.
+        Existing::Default if ex["checked"].as_bool() == Some(true) => Some(keep(engine)),
+        Existing::Default => match engine.resolve_existing_download(&t.id, "again") {
+            Ok(()) => None,
+            Err(e) => Some(failure(t, e.code.as_str(), e.message)),
+        },
+    }
+}
+
 /// The jobs in the engine and what happens to them after the download: joins of split video and audio, mirror
 /// fallback, one retry, checksum checks. A batch call (`run_all`) and `dx serve` both drive one.
 pub struct Runner {
@@ -414,19 +494,10 @@ impl Runner {
         let p2 = prog.clone();
         let handle = std::thread::spawn(move || run_ftp(&job, &p2));
         self.ftp.insert(id.clone(), FtpRun { prog, handle, name: shown, folder: folder.clone(), last: (0, Instant::now()), bps: 0.0 });
-        self.active.push(Tracked {
-            id: id.clone(),
-            spec,
-            extra,
-            input,
-            resumed: true,
-            retried: true,
-            mirror: 0,
-            relinks: 0,
-            muxing: false,
-            added: Instant::now(),
-            last: None,
-        });
+        let mut t = Tracked::new(id.clone(), spec, extra, input);
+        t.resumed = true;
+        t.retried = true;
+        self.active.push(t);
         id
     }
 
@@ -524,19 +595,9 @@ impl Runner {
         }
         match added {
             Ok((id, picked_up)) => {
-                self.active.push(Tracked {
-                    id: id.clone(),
-                    spec,
-                    extra,
-                    input,
-                    resumed: false,
-                    retried: !picked_up,
-                    mirror: 0,
-                    relinks: 0,
-                    muxing: false,
-                    added: Instant::now(),
-                    last: None,
-                });
+                let mut t = Tracked::new(id.clone(), spec, extra, input);
+                t.retried = !picked_up;
+                self.active.push(t);
                 Ok(id)
             }
             Err(mut v) => {
@@ -727,6 +788,49 @@ impl Runner {
                         finished.push((i, error_from(t, &item, "the download failed")));
                     }
                 }
+                // A file is already at the name: the engine waits for an answer, which the flags give.
+                "paused" if item["existing"].is_object() && !t.answered => {
+                    t.answered = true;
+                    if let Some(v) = answer_existing(&engine, &self.o, t, &item, started) {
+                        if v["ok"].as_bool() == Some(true) && v.get(crate::post::KEY).is_some() {
+                            spawned.push((t.id.clone(), std::thread::spawn(move || crate::post::run(v))));
+                            finished.push((i, Value::Null));
+                        } else {
+                            finished.push((i, v));
+                        }
+                    }
+                }
+                "downloading" if self.o.lowest_speed_limit.is_some() => {
+                    let limit = self.o.lowest_speed_limit.unwrap_or(0);
+                    let since = *t.moving_since.get_or_insert_with(Instant::now);
+                    let bps = item["down_bps"].as_u64().unwrap_or(0);
+                    if since.elapsed() < STARTUP_IDLE || bps > limit {
+                        t.slow_since = None;
+                        continue;
+                    }
+                    if t.slow_since.get_or_insert_with(Instant::now).elapsed() < SLOW_FOR {
+                        continue;
+                    }
+                    // aria2 closes a connection at or under the limit and goes on with the next mirror; with none
+                    // left the download fails (`TOO_SLOW`, aria2's exit status 5) and keeps its bytes for a rerun.
+                    t.slow_since = None;
+                    t.moving_since = None;
+                    let JobSpec::Link { mirrors, folder, name, headers, stream, parts, .. } = &t.spec else { continue };
+                    if t.mirror < mirrors.len() {
+                        let next_url = mirrors[t.mirror].clone();
+                        t.mirror += 1;
+                        let opts = link_options(&self.o, folder, name, headers, stream, parts);
+                        let _ = engine.pause_download(&t.id);
+                        if engine.refresh_download_url(&t.id, &next_url, &opts.to_string()).is_ok() {
+                            let _ = engine.resume_download(&t.id);
+                            continue;
+                        }
+                    }
+                    let _ = engine.pause_download(&t.id);
+                    let mut f = failure(t, "TOO_SLOW", format!("the download ran at or under --lowest-speed-limit ({limit} B/s); run again to resume"));
+                    f["progress"] = progress_line(t, &item, started);
+                    finished.push((i, f));
+                }
                 // A batch call resumes a job the engine paused on its own (restored from an earlier run); `dx serve`
                 // pauses on request, and marks those as resumed so they stay paused.
                 "paused" if !t.resumed => {
@@ -784,19 +888,9 @@ impl Runner {
                 kind: Kind::File,
             }
         };
-        self.active.push(Tracked {
-            id: id.to_string(),
-            spec,
-            extra: Extra::new(),
-            input: input.to_string(),
-            resumed: true,
-            retried: false,
-            mirror: 0,
-            relinks: 0,
-            muxing: false,
-            added: Instant::now(),
-            last: None,
-        });
+        let mut t = Tracked::new(id.to_string(), spec, Extra::new(), input.to_string());
+        t.resumed = true;
+        self.active.push(t);
     }
 
     /// Marks a job as one the runner must not resume on its own (paused on request).
@@ -824,21 +918,26 @@ impl Runner {
 
 /// Runs everything `next` produces, at most `jobs` at once, until all are done or the deadline passes. Returns the
 /// results in the order the jobs finished, and whether the deadline passed.
-pub fn run_all(engine: &Arc<MaglevEngine>, o: &Opts, mut next: impl FnMut() -> Option<Produced>) -> (Vec<Value>, bool) {
+/// `on_done` sees each result as it comes (to record it in the archive, run hooks, ...), before it is kept.
+pub fn run_all(engine: &Arc<MaglevEngine>, o: &Opts, mut next: impl FnMut() -> Option<Produced>, mut on_done: impl FnMut(&mut Value)) -> (Vec<Value>, bool) {
     let deadline = o.timeout.filter(|t| *t > 0).map(|t| Instant::now() + Duration::from_secs(t));
     let jobs = o.jobs.unwrap_or(5).max(1) as usize;
     let mut runner = Runner::new(engine, o);
     let mut results = Vec::new();
     let mut exhausted = false;
+    let mut keep = |mut v: Value, results: &mut Vec<Value>| {
+        on_done(&mut v);
+        results.push(v);
+    };
     loop {
         // Fill free slots. The engine queues past its own limit too, so this mainly keeps extraction lazy.
         while !exhausted && runner.active.len() < jobs {
             match next() {
                 None => exhausted = true,
-                Some(Produced::Done(v)) => results.push(v),
+                Some(Produced::Done(v)) => keep(v, &mut results),
                 Some(Produced::Job { spec, extra, input }) => {
                     if let Err(v) = runner.submit(spec, extra, input) {
-                        results.push(v);
+                        keep(v, &mut results);
                     }
                 }
             }
@@ -847,14 +946,20 @@ pub fn run_all(engine: &Arc<MaglevEngine>, o: &Opts, mut next: impl FnMut() -> O
             return (results, false);
         }
         match runner.step() {
-            Ok(done) => results.extend(done.into_iter().map(|(_, v)| v)),
+            Ok(done) => {
+                for (_, v) in done {
+                    keep(v, &mut results);
+                }
+            }
             Err(v) => {
-                results.push(v);
+                keep(v, &mut results);
                 return (results, false);
             }
         }
         if deadline.is_some_and(|d| Instant::now() >= d) {
-            results.extend(runner.time_out());
+            for v in runner.time_out() {
+                keep(v, &mut results);
+            }
             return (results, true);
         }
         // Done now: no last sleep before saying so.

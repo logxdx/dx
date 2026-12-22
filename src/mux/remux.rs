@@ -122,6 +122,16 @@ pub struct Extras {
     pub chapters: Vec<(u64, String)>,
     pub cover: Vec<u8>,
     pub subs: Vec<SubTrack>,
+    /// Other attached files (Matroska only; WebM has no attachments).
+    pub attachments: Vec<Attachment>,
+}
+
+/// A file attached to a Matroska file: `info.json` for yt-dlp's `--embed-info-json`.
+#[derive(Debug, Clone, Default)]
+pub struct Attachment {
+    pub name: String,
+    pub mime: String,
+    pub data: Vec<u8>,
 }
 
 /// [`write`] with tags, chapters, a cover and subtitles in a Matroska or WebM file.
@@ -552,12 +562,19 @@ fn write_mkv(tracks: &[(PathBuf, TrackInfo)], tmp: &Path, webm: bool, extras: &E
     } else {
         None
     };
-    let attachments_at = match cover_kind {
-        Some((name, mime)) if !webm => {
-            let file = [el(0x466E, name.as_bytes()), el(0x4660, mime.as_bytes()), el(0x465C, &extras.cover), el_uint(0x46AE, 1)].concat();
-            Some(o.put(&el(0x1941A469, &el(0x61A7, &file)))?)
-        }
-        _ => None,
+    // The cover first (players show the first image attachment), then any other files (`--embed-info-json`).
+    let mut files: Vec<Vec<u8>> = Vec::new();
+    if let Some((name, mime)) = cover_kind {
+        files.push([el(0x466E, name.as_bytes()), el(0x4660, mime.as_bytes()), el(0x465C, &extras.cover), el_uint(0x46AE, 1)].concat());
+    }
+    for (i, a) in extras.attachments.iter().enumerate() {
+        files.push([el(0x466E, a.name.as_bytes()), el(0x4660, a.mime.as_bytes()), el(0x465C, &a.data), el_uint(0x46AE, 2 + i as u64)].concat());
+    }
+    let attachments_at = if files.is_empty() || webm {
+        None
+    } else {
+        let all: Vec<u8> = files.iter().flat_map(|f| el(0x61A7, f)).collect();
+        Some(o.put(&el(0x1941A469, &all))?)
     };
 
     // Block times in milliseconds. Audio keeps its codec delay in the stream (CodecDelay says to drop it), video

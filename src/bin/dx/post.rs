@@ -112,8 +112,10 @@ fn subs(v: &Value, removed: &[(f64, f64)]) -> Vec<SubTrack> {
 
 /// Removes the files a plan saved for later (the cover, the subtitles) when its download didn't finish.
 pub fn discard(plan: &Value) {
-    if let Some(p) = plan["cover"].as_str() {
-        let _ = std::fs::remove_file(p);
+    for k in ["cover", "info_json"] {
+        if let Some(p) = plan[k].as_str() {
+            let _ = std::fs::remove_file(p);
+        }
     }
     for s in plan["subs"].as_array().into_iter().flatten() {
         if let Some(p) = s["path"].as_str() {
@@ -139,6 +141,60 @@ fn decrypt(file: &std::path::Path, d: &Value) -> Result<PathBuf, String> {
     Ok(to)
 }
 
+/// Stands for the finished file's extension in the chapter file names `site::post_plan` renders.
+pub const EXT_MARK: &str = "DXCHAPTEREXT";
+
+/// The parts of a split: for each chapter (start, end) in the input's time (before `removed` was cut out), its
+/// (start, end) in the file, or None when nothing of it is left.
+fn split_spans(chapters: &[(f64, f64, String)], removed: &[(f64, f64)]) -> Vec<Option<(f64, f64)>> {
+    chapters
+        .iter()
+        .map(|(a, b, _)| {
+            let (x, y) = (moved(removed, *a), moved(removed, *b));
+            (y - x >= 0.5).then_some((x, y))
+        })
+        .collect()
+}
+
+/// yt-dlp's `--split-chapters`: each chapter of `file` copied into its own file (no re-encoding; each cut moves to
+/// the nearest keyframe), named by `sp.names` in `sp.folder`. Returns the files written.
+fn split(file: &std::path::Path, sp: &Value, removed: &[(f64, f64)]) -> Result<Vec<String>, String> {
+    let ext = file.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    if !matches!(ext.as_str(), "mp4" | "m4a" | "m4v" | "mov" | "mkv" | "mka" | "webm") {
+        return Err(format!(".{ext} files can't be split (mp4, m4a, mkv, mka, webm)"));
+    }
+    let chapters = spans(&sp["chapters"]);
+    let names: Vec<String> = sp["names"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(String::from)).collect();
+    let folder = sp["folder"].as_str().map(PathBuf::from).or_else(|| file.parent().map(|p| p.to_path_buf())).unwrap_or_default();
+    let _ = std::fs::create_dir_all(&folder);
+    let base: Vec<(PathBuf, dx_core::mux::media::TrackInfo)> =
+        dx_core::mux::demux::read(file)?.into_iter().map(|t| (file.to_path_buf(), t)).collect();
+    let mut out = Vec::new();
+    let spans = split_spans(&chapters, removed);
+    // The last chapter runs to the end of the file: nothing after it is cut (a cut there would snap back to the
+    // last keyframe and lose the end).
+    let last_end = spans.iter().flatten().map(|s| s.1).fold(0.0, f64::max);
+    for (i, span) in spans.into_iter().enumerate() {
+        let (Some((a, b)), Some(name)) = (span, names.get(i)) else { continue };
+        let mut tracks = base.clone();
+        let mut cut: Vec<(f64, f64)> = Vec::new();
+        if a > 0.0 {
+            cut.push((0.0, a));
+        }
+        if b < last_end - 0.5 {
+            cut.push((b, f64::MAX / 4.0));
+        }
+        dx_core::mux::remux::cut(&mut tracks, &cut);
+        if tracks.iter().all(|(_, t)| t.samples.is_empty()) {
+            continue;
+        }
+        let path = folder.join(name.replace(EXT_MARK, &ext));
+        dx_core::mux::remux::write(&tracks, &path)?;
+        out.push(path.to_string_lossy().into_owned());
+    }
+    Ok(out)
+}
+
 /// Runs the plan on the result of a finished download and returns the result to report.
 pub fn run(mut v: Value) -> Value {
     let plan = v.as_object_mut().and_then(|m| m.remove(KEY)).unwrap_or(Value::Null);
@@ -162,13 +218,18 @@ pub fn run(mut v: Value) -> Value {
     let cover_path = plan["cover"].as_str().map(PathBuf::from);
     let cover = cover_path.as_ref().and_then(|p| std::fs::read(p).ok()).unwrap_or_default();
     let mut warnings: Vec<Value> = plan["warnings"].as_array().cloned().unwrap_or_default();
-    // SponsorBlock first: the cut moves the chapters and subtitles.
-    let cuts: Vec<(f64, f64)> = spans(&plan["sponsor"]["remove"]).into_iter().map(|(a, b, _)| (a, b)).collect();
+    // SponsorBlock and `--remove-chapters` first: the cut moves the chapters and subtitles.
+    let mut cuts: Vec<(f64, f64)> = spans(&plan["sponsor"]["remove"]).into_iter().map(|(a, b, _)| (a, b)).collect();
+    let chapter_cuts: Vec<(f64, f64)> = spans(&plan["remove"]).into_iter().map(|(a, b, _)| (a, b)).collect();
+    cuts.extend(chapter_cuts.iter().copied());
     let mut removed: Vec<(f64, f64)> = Vec::new();
     if !cuts.is_empty() {
         match audio::cut_file(&file, &cuts) {
             Ok(r) => removed = r,
-            Err(e) => warnings.push(json!(format!("SponsorBlock: {e}"))),
+            Err(e) => warnings.push(json!(format!("{}: {e}", if chapter_cuts.is_empty() { "SponsorBlock" } else { "removing chapters" }))),
+        }
+        if !chapter_cuts.is_empty() {
+            v["removed_chapters"] = json!(chapter_cuts.len());
         }
     }
     if plan.get("sponsor").is_some_and(|s| s.is_object()) {
@@ -195,13 +256,25 @@ pub fn run(mut v: Value) -> Value {
     let duration = plan["duration"].as_f64().unwrap_or(0.0);
     let chapters = chapters(spans(&plan["chapters"]), spans(&plan["sponsor"]["mark"]), &removed, duration);
     let subs = subs(&plan["subs"], &removed);
+    // `--embed-info-json`: the info JSON as an `info.json` attachment (Matroska only, as in yt-dlp).
+    let info_path = plan["info_json"].as_str().map(PathBuf::from);
+    let mut attachments = Vec::new();
+    if let Some(p) = &info_path {
+        let mkv = matches!(file.extension().and_then(|e| e.to_str()), Some("mkv" | "mka")) && plan.get("audio").is_none_or(|a| a.is_null());
+        match std::fs::read(p) {
+            Ok(data) if mkv => attachments.push(dx_core::mux::remux::Attachment { name: "info.json".into(), mime: "application/json".into(), data }),
+            Ok(_) => warnings.push(json!("--embed-info-json: only MKV/MKA files take attachments; use --merge-output-format mkv or --remux-video mkv")),
+            Err(e) => warnings.push(json!(format!("--embed-info-json: {e}"))),
+        }
+    }
     let mut tags = plan.get("tags").filter(|t| t.is_object()).map(|t| tags_from(t, cover.clone()));
-    if tags.is_none() && (!cover.is_empty() || !chapters.is_empty() || !subs.is_empty()) {
+    if tags.is_none() && (!cover.is_empty() || !chapters.is_empty() || !subs.is_empty() || !attachments.is_empty()) {
         tags = Some(Tags { cover: cover.clone(), ..Default::default() });
     }
     if let Some(t) = tags.as_mut() {
         t.chapters = chapters;
         t.subs = subs;
+        t.attachments = attachments;
     }
     let started = std::time::Instant::now();
     let r: Result<(), String> = (|| {
@@ -226,6 +299,9 @@ pub fn run(mut v: Value) -> Value {
                 if !t.chapters.is_empty() {
                     v["chapters"] = json!(t.chapters.len());
                 }
+                if !t.attachments.is_empty() {
+                    v["info_json_embedded"] = json!(true);
+                }
                 if !t.subs.is_empty() {
                     v["subtitles"] = json!(t.subs.iter().map(|s| s.lang.clone()).collect::<Vec<_>>());
                 }
@@ -238,6 +314,20 @@ pub fn run(mut v: Value) -> Value {
         }
         Ok(())
     })();
+    if let Some(p) = &info_path {
+        let _ = std::fs::remove_file(p);
+    }
+    // `--split-chapters` last, from the finished file: one file per chapter, the original kept (as yt-dlp does).
+    if r.is_ok() {
+        if let Some(sp) = plan.get("split").filter(|s| s.is_object()) {
+            let main = v["files"][0].as_str().map(PathBuf::from).unwrap_or_else(|| file.clone());
+            match split(&main, sp, &removed) {
+                Ok(parts) if !parts.is_empty() => v["chapter_files"] = json!(parts),
+                Ok(_) => {}
+                Err(e) => warnings.push(json!(format!("--split-chapters: {e}"))),
+            }
+        }
+    }
     if !warnings.is_empty() {
         v["warnings"] = json!(warnings);
     }
@@ -250,4 +340,20 @@ pub fn run(mut v: Value) -> Value {
         v["message"] = json!(e);
     }
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chapter_spans_after_removed_parts() {
+        let ch = vec![(0.0, 10.0, "Intro".to_string()), (10.0, 70.0, "Song".to_string()), (70.0, 100.0, "Outro".to_string())];
+        // Nothing removed: the chapters as they are.
+        assert_eq!(split_spans(&ch, &[]), vec![Some((0.0, 10.0)), Some((10.0, 70.0)), Some((70.0, 100.0))]);
+        // `--remove-chapters Intro`: the intro is gone and the rest moves 10 s earlier.
+        assert_eq!(split_spans(&ch, &[(0.0, 10.0)]), vec![None, Some((0.0, 60.0)), Some((60.0, 90.0))]);
+        // A cut inside a chapter shortens it.
+        assert_eq!(split_spans(&ch, &[(20.0, 30.0)]), vec![Some((0.0, 10.0)), Some((10.0, 60.0)), Some((60.0, 90.0))]);
+    }
 }

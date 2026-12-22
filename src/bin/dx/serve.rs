@@ -172,10 +172,11 @@ fn resolve(o: &Opts, engine: &Arc<MaglevEngine>, input: Input) -> Vec<Produced> 
         http,
         rt: runtime(),
         base: base_dir(&o),
-        queue: VecDeque::from([Pending::Input(input)]),
+        queue: VecDeque::from([Pending::Input(input, 0)]),
         printed: Vec::new(),
         single_json: None,
         title_filter: None,
+        shared: Default::default(),
     };
     let mut out = Vec::new();
     while let Some(p) = ctx.queue.pop_front() {

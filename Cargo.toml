@@ -67,6 +67,8 @@ ferrite-aac = "2.0.2"
 vorbis-enc = "0.1.2"
 flacenc = "0.5.1"
 alac-encoder = "0.3.0"
+# `--convert-thumbnails` and WebP covers for `--embed-thumbnail`: pure-Rust JPEG, PNG and WebP codecs only.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 
 # --cookies-from-browser: Chromium's v11 password from the Secret Service over D-Bus (pure Rust zbus, RustCrypto).
 [target.'cfg(target_os = "linux")'.dependencies]
