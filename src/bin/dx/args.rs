@@ -1035,7 +1035,7 @@ pub fn guess_kind(link: &str) -> Kind {
     if l.starts_with("magnet:") || (l.len() == 40 && l.chars().all(|c| c.is_ascii_hexdigit())) {
         return Kind::Torrent;
     }
-    if l.starts_with("ytsearch") || l.starts_with("lbry://") {
+    if l.starts_with("ytsearch") || l.starts_with("lbry://") || l.starts_with("ytdlp-entry:") {
         return Kind::Site;
     }
     if path.ends_with(".torrent") {
@@ -1061,19 +1061,66 @@ pub fn guess_kind(link: &str) -> Kind {
         let after_host = path.split_once("://").map(|(_, r)| r).unwrap_or(path);
         let last = after_host.split_once('/').map(|(_, p)| p).unwrap_or("").rsplit('/').next().unwrap_or("");
         let ext = last.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
-        // A path that names a file (zip, iso, mp4, ...) is a file; a page (no extension, .html, .php) may hold a video.
-        // Feeds (.rss, .xml) may be a podcast; one that isn't is downloaded as a file after all.
-        if !ext.is_empty() && !matches!(ext, "html" | "htm" | "php" | "asp" | "aspx" | "jsp" | "shtml" | "rss" | "xml" | "atom") {
+        // A path that names a downloadable file (zip, iso, mp4, ...) is a file; anything else (no extension, .html,
+        // .php, a site's own suffix such as `.chn` or `.cfm`) is a page that may hold a video, for the site
+        // extractors (dx's, then yt-dlp's) and the page scan. Feeds (.rss, .xml) may be a podcast.
+        if is_file_ext(&ext.to_ascii_lowercase()) {
             return Kind::File;
         }
+        return Kind::Site;
+    }
+    // A local .torrent file has its name; anything else that isn't a file here is a site's own id or pseudo-link
+    // (`wyborcza:video:26207634`, a bare playlist id), for the site extractors.
+    if !link.contains("://") && !std::path::Path::new(link.trim()).exists() {
         return Kind::Site;
     }
     Kind::Torrent
 }
 
+/// Extensions of files people download as they are (not web pages).
+fn is_file_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        // archives and disk images
+        "zip" | "7z" | "rar" | "tar" | "gz" | "tgz" | "bz2" | "tbz" | "tbz2" | "xz" | "txz" | "zst" | "lz" | "lzma" | "z"
+            | "cab" | "iso" | "img" | "dmg" | "vhd" | "vhdx" | "vmdk" | "qcow2" | "ova" | "wim" | "cpio" | "sit" | "lz4"
+        // packages and programs
+            | "exe" | "msi" | "msix" | "appx" | "apk" | "apks" | "xapk" | "aab" | "ipa" | "deb" | "rpm" | "pkg" | "snap"
+            | "flatpak" | "appimage" | "jar" | "war" | "whl" | "gem" | "crate" | "nupkg" | "bin" | "run" | "sh" | "bat"
+            | "ps1" | "efi" | "rom" | "elf" | "so" | "dll" | "sys" | "kext"
+        // media
+            | "mp4" | "m4v" | "mkv" | "webm" | "mov" | "avi" | "wmv" | "flv" | "mpg" | "mpeg" | "m2ts" | "mts" | "ts"
+            | "3gp" | "ogv" | "vob" | "mp3" | "m4a" | "m4b" | "aac" | "flac" | "wav" | "ogg" | "oga" | "opus" | "wma"
+            | "alac" | "aiff" | "aif" | "ape" | "mka" | "mid" | "midi" | "ac3" | "eac3" | "dts" | "amr"
+        // images
+            | "jpg" | "jpeg" | "png" | "gif" | "webp" | "avif" | "heic" | "heif" | "bmp" | "tif" | "tiff" | "svg" | "ico"
+            | "psd" | "raw" | "cr2" | "nef" | "dng" | "jxl"
+        // documents and data
+            | "pdf" | "epub" | "mobi" | "azw3" | "djvu" | "cbz" | "cbr" | "doc" | "docx" | "xls" | "xlsx" | "ppt"
+            | "pptx" | "odt" | "ods" | "odp" | "rtf" | "txt" | "csv" | "tsv" | "json" | "jsonl" | "ndjson" | "yaml"
+            | "yml" | "toml" | "md" | "log" | "sql" | "db" | "sqlite" | "parquet" | "arrow" | "h5" | "hdf5" | "npz"
+            | "npy" | "pt" | "pth" | "ckpt" | "safetensors" | "gguf" | "onnx" | "tflite" | "pb" | "mat" | "nc" | "srt"
+            | "vtt" | "ass" | "ssa" | "sub" | "torrent" | "asc" | "sig" | "sha256" | "sha512" | "md5" | "sha1" | "pem"
+            | "crt" | "key" | "pub" | "ttf" | "otf" | "woff" | "woff2" | "eot" | "css" | "js" | "mjs" | "wasm" | "map"
+            | "stl" | "obj" | "fbx" | "glb" | "gltf" | "blend" | "3mf" | "step" | "stp" | "dwg" | "dxf" | "kmz" | "kml"
+            | "gpx" | "pbf" | "osm" | "tif2" | "hex" | "uf2" | "dat" | "patch" | "diff"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn site_suffixes_are_pages_and_files_are_files() {
+        assert_eq!(guess_kind("https://video.kenh14.vn/video/x-316173.chn"), Kind::Site);
+        assert_eq!(guess_kind("https://a.test/watch.cfm?id=1"), Kind::Site);
+        assert_eq!(guess_kind("https://a.test/pub/linux-6.1.tar.xz"), Kind::File);
+        assert_eq!(guess_kind("https://a.test/movie.MP4"), Kind::File);
+        assert_eq!(guess_kind("https://a.test/model.safetensors"), Kind::File);
+        assert_eq!(guess_kind("wyborcza:video:26207634"), Kind::Site);
+        assert_eq!(guess_kind("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"), Kind::Torrent);
+    }
 
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()

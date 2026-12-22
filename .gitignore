@@ -1,3 +1,5 @@
 /target/
 /Maglev/
 *.part
+__pycache__/
+*.pyc

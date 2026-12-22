@@ -59,6 +59,8 @@ pub struct Http {
     pub user_agent: String,
     cookies: Vec<Cookie>,
     pub extra_headers: Vec<(String, String)>,
+    /// `--proxy`, for the embedded yt-dlp extractors (which make their own requests).
+    pub proxy: Option<String>,
 }
 
 impl Http {
@@ -105,7 +107,13 @@ impl Http {
             user_agent: opts.user_agent.clone().unwrap_or_else(|| BROWSER_UA.to_string()),
             cookies,
             extra_headers: opts.headers.clone(),
+            proxy: opts.proxy.clone().filter(|p| !p.is_empty()),
         })
+    }
+
+    /// The cookies in Netscape cookies.txt form (for the embedded yt-dlp extractors), or `None` when there are none.
+    pub fn cookies_txt(&self) -> Option<String> {
+        (!self.cookies.is_empty()).then(|| crate::cookies_browser::to_cookies_txt(&self.cookies))
     }
 
     pub fn client(&self) -> &reqwest::Client {
@@ -463,7 +471,7 @@ mod tests {
         let txt = "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tabc\n#HttpOnly_www.x.com\tFALSE\t/\tFALSE\t0\tauth\t1\n";
         let c = parse_cookies_txt(txt);
         assert_eq!(c.len(), 2);
-        let http = Http { client: reqwest::Client::new(), no_redirect: reqwest::Client::new(), user_agent: String::new(), cookies: c, extra_headers: vec![] };
+        let http = Http { client: reqwest::Client::new(), no_redirect: reqwest::Client::new(), user_agent: String::new(), cookies: c, extra_headers: vec![], proxy: None };
         assert_eq!(http.cookie_header("https://www.youtube.com/watch").as_deref(), Some("SID=abc"));
         assert_eq!(http.cookie_header("http://www.youtube.com/watch"), None, "secure cookie over http");
         assert_eq!(http.cookie_header("https://www.x.com/a").as_deref(), Some("auth=1"));
@@ -477,7 +485,7 @@ mod tests {
         let c = parse_cookies_txt(txt);
         assert_eq!(c[0].expires, Some(1000));
         assert_eq!(c[1].expires, None);
-        let http = Http { client: reqwest::Client::new(), no_redirect: reqwest::Client::new(), user_agent: String::new(), cookies: c, extra_headers: vec![] };
+        let http = Http { client: reqwest::Client::new(), no_redirect: reqwest::Client::new(), user_agent: String::new(), cookies: c, extra_headers: vec![], proxy: None };
         assert_eq!(http.cookie_header("https://a.com/").as_deref(), Some("session=2; later=3"));
     }
 

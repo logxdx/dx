@@ -228,6 +228,22 @@ fn social2_claims(url: &str) -> bool {
 }
 
 pub async fn extract_once(http: &Http, url: &str) -> Result<Extracted> {
+    let native = extract_native(http, url).await;
+    // A Rust extractor here that fails as a broken extractor would (the site changed, a request it doesn't sign the way
+    // the site wants) gets a second opinion from yt-dlp's extractor for the link, which is often more up to date. Its
+    // own error stands when yt-dlp can't do better; sign-in, location, DRM and bot checks are answers, not breakage.
+    match &native {
+        Err(e) if claims(url) && matches!(e.code, "EXTRACTOR_FAILED" | "VIDEO_UNAVAILABLE" | "HTTP_STATUS" | "HTTP_FORBIDDEN") => {
+            match crate::extract::ytdlp::extract(http, url).await {
+                Some(Ok(x)) => Ok(x),
+                _ => native,
+            }
+        }
+        _ => native,
+    }
+}
+
+async fn extract_native(http: &Http, url: &str) -> Result<Extracted> {
     route!(
         url, http, youtube, vimeo, dailymotion, twitch, streamable, twitter, reddit, bluesky, tiktok, instagram,
         facebook, soundcloud, bandcamp, archive_org, bilibili, bilibili_intl, imgur, telegram, jwplayer, brightcove, wistia, kaltura,
@@ -261,6 +277,10 @@ pub async fn extract_once(http: &Http, url: &str) -> Result<Extracted> {
             Err(e) if e.code == mastodon::NOT_MASTODON => {}
             other => return other,
         }
+    }
+    // yt-dlp's own extractor for the site, when it has one (embedded RustPython, `extract::ytdlp`).
+    if let Some(r) = crate::extract::ytdlp::extract(http, url).await {
+        return r;
     }
     generic::extract(http, url).await
 }
