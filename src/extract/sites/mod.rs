@@ -4,6 +4,7 @@
 //! Every site module has the same two functions: `matches(url) -> bool` and
 //! `async extract(http, url) -> Result<Extracted>`.
 
+pub mod acfun;
 pub mod apivideo;
 pub mod applepodcasts;
 pub mod archive_org;
@@ -13,14 +14,17 @@ pub mod audioboom;
 pub mod audius;
 pub mod bandcamp;
 pub mod bbc;
+pub mod bigthink;
 pub mod bilibili;
 pub mod bilibili_intl;
+pub mod bilibili_live;
 pub mod bitchute;
 pub mod bluesky;
 pub mod boxcom;
 pub mod brightcove;
 pub mod bunnycdn;
 pub mod buzzsprout;
+pub mod capcut;
 pub mod castbox;
 pub mod catbox;
 pub mod cbc;
@@ -44,8 +48,11 @@ pub mod giphy;
 pub mod googledrive;
 pub mod googlephotos;
 pub mod hearthis;
+pub mod huya;
 pub mod icloud;
+pub mod ifunny;
 pub mod iheart;
+pub mod imgflip;
 pub mod imgur;
 pub mod instagram;
 pub mod jamendo;
@@ -61,7 +68,9 @@ pub mod mega;
 pub mod mediafire;
 pub mod mixcloud;
 pub mod mux;
+pub mod nasa;
 pub mod naver;
+pub mod nebula;
 pub mod nhk;
 pub mod niconico;
 pub mod ninegag;
@@ -73,19 +82,23 @@ pub mod panopto;
 pub mod patreon;
 pub mod pbs;
 pub mod peertube;
+pub mod picarto;
 pub mod pinterest;
 pub mod pixeldrain;
 pub mod pocketcasts;
 pub mod rai;
 pub mod reddit;
+pub mod redgifs;
 pub mod rtve;
 pub mod rutube;
+pub mod snapchat;
 pub mod soop;
 pub mod soundcloud;
 pub mod spotify;
 pub mod spotlightr;
 pub mod spreaker;
 pub mod sproutvideo;
+pub mod steam;
 pub mod streamable;
 pub mod substack;
 pub mod svt;
@@ -136,6 +149,8 @@ pub const NAMES: &[&str] = &[
     "pocketcasts", "pocketcasts:podcast", "spreaker", "spreaker:show", "buzzsprout", "libsyn", "spotify",
     // Player platforms.
     "cloudflarestream", "mux", "bunnycdn", "apivideo", "videopress", "panopto", "panopto:playlist", "vhx:embed", "dacast:vod", "dacast:playlist", "uplynk", "sproutvideo", "ustream", "ustream:channel", "box", "googlephotos", "googlephotos:album", "icloud:sharedalbum", "yuja", "viloud", "viloud:channel", "spotlightr",
+    // Live, social and education.
+    "picarto", "picarto:vod", "bilibili:live", "acfun", "huya:video", "huya:live", "steam", "snapchat:spotlight", "redgifs", "ifunny", "imgflip", "nasa:library", "nasa:plus", "nebula:video", "bigthink", "capcut:template",
     "generic",
 ];
 
@@ -159,6 +174,7 @@ pub fn claims(url: &str) -> bool {
         pixeldrain, catbox, wetransfer, mega, rutube, vk, okru, dzen, naver, soop, vidio, ard, zdf, arte, francetv, rai, rtve, svt, nrk, drtv, yle, cbc, pbs, cspan, nhk, cnn, bbc
     ) || audio_claims(url)
         || player_claims(url)
+        || social2_claims(url)
 }
 
 /// Podcast and audio sites.
@@ -177,6 +193,11 @@ fn player_claims(url: &str) -> bool {
     )
 }
 
+/// Live, social and education sites.
+fn social2_claims(url: &str) -> bool {
+    any_matches!(url, picarto, bilibili_live, acfun, huya, steam, snapchat, redgifs, ifunny, imgflip, nasa, nebula, bigthink, capcut)
+}
+
 pub async fn extract_once(http: &Http, url: &str) -> Result<Extracted> {
     route!(
         url, http, youtube, vimeo, dailymotion, twitch, streamable, twitter, reddit, bluesky, tiktok, instagram,
@@ -193,6 +214,7 @@ pub async fn extract_once(http: &Http, url: &str) -> Result<Extracted> {
         url, http, cloudflarestream, mux, bunnycdn, apivideo, videopress, panopto, vhx, dacast, uplynk, sproutvideo, ustream,
         boxcom, googlephotos, icloud, yuja, viloud, spotlightr
     );
+    route!(url, http, picarto, bilibili_live, acfun, huya, steam, snapchat, redgifs, ifunny, imgflip, nasa, nebula, bigthink, capcut);
     // PeerTube runs on any host, so its links are recognised by shape; a look-alike elsewhere goes on to `generic`.
     if peertube::matches(url) {
         match peertube::extract(http, url).await {

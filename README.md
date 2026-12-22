@@ -83,6 +83,15 @@ owner allows downloading) and Google Photos (shared albums and items: the videos
 Pages that embed any of these are handed to them by the generic extractor, with the page as Referer where the player
 checks it. SharePoint/OneDrive-for-Business video links (`/:v:/`) download through the OneDrive file-host support.
 
+**Live, social and education:** Picarto (live channels and recordings), Bilibili live rooms, AcFun, Huya videos,
+Steam store trailers (a game page is a playlist of its trailers), Snapchat Spotlight, RedGifs, iFunny, Imgflip GIFs,
+CapCut template previews, the NASA Image and Video Library and NASA+, Nebula (videos offered as free samples without
+an account; the rest with `--cookies` from a signed-in browser, else `LOGIN_REQUIRED`) and Big Think. Live channels
+(Picarto, Bilibili) are recorded from their progressive MP4/FLV stream until stopped or `--timeout`, since the stream
+downloader refuses HLS playlists that have no end. MIT OpenCourseWare and Smithsonian Magazine pages go to YouTube
+through the generic extractor. Huya live rooms answer `BLOCKED` (their stream links need a signature the web player
+computes).
+
 ## As a yt-dlp replacement
 
 - **Format selection:** yt-dlp's selector language (`bv*+ba/b`, `[height<=720]`, `[ext=mp4]`, `best`/`worst`,
@@ -240,7 +249,11 @@ BitTorrent, the Debian 13.8 netinst ISO (795 MB, from `.torrent`), whole file to
   covers the popular sites and player platforms plus a generic page scan. Not done: Rumble and Newgrounds (bot
   checks), Audiomack (signed API), Gofile (its API wants a token made by an obfuscated page script), Radio Garden
   (its API is behind a Cloudflare block), Spotify (DRM; answers `DRM_PROTECTED`), Google Drive folders, C-SPAN and
-  Euronews (bot checks in front of their media), ABC iview and SBS On Demand (Australia only, sign-in), and anything
+  Euronews (bot checks in front of their media), ABC iview and SBS On Demand (Australia only, sign-in),
+  Trovo and DLive (shut down), Triller (domain gone), Douyu, Kuaishou and Huya live (stream links signed by
+  obfuscated page scripts), Truth Social media, Gab, Minds, Khan Academy, Library of Congress, si.edu and Udemy (bot
+  checks), Snapchat public stories (profile pages answer 403), Likee (not reachable from India, so untested), Coursera
+  lectures (login), and anything
   that needs a login form or a JavaScript challenge. Flickr's REST API answers 502 from some networks; its videos
   then can't be read. Podcast audio served through Triton Digital's ad stitching (iHeartRadio and other
   Omny-hosted shows) extracts, but its download stops with `FILE_CHANGED`: every request gets a differently stitched
