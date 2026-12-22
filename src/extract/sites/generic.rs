@@ -520,7 +520,13 @@ fn player_marker_embeds(html: &str, out: &mut Vec<String>) {
 fn player_embed_wants_referer(host: &str) -> bool {
     matches!(
         host,
-        "iframe.mediadelivery.net" | "player.mediadelivery.net" | "video.bunnycdn.com" | "videos.sproutvideo.com" | "embed.vhx.tv"
+        "iframe.mediadelivery.net"
+            | "player.mediadelivery.net"
+            | "video.bunnycdn.com"
+            | "videos.sproutvideo.com"
+            | "embed.vhx.tv"
+            | "app.viloud.tv"
+            | "player.viloud.tv"
     )
 }
 

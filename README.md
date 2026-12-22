@@ -75,6 +75,14 @@ MediaFire, Pixeldrain (files and lists), Catbox/Litterbox (files and collections
 folders; stored end-to-end encrypted, decrypted in Rust with the key in the link). The file keeps the name the host
 gives it unless `-o` names it, and `dx -j` shows that name, the size and the address before anything is downloaded.
 
+**Player platforms and hosts:** Cloudflare Stream, Mux (`player.mux.com`, `stream.new`, `<mux-player>` elements),
+Bunny Stream (`iframe.mediadelivery.net`; MediaCage-protected libraries answer `DRM_PROTECTED`), api.video, VideoPress
+(WordPress/Jetpack video), Panopto (public sessions and playlists), Vimeo OTT/VHX (free videos), Dacast (videos and
+playlists, iframe and script embeds), YuJa (public videos), Viloud (channels and their videos), Box (shared files the
+owner allows downloading) and Google Photos (shared albums and items: the videos in them, original or transcoded).
+Pages that embed any of these are handed to them by the generic extractor, with the page as Referer where the player
+checks it. SharePoint/OneDrive-for-Business video links (`/:v:/`) download through the OneDrive file-host support.
+
 ## As a yt-dlp replacement
 
 - **Format selection:** yt-dlp's selector language (`bv*+ba/b`, `[height<=720]`, `[ext=mp4]`, `best`/`worst`,
@@ -236,7 +244,13 @@ BitTorrent, the Debian 13.8 netinst ISO (795 MB, from `.torrent`), whole file to
   that needs a login form or a JavaScript challenge. Flickr's REST API answers 502 from some networks; its videos
   then can't be read. Podcast audio served through Triton Digital's ad stitching (iHeartRadio and other
   Omny-hosted shows) extracts, but its download stops with `FILE_CHANGED`: every request gets a differently stitched
-  file, and dx checks that each connection reads the same one.
+  file, and dx checks that each connection reads the same one. Player platforms not done: Echo360 (its stream API
+  wants a token only its web app obtains), Spotlightr's own streams (AES key obfuscated in the player; answers
+  `DRM_PROTECTED`, while its YouTube-hosted videos are handed to YouTube), SproutVideo streams (a signature on every
+  segment; only owner-allowed downloads are offered), Box preview-only files (same reason), IBM Video/Ustream
+  recordings (extracted, but their separate TS audio and video can't be joined yet), iCloud shared albums (extracted,
+  but the download stops with `FILE_CHANGED`: Apple's CDN sends a new `Last-Modified` on every request), Uplynk (no
+  public asset left to test), and Streamff (clips expire; none to test).
 - **FTP and SFTP extras:** `--limit-rate` doesn't apply to them, `dx info` doesn't read them, and `dx serve` can't
   pause them (remove and add again: they resume). SFTP keys with a passphrase work only through `ssh-agent`.
 

@@ -17,6 +17,7 @@ pub mod bilibili;
 pub mod bilibili_intl;
 pub mod bitchute;
 pub mod bluesky;
+pub mod boxcom;
 pub mod brightcove;
 pub mod bunnycdn;
 pub mod buzzsprout;
@@ -41,7 +42,9 @@ pub mod freesound;
 pub mod generic;
 pub mod giphy;
 pub mod googledrive;
+pub mod googlephotos;
 pub mod hearthis;
+pub mod icloud;
 pub mod iheart;
 pub mod imgur;
 pub mod instagram;
@@ -80,6 +83,7 @@ pub mod rutube;
 pub mod soop;
 pub mod soundcloud;
 pub mod spotify;
+pub mod spotlightr;
 pub mod spreaker;
 pub mod sproutvideo;
 pub mod streamable;
@@ -95,16 +99,19 @@ pub mod tunein;
 pub mod twitch;
 pub mod twitter;
 pub mod uplynk;
+pub mod ustream;
 pub mod vhx;
 pub mod videopress;
 pub mod vidio;
 pub mod vidyard;
+pub mod viloud;
 pub mod vimeo;
 pub mod vk;
 pub mod wetransfer;
 pub mod wistia;
 pub mod yle;
 pub mod youtube;
+pub mod yuja;
 pub mod zdf;
 
 use super::{Extracted, Http, Result};
@@ -128,7 +135,7 @@ pub const NAMES: &[&str] = &[
     "tunein:podcast", "tunein:podcast:program", "freesound", "jamendo", "jamendo:album", "castbox", "castbox:channel",
     "pocketcasts", "pocketcasts:podcast", "spreaker", "spreaker:show", "buzzsprout", "libsyn", "spotify",
     // Player platforms.
-    "cloudflarestream", "mux", "bunnycdn", "apivideo", "videopress", "panopto", "panopto:playlist", "vhx:embed", "dacast:vod", "dacast:playlist", "uplynk", "sproutvideo",
+    "cloudflarestream", "mux", "bunnycdn", "apivideo", "videopress", "panopto", "panopto:playlist", "vhx:embed", "dacast:vod", "dacast:playlist", "uplynk", "sproutvideo", "ustream", "ustream:channel", "box", "googlephotos", "googlephotos:album", "icloud:sharedalbum", "yuja", "viloud", "viloud:channel", "spotlightr",
     "generic",
 ];
 
@@ -164,7 +171,10 @@ fn audio_claims(url: &str) -> bool {
 
 /// Video player platforms and hosts that other sites embed.
 fn player_claims(url: &str) -> bool {
-    any_matches!(url, cloudflarestream, mux, bunnycdn, apivideo, videopress, panopto, vhx, dacast, uplynk, sproutvideo)
+    any_matches!(
+        url, cloudflarestream, mux, bunnycdn, apivideo, videopress, panopto, vhx, dacast, uplynk, sproutvideo, ustream, boxcom,
+        googlephotos, icloud, yuja, viloud, spotlightr
+    )
 }
 
 pub async fn extract_once(http: &Http, url: &str) -> Result<Extracted> {
@@ -179,7 +189,10 @@ pub async fn extract_once(http: &Http, url: &str) -> Result<Extracted> {
         url, http, feed, applepodcasts, audius, hearthis, audioboom, iheart, tunein, freesound, jamendo, castbox,
         pocketcasts, spreaker, buzzsprout, libsyn, spotify
     );
-    route!(url, http, cloudflarestream, mux, bunnycdn, apivideo, videopress, panopto, vhx, dacast, uplynk, sproutvideo);
+    route!(
+        url, http, cloudflarestream, mux, bunnycdn, apivideo, videopress, panopto, vhx, dacast, uplynk, sproutvideo, ustream,
+        boxcom, googlephotos, icloud, yuja, viloud, spotlightr
+    );
     // PeerTube runs on any host, so its links are recognised by shape; a look-alike elsewhere goes on to `generic`.
     if peertube::matches(url) {
         match peertube::extract(http, url).await {
