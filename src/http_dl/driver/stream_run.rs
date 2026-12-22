@@ -1635,6 +1635,7 @@ mod tests {
         assert_eq!(crate::http_dl::driver::ts_name("映画 1080p.mp4"), "映画 1080p.ts");
         assert_eq!(crate::http_dl::driver::ts_name("Clip.MP4"), "Clip.ts");
         assert_eq!(crate::http_dl::driver::ts_name("Clip"), "Clip.ts");
+        assert_eq!(crate::http_dl::driver::ts_name("Space [1eaKbrQbjoRKX].m4a"), "Space [1eaKbrQbjoRKX].ts");
         let _ = std::fs::remove_dir_all(&d);
     }
 

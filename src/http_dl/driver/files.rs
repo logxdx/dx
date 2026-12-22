@@ -87,12 +87,15 @@ pub(super) fn sniff_part(folder: &Path, name: &str) -> Option<&'static str> {
     sniff_extension(&buf[..got])
 }
 
-/// `Film 1080p.mp4` -> `Film 1080p.ts`: the name a stream keeps when its rewrap into an MP4 falls back.
+/// `Film 1080p.mp4` -> `Film 1080p.ts` (and `.m4a`, `.m4v`, `.mov`): the name a stream keeps when its rewrap into an
+/// MP4 falls back.
 pub(super) fn ts_name(name: &str) -> String {
     // `get` and not slicing: the name may be in any script, and a cut inside a character must not panic.
     let cut = name.len().saturating_sub(4);
     match (name.get(..cut), name.get(cut..)) {
-        (Some(stem), Some(ext)) if !stem.is_empty() && ext.eq_ignore_ascii_case(".mp4") => format!("{stem}.ts"),
+        (Some(stem), Some(ext)) if !stem.is_empty() && [".mp4", ".m4a", ".m4v", ".mov"].iter().any(|e| ext.eq_ignore_ascii_case(e)) => {
+            format!("{stem}.ts")
+        }
         _ => format!("{name}.ts"),
     }
 }

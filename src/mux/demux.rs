@@ -41,14 +41,15 @@ pub fn read(path: &Path) -> Res<Vec<TrackInfo>> {
 
 // ---- raw AAC (ADTS) ----
 
-/// Where the audio starts: after an ID3v2 tag (HLS packed audio starts with one carrying its timestamp).
+/// Where the audio starts: after the ID3v2 tags in front of it (HLS packed audio starts with one carrying its
+/// timestamp; X's Spaces put a second one, with titles, right after it).
 fn id3_skip(head: &[u8]) -> usize {
-    if head.len() >= 10 && &head[..3] == b"ID3" {
-        let size = head[6..10].iter().fold(0usize, |a, b| (a << 7) | (*b as usize & 0x7f));
-        10 + size + if head[5] & 0x10 != 0 { 10 } else { 0 }
-    } else {
-        0
+    let mut at = 0;
+    while head.len() >= at + 10 && &head[at..at + 3] == b"ID3" {
+        let size = head[at + 6..at + 10].iter().fold(0usize, |a, b| (a << 7) | (*b as usize & 0x7f));
+        at += 10 + size + if head[at + 5] & 0x10 != 0 { 10 } else { 0 };
     }
+    at
 }
 
 /// One ADTS header at `d`: (header length, frame length, profile, sampling index, channels, raw blocks - 1).
@@ -986,4 +987,41 @@ pub fn read_mkv(p: &Path) -> Res<Vec<TrackInfo>> {
         out.push(t.info);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod adts_tests {
+    use super::*;
+
+    fn id3(body: &[u8]) -> Vec<u8> {
+        let n = body.len();
+        let mut t = b"ID3\x04\x00\x00".to_vec();
+        t.extend([(n >> 21) as u8 & 0x7f, (n >> 14) as u8 & 0x7f, (n >> 7) as u8 & 0x7f, n as u8 & 0x7f]);
+        t.extend_from_slice(body);
+        t
+    }
+
+    /// One ADTS frame (AAC LC, 44.1 kHz, stereo, no CRC) carrying `payload`.
+    fn frame(payload: &[u8]) -> Vec<u8> {
+        let len = 7 + payload.len();
+        let mut f = vec![0xFF, 0xF1, 0x50, 0x80 | ((len >> 11) as u8 & 3), (len >> 3) as u8, ((len & 7) << 5) as u8 | 0x1F, 0xFC];
+        f.extend_from_slice(payload);
+        f
+    }
+
+    /// X's Spaces: a timestamp tag and a title tag before the first frame, as each segment begins.
+    #[test]
+    fn packed_audio_with_two_id3_tags_in_front_is_aac() {
+        let dir = std::env::temp_dir().join(format!("dx-adts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("space.part");
+        let seg = [id3(b"PRIV-timestamp"), id3(b"TIT3-title"), frame(&[1; 20]), frame(&[2; 30])].concat();
+        std::fs::write(&p, [seg.clone(), seg].concat()).unwrap();
+        assert_eq!(id3_skip(&std::fs::read(&p).unwrap()), 10 + 14 + 10 + 10);
+        assert!(is_adts(&p));
+        let t = read_adts(&p).unwrap();
+        assert_eq!(t.samples.len(), 4);
+        assert_eq!(t.samples[3].size, 30);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
