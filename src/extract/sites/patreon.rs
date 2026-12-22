@@ -2,14 +2,117 @@
 //! posts API the web app uses, as yt-dlp's PatreonIE does: the post's own video (HLS, `post_file`), its video and audio
 //! attachments, or the player it embeds (Vimeo, YouTube) handed on. A post for patrons only says so; `--cookies` from a
 //! signed-in browser opens the ones that session may see.
+//!
+//! A creator's page (`patreon.com/<creator>`, `/c/<creator>`, `/cw/<creator>`, `/m/<campaign id>`,
+//! `/api/campaigns/<id>`, each optionally with `/posts`) is the playlist of all its posts, newest first.
 
-use crate::extract::util::{date_from_unix, host, jnum, jstr, mime_ext, path_parts, query_param, smuggle_referer, unix_from_iso, url_ext};
+use crate::extract::util::{
+    date_from_unix, enc, host, jnum, jstr, mime_ext, path_parts, query_param, smuggle_referer, unix_from_iso, url_ext, url_join,
+};
 use crate::extract::{Entry, ExtractError, Extracted, Format, Http, Media, Playlist, Result};
 use regex::Regex;
 use serde_json::Value;
 
 pub fn matches(url: &str) -> bool {
-    post_id(url).is_some()
+    post_id(url).is_some() || campaign(url).is_some()
+}
+
+/// Patreon's own pages, which look like a creator's vanity link.
+const RESERVED: &[&str] = &[
+    "login", "signup", "home", "explore", "search", "about", "pricing", "messages", "settings", "notifications", "library",
+    "membership", "memberships", "apps", "privacy", "policy", "policies", "legal", "guidelines", "careers", "press", "create",
+    "creators", "product", "products", "start", "join", "checkout", "become-a-patron", "bePatron", "faq", "help", "blog",
+    "rss", "posts", "creation", "file", "api", "m", "c", "cw", "user", "collection", "launch", "insights", "edit", "logout",
+];
+
+/// A creator's page: the campaign id when the link names it (`/m/<id>`, `/api/campaigns/<id>`), else the vanity name.
+#[derive(Debug, PartialEq)]
+enum Campaign {
+    Id(String),
+    Vanity(String),
+}
+
+fn campaign(url: &str) -> Option<Campaign> {
+    if host(url) != "patreon.com" {
+        return None;
+    }
+    let mut p = path_parts(url);
+    if p.last().map(String::as_str) == Some("posts") && p.len() > 1 {
+        p.pop();
+    }
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let vanity = |s: &str| {
+        !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-') && !RESERVED.contains(&s)
+    };
+    match p.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["m", id] | ["api", "campaigns", id] if digits(id) => Some(Campaign::Id(id.to_string())),
+        ["c" | "cw", v] if vanity(v) => Some(Campaign::Vanity(v.to_string())),
+        [v] if vanity(v) => Some(Campaign::Vanity(v.to_string())),
+        _ => None,
+    }
+}
+
+async fn extract_campaign(http: &Http, which: Campaign) -> Result<Extracted> {
+    let h = [("Referer", "https://www.patreon.com/")];
+    let id = match which {
+        Campaign::Id(id) => id,
+        Campaign::Vanity(v) => {
+            let s = http
+                .get_json(&format!("https://www.patreon.com/api/search?q={}&page%5Bsize%5D=5&json-api-version=1.0", enc(&v)), &h)
+                .await?;
+            let want = format!("/{}", v.to_lowercase());
+            s["data"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|d| d["type"] == "campaign-document")
+                .filter(|d| jstr(d, &["attributes", "url"]).is_some_and(|u| u.to_lowercase().trim_end_matches('/').ends_with(&want)))
+                .find_map(|d| jstr(d, &["id"]).map(|i| i.trim_start_matches("campaign_").to_string()))
+                .filter(|i| !i.is_empty())
+                .ok_or_else(|| ExtractError::unavailable(format!("Patreon: no creator page named {v}")))?
+        }
+    };
+    let info = http
+        .get_json(
+            &format!(
+                "https://www.patreon.com/api/campaigns/{id}?json-api-use-default-includes=false&fields%5Buser%5D=full_name,url\
+                 &fields%5Bcampaign%5D=name,summary,url,patron_count,creation_count,is_nsfw,avatar_photo_url&include=creator&json-api-version=1.0"
+            ),
+            &h,
+        )
+        .await
+        .unwrap_or_default();
+    let user = info["included"].as_array().into_iter().flatten().find(|i| i["type"] == "user").cloned().unwrap_or_default();
+    let mut entries = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..500 {
+        let mut api = format!(
+            "https://www.patreon.com/api/posts?fields%5Bpost%5D=patreon_url,url&filter%5Bcampaign_id%5D={id}&filter%5Bis_draft%5D=false\
+             &sort=-published_at&json-api-use-default-includes=false&json-api-version=1.0"
+        );
+        if let Some(c) = &cursor {
+            api.push_str(&format!("&page%5Bcursor%5D={}", enc(c)));
+        }
+        let d = http.get_json(&api, &h).await?;
+        for post in d["data"].as_array().into_iter().flatten() {
+            if let Some(u) = jstr(post, &["attributes", "patreon_url"]) {
+                entries.push(Entry { url: url_join("https://www.patreon.com/", &u), id: jstr(post, &["id"]), ..Default::default() });
+            }
+        }
+        cursor = jstr(&d, &["meta", "pagination", "cursors", "next"]);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    let a = &info["data"]["attributes"];
+    Ok(Extracted::Playlist(Playlist {
+        id: id.clone(),
+        title: jstr(a, &["name"]).unwrap_or_else(|| format!("campaign {id}")),
+        extractor: "patreon:campaign".into(),
+        webpage_url: jstr(a, &["url"]).unwrap_or_else(|| format!("https://www.patreon.com/m/{id}")),
+        uploader: jstr(&user, &["attributes", "full_name"]),
+        entries,
+    }))
 }
 
 /// (post id, which item for `#dx-item=N`).
@@ -94,6 +197,11 @@ fn embed_of(d: &Value) -> Option<String> {
 }
 
 pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
+    if post_id(url).is_none() {
+        if let Some(c) = campaign(url) {
+            return extract_campaign(http, c).await;
+        }
+    }
     let id = post_id(url).ok_or_else(|| ExtractError::unsupported(url))?;
     let api = format!(
         "https://www.patreon.com/api/posts/{id}?include=campaign,user,attachments_media&json-api-version=1.0&json-api-use-default-includes=false\
@@ -180,6 +288,21 @@ mod tests {
         assert_eq!(super::post_id("https://www.patreon.com/loish/posts/x-32452882").as_deref(), Some("32452882"));
         assert_eq!(super::post_id("https://www.patreon.com/creation?hid=1682498").as_deref(), Some("1682498"));
         assert_eq!(super::post_id("https://www.patreon.com/loish"), None);
+    }
+
+    #[test]
+    fn campaigns() {
+        use super::{campaign, Campaign};
+        assert_eq!(campaign("https://www.patreon.com/dissonancepod/"), Some(Campaign::Vanity("dissonancepod".into())));
+        assert_eq!(campaign("https://www.patreon.com/dissonancepod/posts"), Some(Campaign::Vanity("dissonancepod".into())));
+        assert_eq!(campaign("https://www.patreon.com/m/4767637/posts"), Some(Campaign::Id("4767637".into())));
+        assert_eq!(campaign("https://www.patreon.com/api/campaigns/4243769"), Some(Campaign::Id("4243769".into())));
+        assert_eq!(campaign("https://www.patreon.com/c/OgSog/posts"), Some(Campaign::Vanity("OgSog".into())));
+        assert_eq!(campaign("https://www.patreon.com/cw/anythingelse"), Some(Campaign::Vanity("anythingelse".into())));
+        assert_eq!(campaign("https://www.patreon.com/login"), None);
+        assert_eq!(campaign("https://www.patreon.com/posts/video-sketchbook-32452882"), None);
+        assert_eq!(campaign("https://www.patreon.com/creation?hid=1682498"), None);
+        assert!(super::matches("https://www.patreon.com/loish"));
     }
 
     #[test]
