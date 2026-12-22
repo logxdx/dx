@@ -64,6 +64,8 @@ pub struct Opts {
     pub sponsorblock_mark: Option<String>,
     pub sponsorblock_remove: Option<String>,
     pub sponsorblock_api: Option<String>,
+    pub remux_video: Option<String>,
+    pub exec: Vec<String>,
     pub max_tries: Option<u32>,
     pub retry_wait: Option<u32>,
     pub connect_timeout: Option<u32>,
@@ -166,6 +168,8 @@ WHAT
                                preview,filler,interaction,music_offtopic,poi_highlight,chapter; all; -cat)
   --sponsorblock-remove CATS   YouTube: cut those segments out (no re-encode; ends at the nearest keyframes)
   --sponsorblock-api URL       Default https://sponsor.ajay.app    --no-sponsorblock
+  --remux-video FMT            Copy the streams into mp4, mkv, webm, mov (or rules like webm>mkv/mp4); no re-encode
+  --exec CMD                   Run CMD on each finished file: {} is the path (quoted); repeatable
   --merge-output-format EXT    mp4 | mkv | webm for joined video+audio
   --files, --select-file 0,2   Torrent files to download (indexes from `dx info`)
   -I, --playlist-items 1,3-5   --playlist-start N  --playlist-end N  --yes-playlist  --flat-playlist
@@ -378,6 +382,13 @@ pub fn parse_args(args: &[String]) -> Result<Opts, String> {
             "--sponsorblock-mark" => o.sponsorblock_mark = Some(sponsor_cats(&val(&mut it)?, &flag)?),
             "--sponsorblock-remove" => o.sponsorblock_remove = Some(sponsor_cats(&val(&mut it)?, &flag)?),
             "--sponsorblock-api" => o.sponsorblock_api = Some(val(&mut it)?),
+            "--remux-video" => {
+                let v = val(&mut it)?;
+                dx_core::mux::audio::check_remux(&v)?;
+                o.remux_video = Some(v);
+            }
+            "--exec" => o.exec.push(val(&mut it)?),
+            "--no-exec" => o.exec.clear(),
             "--no-sponsorblock" => {
                 o.sponsorblock_mark = None;
                 o.sponsorblock_remove = None;

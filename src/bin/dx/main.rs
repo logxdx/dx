@@ -341,7 +341,7 @@ fn get(o: &Opts) -> Outcome {
     };
     let engine = eng.engine.clone();
     let mut produced_jobs = 0usize;
-    let (results, timed_out) = run::run_all(&engine, o, || loop {
+    let (mut results, timed_out) = run::run_all(&engine, o, || loop {
         let p = ctx.queue.pop_front()?;
         if let Some(x) = produce(&mut ctx, &engine, p) {
             if matches!(x, Produced::Job { .. }) {
@@ -350,6 +350,11 @@ fn get(o: &Opts) -> Outcome {
             return Some(x);
         }
     });
+    if !o.exec.is_empty() {
+        for r in results.iter_mut() {
+            run_exec(&o.exec, r);
+        }
+    }
     let ok = results.iter().all(|r| r["ok"].as_bool() == Some(true)) && !timed_out;
     if timing {
         eprintln!("timing: jobs done {:?}", t0.elapsed());
@@ -377,6 +382,46 @@ fn get(o: &Opts) -> Outcome {
         return run::summarize(failed, timed_out, true);
     }
     run::summarize(results, timed_out, single && produced_jobs <= 1)
+}
+
+/// A path quoted for `sh`.
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// yt-dlp's `--exec`: each command run through `sh -c` for a finished download, `{}` (or `%(filepath)q`) replaced by
+/// its quoted path, or the path added at the end when the command names neither. A command that fails marks the
+/// result failed (`EXEC_FAILED`); the file stays.
+fn run_exec(cmds: &[String], r: &mut Value) {
+    if r["ok"].as_bool() != Some(true) {
+        return;
+    }
+    let Some(path) = r["files"][0].as_str().map(String::from) else { return };
+    let q = sh_quote(&path);
+    for cmd in cmds {
+        let line = if cmd.contains("{}") || cmd.contains("%(filepath)q") {
+            cmd.replace("%(filepath)q", &q).replace("{}", &q)
+        } else {
+            format!("{cmd} {q}")
+        };
+        let out = std::process::Command::new("sh").arg("-c").arg(&line).stdin(std::process::Stdio::null()).output();
+        match out {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => {
+                r["ok"] = json!(false);
+                r["code"] = json!("EXEC_FAILED");
+                r["message"] = json!(format!("--exec `{cmd}` exited with {}: {}", o.status, String::from_utf8_lossy(&o.stderr).trim()));
+                return;
+            }
+            Err(e) => {
+                r["ok"] = json!(false);
+                r["code"] = json!("EXEC_FAILED");
+                r["message"] = json!(format!("--exec `{cmd}`: {e}"));
+                return;
+            }
+        }
+    }
+    r["exec"] = json!(cmds.len());
 }
 
 /// Turns one pending item into a job, a known result, or nothing (a playlist that queued its entries).

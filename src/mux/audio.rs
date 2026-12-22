@@ -177,8 +177,37 @@ pub fn check_format(mapping: &str) -> Res<()> {
     Ok(())
 }
 
+/// Containers `--remux-video` takes (the ones the stream-copy writer makes).
+pub const REMUX_FORMATS: &[&str] = &["mp4", "m4a", "mov", "mkv", "mka", "webm"];
+
+/// Checks a `--remux-video` value: a container, or yt-dlp's `SRC>FMT/...` rules.
+pub fn check_remux(mapping: &str) -> Res<()> {
+    for part in mapping.split('/') {
+        let target = part.rsplit('>').next().unwrap_or("").trim().to_ascii_lowercase();
+        if !REMUX_FORMATS.contains(&target.as_str()) {
+            return Err(format!("--remux-video `{mapping}`: `{target}` is not one of {}", REMUX_FORMATS.join(", ")));
+        }
+    }
+    Ok(())
+}
+
+/// yt-dlp's `--remux-video`: the file's streams copied into the container `mapping` picks for its extension (no
+/// re-encoding), the original removed. None when the rule keeps it as it is.
+pub fn remux_file(path: &Path, mapping: &str) -> Res<Option<PathBuf>> {
+    let ext = ext_of(path);
+    let Some(target) = resolve(mapping, &ext) else { return Ok(None) };
+    if target == ext {
+        return Ok(None);
+    }
+    let out = path.with_extension(&target);
+    let tracks: Vec<(PathBuf, TrackInfo)> = demux::read(path)?.into_iter().map(|t| (path.to_path_buf(), t)).collect();
+    remux::write(&tracks, &out)?;
+    let _ = std::fs::remove_file(path);
+    Ok(Some(out))
+}
+
 /// The target for a file with extension `src_ext`: the first rule that applies.
-fn resolve(mapping: &str, src_ext: &str) -> Option<String> {
+pub fn resolve(mapping: &str, src_ext: &str) -> Option<String> {
     for part in mapping.split('/') {
         match part.split_once('>') {
             Some((from, to)) if from.trim().eq_ignore_ascii_case(src_ext) => return Some(to.trim().to_ascii_lowercase()),

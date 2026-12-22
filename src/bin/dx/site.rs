@@ -442,10 +442,13 @@ fn fetch_cover(rt: &tokio::runtime::Runtime, http: &Http, media: &Media) -> Opti
 pub fn post_plan(rt: &tokio::runtime::Runtime, http: &Http, o: &Opts, media: &Media, folder: &Path, stem: &str) -> Option<Value> {
     let want_chapters = o.embed_chapters.unwrap_or(o.embed_metadata) || o.sponsorblock_mark.is_some();
     let sponsor = media.extractor == "youtube" && (o.sponsorblock_mark.is_some() || o.sponsorblock_remove.is_some());
-    if !(o.extract_audio || o.embed_metadata || o.embed_thumbnail || o.embed_subs || want_chapters || sponsor) {
+    if !(o.extract_audio || o.embed_metadata || o.embed_thumbnail || o.embed_subs || want_chapters || sponsor || o.remux_video.is_some()) {
         return None;
     }
     let mut plan = json!({"keep": o.keep_video, "duration": media.duration});
+    if let Some(r) = &o.remux_video {
+        plan["remux"] = json!(r);
+    }
     if want_chapters && !media.chapters.is_empty() {
         plan["chapters"] = json!(media.chapters.iter().map(|c| json!([c.start_time, c.end_time, c.title])).collect::<Vec<_>>());
     }

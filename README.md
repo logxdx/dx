@@ -83,7 +83,9 @@ gives it unless `-o` names it, and `dx -j` shows that name, the size and the add
 - **Playlists:** `-I 1,3-5`, `--playlist-start/end`, `--flat-playlist`, `--match-title`.
 - **Extras:** `--write-info-json`, `--write-subs`, `--write-auto-subs`, `--sub-langs`, `--write-thumbnail`,
   `--write-description`, `--no-overwrites`.
-- **Network:** `--cookies`, `--proxy` (http/https/socks5), `-U`, `--referer`, `--header`, `--limit-rate`.
+- **Network:** `--cookies`, `--proxy` (http/https/socks5), `-U`, `--referer`, `--header`, `--limit-rate`,
+  `--retries`/`-m`, `--retry-wait`, `--socket-timeout`/`--connect-timeout`. A signed site link that expires mid-download
+  (YouTube's) is read again from the page and the download carries on.
 - **Muxing in Rust, no ffmpeg:** a general stream-copy remuxer. It reads MP4 (progressive or fragmented, edit
   lists), Matroska/WebM (any lacing, CodecDelay, DiscardPadding) and MPEG-TS (H.264, HEVC, AAC, MP3, AC-3, E-AC-3).
   It writes MP4, MKV or WebM, picking the container the codecs allow, as yt-dlp does (a VP9 + AAC pair becomes MKV).
@@ -103,8 +105,18 @@ gives it unless `-o` names it, and `dx -j` shows that name, the size and the add
     granule, LAME tag). Every conversion is the source's length to the sample, with no time shift.
   - `dx audio FILE` converts a file on its own.
 - **Metadata:** `--embed-metadata` writes the title, artist, date, description and link into MP4/M4A (also a
-  fragmented MP4, rewritten plain first), MP3 (ID3v2.4), Ogg Opus/Vorbis and FLAC files. `--embed-thumbnail` adds
-  the thumbnail as cover art (JPEG or PNG).
+  fragmented MP4, rewritten plain first), Matroska/WebM (segment title and Tags), MP3 (ID3v2.4), Ogg Opus/Vorbis and
+  FLAC files. `--embed-thumbnail` adds the thumbnail as cover art (JPEG or PNG; an attachment in MKV).
+- **Subtitles and chapters:** `--embed-subs` puts the `--sub-langs` picks (automatic captions too with
+  `--write-auto-subs`) into the video as soft tracks: tx3g in MP4, `S_TEXT/UTF8` in MKV, WebVTT in WebM.
+  `--embed-chapters` (on with `--embed-metadata`, as in yt-dlp) writes the site's chapters, or the timestamps listed in
+  the description, into MP4, Matroska/WebM or Ogg; `-j` shows them as `chapters`.
+- **SponsorBlock:** `--sponsorblock-mark` adds the video's segments as chapters (`[SponsorBlock]: Sponsor`, splitting
+  the chapter they fall in), `--sponsorblock-remove` cuts them out without re-encoding: each end moves to the nearest
+  keyframe, and chapters and subtitles move with the cut. Categories as in yt-dlp (`all`, `default`, `-name`);
+  `--sponsorblock-api` picks the server. The video id is sent only as a 4-character hash prefix.
+- **Other post-processors:** `--remux-video mkv` (or rules like `webm>mkv/mp4`) copies the streams into another
+  container; `--exec CMD` runs a command on each finished file (`{}` is the quoted path).
 
 ## As an aria2c replacement
 
@@ -140,28 +152,44 @@ gives it unless `-o` names it, and `dx -j` shows that name, the size and the add
 
 ### Speed against aria2c
 
-These numbers come from a local server serving 256 MiB at 8 MiB/s per connection, with every third connection 5× slower.
-Both tools produced identical files.
+Measured in December 2026 on one machine, dx and aria2c alternating, `-x N -s N -k 1M` for aria2c and `-s N` for dx.
+Both tools produced identical files every time (same SHA-256).
+
+A local server sending 256 MiB at 8 MiB/s per connection, every third connection 5× slower:
 
 | Connections | dx | aria2c |
 | --- | --- | --- |
-| 4 | 11.5 s | 15.9 s |
-| 8 | 6.8 s | 7.2 s |
-| 16 | 4.3 s | 4.1 s |
+| 4 | 11.2 s | 24.6 s |
+| 8 | 7.0 s | 13.6 s |
+| 16 | 5.4 s | 5.7 s |
+
+Real servers, 8 connections, median of 4 runs each (the internet link, not either tool, sets most of these):
+
+| File | dx | aria2c |
+| --- | --- | --- |
+| cdn.kernel.org, linux-6.6.tar.xz (140 MB) | 6.0 s | 9.0 s |
+| dl.google.com, go1.23.4 (74 MB) | 3.7 s | 3.4 s |
+| download.blender.org, Blender 4.2 (352 MB) | 16.0 s | 15.9 s |
+| GitHub release asset (12 MB) | 0.9 s | 31.4 s |
+
+GitHub's asset host answers on four addresses, one of which is black-holed from this network. aria2c waited 61 s on it
+in two of four runs; dx races a host's addresses once and keeps the one that answers. A tiny file costs dx about
+0.15 s in all against aria2c's 0.06 s (dx starts its engine and probes the link first).
 
 ## Output contract
 
 - **stdout:** one JSON object.
   - Success: `{"ok":true,"kind","id","name","folder","files":[absolute paths],"bytes","secs",…}`. Site downloads add
-    yt-dlp's info fields (`title`, `uploader`, `duration`, `format_id`, …), and with `-x` an `audio` object
-    (`codec`, `converted`); SFTP adds `host_key` (`known` or `new`) and `host_key_fingerprint`.
+    yt-dlp's info fields (`title`, `uploader`, `duration`, `format_id`, …), with `-x` an `audio` object
+    (`codec`, `converted`), and after post-processing `chapters` (how many), `subtitles` (languages), `sponsorblock`
+    (`marked`, `removed` ranges), `remuxed`, `warnings`; SFTP adds `host_key` (`known` or `new`) and `host_key_fingerprint`.
   - Several links: `{"ok","count","failed","results":[…]}`.
   - Failure: `{"ok":false,"code","message"}`. `code` is one of:
     - engine and transfer codes: `HTTP_STATUS`, `NETWORK`, `NOT_FOUND`, `NEEDS_LINK`, `CHECKSUM_MISMATCH`,
       `FTP_FAILED`, `SFTP_FAILED`, `TLS_CERTIFICATE`, `HOST_KEY_MISMATCH`, `LOGIN_REQUIRED` (FTP/SFTP login refused);
     - site codes: `LOGIN_REQUIRED`, `GEO_BLOCKED`, `VIDEO_UNAVAILABLE`, `FORMAT_UNAVAILABLE`;
     - after the download: `POSTPROCESS_FAILED` (audio extraction or tagging failed; the downloaded file stays and is
-      listed), `AUDIO_FAILED` (`dx audio`);
+      listed), `EXEC_FAILED` (an `--exec` command failed), `AUDIO_FAILED` (`dx audio`);
     - call codes: `USAGE`, `TIMEOUT`.
 - **stderr:** with `--progress N` (default 5, 0 = off), one JSON progress line every N seconds.
 - **Exit codes:** 0 done, 1 failed, 2 bad usage, 3 timed out.
@@ -178,8 +206,9 @@ Both tools produced identical files.
 
 ## Not done yet
 
-- **Video re-encoding and other post-processors:** `--recode-video`, `--embed-subs`, `--embed-chapters`, SponsorBlock
-  and `--exec` aren't there. Tags aren't written into Matroska/WebM files.
+- **Video re-encoding:** `--recode-video` and `--sponsorblock-remove` with `--force-keyframes-at-cuts` would need
+  H.264/VP9/AV1 decoders and encoders; Rust has no mature pure-Rust H.264 or VP9 ones, so dx only stream-copies video
+  (`--remux-video`) and cuts at keyframes. `--convert-subs`, `--split-chapters` and `--embed-info-json` aren't there.
 - **Decoding limits:** AC-3/E-AC-3 and HE-AAC can be copied (`best`) but not converted, since symphonia has no
   decoder for them. Multichannel sources are folded to stereo for MP3, AAC and Opus.
 - **Sites:** only the ones above, plus the players they embed. yt-dlp has well over a thousand extractors; dx

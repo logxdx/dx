@@ -177,6 +177,21 @@ pub fn run(mut v: Value) -> Value {
             "removed": removed.iter().map(|(a, b)| json!([a, b])).collect::<Vec<_>>(),
         });
     }
+    // Then the container (`--remux-video`), before anything is written into it.
+    let mut file = file;
+    if let Some(m) = plan["remux"].as_str() {
+        match audio::remux_file(&file, m) {
+            Ok(Some(out)) => {
+                v["files"] = json!([out.to_string_lossy()]);
+                v["name"] = json!(out.file_name().map(|n| n.to_string_lossy().into_owned()));
+                v["bytes"] = json!(std::fs::metadata(&out).map(|m| m.len()).ok());
+                v["remuxed"] = json!(true);
+                file = out;
+            }
+            Ok(None) => {}
+            Err(e) => warnings.push(json!(format!("--remux-video: {e}"))),
+        }
+    }
     let duration = plan["duration"].as_f64().unwrap_or(0.0);
     let chapters = chapters(spans(&plan["chapters"]), spans(&plan["sponsor"]["mark"]), &removed, duration);
     let subs = subs(&plan["subs"], &removed);
