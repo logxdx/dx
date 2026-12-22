@@ -136,7 +136,12 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
     }
     let mut formats = Vec::new();
     for f in formats_from(&options) {
-        formats.extend(variants(http, f).await);
+        // `default` and `m3u8` can be two signatures of one master: the same variants twice.
+        for v in variants(http, f).await {
+            if !formats.iter().any(|x: &Format| x.format_id == v.format_id) {
+                formats.push(v);
+            }
+        }
     }
     if formats.is_empty() {
         return Err(ExtractError::unavailable("Rutube returned no streams (paid, private or removed)"));
