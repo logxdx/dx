@@ -1382,7 +1382,7 @@ mod tests {
             state: State::Verifying,
             mux_needed: true,
             size: Some(100),
-            stream: Some(StreamRec {
+            stream: Some(StreamRec { segment_query: None,
                 kind: crate::http_dl::stream::StreamKind::Hls,
                 variant_id: "v1".into(),
                 audio_id: None,
@@ -1890,7 +1890,7 @@ mod tests {
             folder: folder.to_string_lossy().into_owned(),
             state,
             from_read: true,
-            stream: Some(StreamRec {
+            stream: Some(StreamRec { segment_query: None,
                 kind: crate::http_dl::stream::StreamKind::Parts,
                 variant_id: "v1".into(),
                 audio_id: None,

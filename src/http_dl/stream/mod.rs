@@ -178,6 +178,10 @@ pub struct StreamSpec {
     pub variant_id: String,
     #[serde(default, alias = "audioId")]
     pub audio_id: Option<String>,
+    /// A query string added to every playlist, segment and key link of the stream (a site that signs each request,
+    /// as yt-dlp's `extra_param_to_segment_url`).
+    #[serde(default, alias = "segmentQuery")]
+    pub segment_query: Option<String>,
 }
 
 /// One file of `options.parts`: its link and, when the site states it exactly, its size in bytes.
@@ -211,6 +215,8 @@ pub struct StreamRec {
     /// Segments fetched at once for this stream (the Video stream chunks setting when it was added).
     #[serde(default = "default_chunks")]
     pub chunks: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segment_query: Option<String>,
 }
 
 fn default_chunks() -> u32 {
@@ -219,7 +225,12 @@ fn default_chunks() -> u32 {
 
 impl StreamRec {
     pub fn spec(&self) -> StreamSpec {
-        StreamSpec { kind: self.kind, variant_id: self.variant_id.clone(), audio_id: self.audio_id.clone() }
+        StreamSpec {
+            kind: self.kind,
+            variant_id: self.variant_id.clone(),
+            audio_id: self.audio_id.clone(),
+            segment_query: self.segment_query.clone(),
+        }
     }
 }
 
@@ -482,6 +493,36 @@ pub async fn probe(ctx: &fetch::ReqCtx, url: &str) -> Result<plan::StreamProbe, 
 
 /// Reads the playlists again for the variant (and audio track) the download was added with.
 pub async fn resolve(ctx: &fetch::ReqCtx, url: &str, spec: &StreamSpec) -> Result<Resolved, ResolveFail> {
+    let mut r = resolve_plain(ctx, url, spec).await?;
+    if let Some(q) = spec.segment_query.as_deref().filter(|q| !q.is_empty()) {
+        for t in &mut r.tracks {
+            for item in &mut t.items {
+                item.url = with_query(&item.url, q);
+                if let Some(k) = &mut item.key {
+                    k.uri = with_query(&k.uri, q);
+                }
+            }
+        }
+    }
+    Ok(r)
+}
+
+/// `url` with `q` added to its query (before any `#fragment`).
+pub fn with_query(url: &str, q: &str) -> String {
+    let q = q.trim_start_matches(['?', '&']);
+    if q.is_empty() || url.starts_with("data:") {
+        return url.to_string();
+    }
+    let (base, frag) = match url.find('#') {
+        Some(i) => (&url[..i], &url[i..]),
+        None => (url, ""),
+    };
+    let sep = if base.contains('?') { if base.ends_with(['?', '&']) { "" } else { "&" } } else { "?" };
+    format!("{base}{sep}{q}{frag}")
+}
+
+async fn resolve_plain(ctx: &fetch::ReqCtx, url: &str, spec: &StreamSpec) -> Result<Resolved, ResolveFail> {
+    let q = spec.segment_query.as_deref().unwrap_or("");
     let (text, final_url) = fetch::fetch_text(ctx, url).await?;
     let found = detect(&text)?;
     let want = match found {
@@ -495,12 +536,12 @@ pub async fn resolve(ctx: &fetch::ReqCtx, url: &str, spec: &StreamSpec) -> Resul
         Detected::Hls => match hls::parse(&text, &final_url)? {
             hls::Doc::Master(m) => {
                 let sel = plan::select_hls(&m, spec)?;
-                let video = fetch_media(ctx, &sel.video_uri).await?;
+                let video = fetch_media(ctx, &with_query(&sel.video_uri, q)).await?;
                 let mut tracks = Vec::new();
                 let mut est = plan::est_bytes(sel.bandwidth, video.duration_sec);
                 match &sel.audio_uri {
                     Some(a) => {
-                        let audio = fetch_media(ctx, a).await?;
+                        let audio = fetch_media(ctx, &with_query(a, q)).await?;
                         tracks.push(track_of(TrackRole::Video, &video));
                         tracks.push(track_of(TrackRole::Audio, &audio));
                         // The variant's bandwidth already counts its audio group.
@@ -547,6 +588,17 @@ pub async fn resolve(ctx: &fetch::ReqCtx, url: &str, spec: &StreamSpec) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_segment_query_joins_any_link() {
+        assert_eq!(with_query("https://a.test/s.ts", "sig=1&e=2"), "https://a.test/s.ts?sig=1&e=2");
+        assert_eq!(with_query("https://a.test/s.ts?x=1", "?sig=1"), "https://a.test/s.ts?x=1&sig=1");
+        assert_eq!(with_query("https://a.test/s.ts?", "sig=1"), "https://a.test/s.ts?sig=1");
+        assert_eq!(with_query("https://a.test/s.ts#t", "sig=1"), "https://a.test/s.ts?sig=1#t");
+        assert_eq!(with_query("https://a.test/s.ts", ""), "https://a.test/s.ts");
+        let s: StreamSpec = serde_json::from_str(r#"{"kind":"hls","variant_id":"v","segment_query":"a=b"}"#).unwrap();
+        assert_eq!(s.segment_query.as_deref(), Some("a=b"));
+    }
 
     #[test]
     fn an_old_stream_record_with_no_chunk_count_reads_six() {

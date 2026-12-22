@@ -415,7 +415,7 @@ pub fn job_for(http: &Http, o: &Opts, media: &Media, pick: &Pick, folder: PathBu
         Pick::One(i) => {
             let f = &media.formats[*i];
             let stream = f.variant_id.as_ref().map(|v| {
-                json!({"kind": if f.protocol == Protocol::Dash { "dash" } else { "hls" }, "variant_id": v, "audio_id": f.audio_id})
+                json!({"kind": if f.protocol == Protocol::Dash { "dash" } else { "hls" }, "variant_id": v, "audio_id": f.audio_id, "segment_query": f.segment_query})
             });
             (f.url.clone(), headers_for(http, o, media, f), stream, None)
         }

@@ -32,6 +32,9 @@ pub enum Protocol {
 /// One downloadable rendition of a media item.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Format {
+    /// Added to every playlist, segment and key link of an HLS/DASH format (a site that signs each request).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segment_query: Option<String>,
     pub format_id: String,
     pub url: String,
     pub ext: String,
