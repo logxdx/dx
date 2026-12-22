@@ -6,6 +6,8 @@
 
 pub mod applepodcasts;
 pub mod archive_org;
+pub mod ard;
+pub mod arte;
 pub mod audioboom;
 pub mod audius;
 pub mod bandcamp;
@@ -80,6 +82,7 @@ pub mod vk;
 pub mod wetransfer;
 pub mod wistia;
 pub mod youtube;
+pub mod zdf;
 
 use super::{Extracted, Http, Result};
 
@@ -92,6 +95,7 @@ pub const NAMES: &[&str] = &[
     "9gag", "pinterest", "tumblr", "mastodon", "threads", "linkedin", "giphy", "tenor", "flickr", "medaltv", "patreon",
     "substack", "googledrive", "dropbox", "onedrive", "mediafire", "pixeldrain", "catbox", "wetransfer", "mega",
     "rutube", "vk", "odnoklassniki", "dzen.ru", "naver", "soop", "vidio",
+    "ardmediathek", "zdf", "arte",
     // Podcasts and audio.
     "rss", "apple:podcasts", "audius", "audius:playlist", "audius:album", "audius:artist", "hearthis.at",
     "hearthis.at:artist", "audioboom", "audioboom:channel", "iheartradio", "iheartradio:podcast", "tunein:station",
@@ -117,7 +121,7 @@ pub fn claims(url: &str) -> bool {
         soundcloud, bandcamp, archive_org, bilibili, bilibili_intl, imgur, telegram, jwplayer, brightcove, wistia, kaltura, vidyard,
         loom, kick, odysee, mixcloud, coub, ted, niconico, bitchute, ninegag, pinterest, tumblr, peertube, threads,
         linkedin, giphy, tenor, flickr, medaltv, patreon, substack, googledrive, dropbox, onedrive, mediafire,
-        pixeldrain, catbox, wetransfer, mega, rutube, vk, okru, dzen, naver, soop, vidio
+        pixeldrain, catbox, wetransfer, mega, rutube, vk, okru, dzen, naver, soop, vidio, ard, zdf, arte
     ) || audio_claims(url)
 }
 
@@ -135,7 +139,7 @@ pub async fn extract_once(http: &Http, url: &str) -> Result<Extracted> {
         facebook, soundcloud, bandcamp, archive_org, bilibili, bilibili_intl, imgur, telegram, jwplayer, brightcove, wistia, kaltura,
         vidyard, loom, kick, odysee, mixcloud, coub, ted, niconico, bitchute, ninegag, pinterest, tumblr, threads,
         linkedin, giphy, tenor, flickr, medaltv, patreon, substack, googledrive, dropbox, onedrive, mediafire,
-        pixeldrain, catbox, wetransfer, mega, rutube, vk, okru, dzen, naver, soop, vidio
+        pixeldrain, catbox, wetransfer, mega, rutube, vk, okru, dzen, naver, soop, vidio, ard, zdf, arte
     );
     route!(
         url, http, feed, applepodcasts, audius, hearthis, audioboom, iheart, tunein, freesound, jamendo, castbox,

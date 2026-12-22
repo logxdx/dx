@@ -4,6 +4,7 @@
 //! The JSON form of [`Media`] uses yt-dlp's info-dict field names (`id`, `title`, `formats`, `format_id`, `vcodec`,
 //! `acodec`, `tbr`, `upload_date`, ...) so tools written against `yt-dlp -j` read it unchanged.
 
+pub mod hls;
 pub mod http;
 pub mod select;
 pub mod sites;

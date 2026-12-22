@@ -53,9 +53,19 @@ pub fn expand_streams(engine: &Arc<MaglevEngine>, http: &Http, o: &Opts, media: 
         if media.duration.is_none() {
             media.duration = p["duration_sec"].as_f64().filter(|d| *d > 0.0);
         }
-        let best_audio = p["audio_tracks"]
-            .as_array()
-            .and_then(|a| a.iter().max_by_key(|t| t["bandwidth"].as_u64().unwrap_or(0)))
+        // The track in the format's language when the extractor named one, else the best; on a tie the first
+        // listed (a playlist lists its default track first).
+        let tracks = p["audio_tracks"].as_array().cloned().unwrap_or_default();
+        let lang2 = |l: &str| l.chars().take(2).collect::<String>().to_ascii_lowercase();
+        let in_lang: Vec<&Value> = match f.language.as_deref() {
+            Some(l) => tracks.iter().filter(|t| t["lang"].as_str().is_some_and(|tl| lang2(tl) == lang2(l))).collect(),
+            None => Vec::new(),
+        };
+        let pool: Vec<&Value> = if in_lang.is_empty() { tracks.iter().collect() } else { in_lang };
+        let best_audio = pool
+            .into_iter()
+            .rev()
+            .max_by_key(|t| t["bandwidth"].as_u64().unwrap_or(0))
             .and_then(|t| t["id"].as_str().map(str::to_string));
         let prefix = if f.protocol == Protocol::M3u8 { "hls" } else { "dash" };
         let kind = p["kind"].as_str().unwrap_or(prefix).to_string();
@@ -105,6 +115,7 @@ pub fn expand_streams(engine: &Arc<MaglevEngine>, http: &Http, o: &Opts, media: 
                 variant_id: Some(id),
                 audio_id: if audio == "separate" { best_audio.clone() } else { None },
                 http_headers: f.http_headers.clone(),
+                language: f.language.clone(),
                 format_note: Some(kind.clone()),
                 ..Default::default()
             });
