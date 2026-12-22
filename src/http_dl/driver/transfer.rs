@@ -472,7 +472,7 @@ impl Downloads {
                         // Pre-allocate once for a fresh file.
                         let alloc = tokio::task::block_in_place(|| {
                             if file.metadata().map(|m| m.len()).unwrap_or(0) != sz && offset == 0 {
-                                file.set_len(sz)
+                                super::allocate(&file, sz, false)
                             } else {
                                 Ok(())
                             }
@@ -734,7 +734,7 @@ impl Downloads {
                 if !fits(Some(t), 0, free_space(&folder)) {
                     return Err(Event::Enospc);
                 }
-                file.set_len(t).map_err(|e| io_event(&e, 0))?;
+                super::allocate(&file, t, false).map_err(|e| io_event(&e, 0))?;
             }
         }
         if can_resume(resumable, validator.as_deref(), total) {

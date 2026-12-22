@@ -56,6 +56,9 @@ pub struct NativeConfig {
     pub listen_port: u16,
     pub enable_upnp: bool,
     pub enable_dht: bool,
+    /// The DHT's UDP port (aria2's `--dht-listen-port`). 0 = the one saved with the DHT state, else random.
+    #[serde(deserialize_with = "lenient_u16")]
+    pub dht_listen_port: u16,
     /// Applied: librqbit's local service discovery is switched off when false (needs a restart).
     pub enable_lsd: bool,
     /// Stored only. librqbit has no switch for peer exchange.
@@ -291,6 +294,7 @@ impl Default for NativeConfig {
             listen_port: 0,
             enable_upnp: true,
             enable_dht: true,
+            dht_listen_port: 0,
             enable_lsd: true,
             enable_pex: true,
             encryption: Encryption::Prefer,

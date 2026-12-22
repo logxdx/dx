@@ -646,7 +646,7 @@ fn build_options(cfg: &NativeConfig, session_dir: &Path, network_off: bool, ipv6
     let dht = if cfg.enable_dht && !network_off {
         Some(DhtSessionConfig {
             bootstrap_addrs: None,
-            port: None,
+            port: (cfg.dht_listen_port != 0).then_some(cfg.dht_listen_port),
             // librqbit's default DHT file location needs a home directory, which Android lacks.
             persistence: Some(DhtPersistenceConfig {
                 dump_interval: None,

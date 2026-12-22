@@ -37,6 +37,21 @@ pub struct Cookie {
     pub expires: Option<i64>,
 }
 
+/// yt-dlp's `--sleep-requests`: milliseconds to wait before each extraction request (0 = none).
+static REQUEST_PAUSE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Sets the pause before each page or API request the extractors make (`--sleep-requests SECS`).
+pub fn set_request_pause(d: Duration) {
+    REQUEST_PAUSE_MS.store(d.as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+async fn request_pause() {
+    let ms = REQUEST_PAUSE_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if ms > 0 {
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+    }
+}
+
 pub struct Http {
     client: reqwest::Client,
     /// The same client without redirects followed, for reading share links hop by hop.
@@ -203,6 +218,7 @@ impl Http {
     }
 
     async fn send(&self, rb: reqwest::RequestBuilder, url: &str) -> Result<reqwest::Response> {
+        request_pause().await;
         let r = rb.send().await.map_err(|e| ExtractError::new("NETWORK", format!("{url}: {}", short_err(&e))))?;
         let status = r.status();
         if !status.is_success() {
@@ -272,6 +288,7 @@ impl Http {
 
     /// GET JSON whatever the status, for APIs that explain a refusal in a JSON body. Returns (status, body).
     pub async fn get_json_status(&self, url: &str, headers: &[(&str, &str)]) -> Result<(u16, Value)> {
+        request_pause().await;
         let r = self
             .client
             .get(url)

@@ -947,6 +947,79 @@ fn connect_timeout() -> Duration {
     Duration::from_millis(CONNECT_TIMEOUT_MS.load(std::sync::atomic::Ordering::Relaxed))
 }
 
+/// aria2's `-k/--min-split-size`, for every download in this process: a file is split only when it holds at least
+/// two parts of this size, and no part starts smaller. 0 keeps the engine's own rule (8 MiB files, 1 MiB parts).
+pub fn set_min_split_size(bytes: u64) {
+    segments::MIN_SPLIT_OVERRIDE.store(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// How a part file is given its length before the bytes come (aria2's `--file-allocation`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileAllocation {
+    /// The file grows as bytes are written (a split download still sets its length: its parts write at offsets).
+    None,
+    /// The length is set (sparse on most file systems): the engine's default.
+    Trunc,
+    /// The blocks are reserved on the disk (`posix_fallocate`, which writes zeros where the file system can't).
+    Falloc,
+}
+
+static FILE_ALLOCATION: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
+
+/// aria2's `--file-allocation` for every download in this process: `none`, `trunc` (default), `falloc`, or
+/// `prealloc` (the same as `falloc` here: both reserve the blocks before the download).
+pub fn set_file_allocation(mode: FileAllocation) {
+    let v = match mode {
+        FileAllocation::None => 0,
+        FileAllocation::Trunc => 1,
+        FileAllocation::Falloc => 2,
+    };
+    FILE_ALLOCATION.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn file_allocation() -> FileAllocation {
+    match FILE_ALLOCATION.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => FileAllocation::None,
+        2 => FileAllocation::Falloc,
+        _ => FileAllocation::Trunc,
+    }
+}
+
+/// Gives a fresh part file its length `total` as `--file-allocation` says. `split` is a download over several
+/// connections, which writes at offsets and so always has its length set.
+fn allocate(file: &File, total: u64, split: bool) -> io::Result<()> {
+    allocate_as(file, total, split, file_allocation())
+}
+
+fn allocate_as(file: &File, total: u64, split: bool, mode: FileAllocation) -> io::Result<()> {
+    if mode == FileAllocation::None && !split {
+        return Ok(());
+    }
+    if file.metadata().map(|m| m.len()).unwrap_or(0) != total {
+        file.set_len(total)?;
+    }
+    if mode == FileAllocation::Falloc && total > 0 {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            // SAFETY: the descriptor is open for writing for as long as `file` lives.
+            let r = unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, total as libc::off_t) };
+            if r != 0 && r != libc::EOPNOTSUPP && r != libc::EINVAL {
+                return Err(io::Error::from_raw_os_error(r));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// aria2's `--allow-overwrite`/`--auto-file-renaming=false` and yt-dlp's `--force-overwrites`/`--no-overwrites`
+/// need the caller to decide about every file already at a download's name: set, a finished file there always waits
+/// for an answer (`existing` on the download, `resolve_existing_download`) instead of the download taking a free name
+/// on its own when the file differs.
+pub fn set_hold_every_existing(on: bool) {
+    existing_run::HOLD_EVERY.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The address that answered a quick connect race, per host, and when (kept a few minutes).
 fn reachable_memo() -> &'static parking_lot::Mutex<std::collections::HashMap<String, (std::time::Instant, IpAddr)>> {
     static M: std::sync::OnceLock<parking_lot::Mutex<std::collections::HashMap<String, (std::time::Instant, IpAddr)>>> =
@@ -2058,6 +2131,44 @@ async fn probe_any(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod allocation_tests {
+    use super::*;
+
+    #[test]
+    fn file_allocation_modes() {
+        let dir = std::env::temp_dir().join(format!("dx-alloc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = |n: &str| std::fs::OpenOptions::new().create(true).truncate(true).read(true).write(true).open(dir.join(n)).unwrap();
+        const SIZE: u64 = 4 << 20;
+        // none: a single-connection file grows as it is written; a split one still gets its length.
+        let f = open("none");
+        allocate_as(&f, SIZE, false, FileAllocation::None).unwrap();
+        assert_eq!(f.metadata().unwrap().len(), 0);
+        allocate_as(&f, SIZE, true, FileAllocation::None).unwrap();
+        assert_eq!(f.metadata().unwrap().len(), SIZE);
+        // trunc: the length, no blocks (sparse where the file system can).
+        let f = open("trunc");
+        allocate_as(&f, SIZE, false, FileAllocation::Trunc).unwrap();
+        assert_eq!(f.metadata().unwrap().len(), SIZE);
+        // falloc: the length and the blocks.
+        let f = open("falloc");
+        allocate_as(&f, SIZE, false, FileAllocation::Falloc).unwrap();
+        assert_eq!(f.metadata().unwrap().len(), SIZE);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let (t, fa) = (open_meta(&dir.join("trunc")), open_meta(&dir.join("falloc")));
+            assert!(fa.blocks() * 512 >= SIZE || fa.blocks() > t.blocks(), "falloc reserves the blocks");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn open_meta(p: &std::path::Path) -> std::fs::Metadata {
+        std::fs::metadata(p).unwrap()
+    }
+}
 
 #[cfg(test)]
 mod split_sidecar_tests;

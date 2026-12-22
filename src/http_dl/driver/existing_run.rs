@@ -10,6 +10,21 @@ use crate::http_dl::existing::{
     self, may_adopt, mp4_facts, sample_slices, video_matches, Existing, Kind, TrackFact, TrackUnit,
 };
 
+/// `set_hold_every_existing`: every finished file at the wanted name waits for an answer, unchecked.
+pub(super) static HOLD_EVERY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn hold_every(size: u64, own: bool) -> Option<Existing> {
+    HOLD_EVERY.load(std::sync::atomic::Ordering::Relaxed).then_some(Existing {
+        kind: Kind::Finished,
+        own,
+        checked: false,
+        size: Some(size),
+        height: None,
+        duration_secs: None,
+        tracks: Vec::new(),
+    })
+}
+
 /// What the first probe found next to the name the download wants.
 pub(super) enum Inspect {
     /// Nothing usable: pick a free name as before.
@@ -115,6 +130,9 @@ impl Downloads {
         }
         let size = meta.len();
         let own = File::open(&fin).is_ok();
+        if let Some(e) = hold_every(size, own) {
+            return Inspect::Hold(e);
+        }
         // Another downloader's shorter file of this name (one that writes in place): offered as a part to continue,
         // taken over through the folder the user allows (`take_over_part`). Only with a server that answers ranges and
         // names its file, so the copy can be compared with the link and the rest asked for with If-Range.
@@ -191,6 +209,9 @@ impl Downloads {
         let Ok(meta) = std::fs::metadata(&fin) else { return fresh };
         if !meta.is_file() {
             return fresh;
+        }
+        if let Some(e) = hold_every(meta.len(), File::open(&fin).is_ok()) {
+            return (Inspect::Hold(e), 0);
         }
         let mut found = Existing { kind: Kind::Finished, own: false, checked: false, size: Some(meta.len()), height: None, duration_secs: None, tracks: Vec::new() };
         if let Ok(mut f) = File::open(&fin) {

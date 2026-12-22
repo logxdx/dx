@@ -75,15 +75,35 @@ pub(super) struct SplitFacts<'a> {
     pub split_off: bool,
 }
 
+/// `--min-split-size` (aria2's `-k`), when set: 0 keeps `MIN_SPLIT_BYTES` and `MIN_PART_BYTES`.
+pub(super) static MIN_SPLIT_OVERRIDE: AtomicU64 = AtomicU64::new(0);
+
+/// (smallest file split, smallest part): the engine's own, or aria2's rule for `-k SIZE` (a file under 2 × SIZE
+/// isn't split, and no part is smaller than SIZE).
+fn split_sizes() -> (u64, u64) {
+    split_sizes_for(MIN_SPLIT_OVERRIDE.load(Ordering::Relaxed))
+}
+
+fn split_sizes_for(k: u64) -> (u64, u64) {
+    match k {
+        0 => (MIN_SPLIT_BYTES, MIN_PART_BYTES),
+        k => (k.saturating_mul(2), k),
+    }
+}
+
 /// How many connections to use, or `None` for one.
 pub(super) fn split_count(f: &SplitFacts) -> Option<u32> {
+    split_count_with(f, split_sizes())
+}
+
+fn split_count_with(f: &SplitFacts, (min_split, min_part): (u64, u64)) -> Option<u32> {
     let size = f.size?;
-    if f.requested < 2 || f.split_off || !f.probe_ok || !f.resumable || size < MIN_SPLIT_BYTES {
+    if f.requested < 2 || f.split_off || !f.probe_ok || !f.resumable || size < min_split {
         return None;
     }
     // Only a validator we can put in `If-Range` proves that every segment is the same file.
     f.validator.filter(|v| !v.trim().is_empty())?;
-    let by_size = u32::try_from(size / MIN_PART_BYTES).unwrap_or(u32::MAX);
+    let by_size = u32::try_from(size / min_part).unwrap_or(u32::MAX);
     Some(f.requested.min(MAX_PARTS).min(by_size).max(2))
 }
 
@@ -591,7 +611,7 @@ impl Downloads {
             conns = conns.min(requested.max(1));
         }
         if boost_client.is_some() && fresh {
-            let by_size = usize::try_from(total / MIN_PART_BYTES).unwrap_or(usize::MAX);
+            let by_size = usize::try_from(total / split_sizes().1).unwrap_or(usize::MAX);
             let planned = (conns * 2).min(MAX_PARTS as usize).min(by_size).max(conns);
             segs = plan_split(total, planned as u32);
         }
@@ -1317,6 +1337,7 @@ fn open_parts_file(folder: &Path, name: &str, total: u64, held: u64, fresh: bool
     }
     if fresh {
         file.set_len(0).map_err(|e| io_event(&e, 0))?;
+        super::allocate(&file, total, true).map_err(|e| io_event(&e, 0))?;
     }
     if file.metadata().map(|m| m.len()).unwrap_or(0) != total {
         file.set_len(total).map_err(|e| io_event(&e, 0))?;
@@ -1369,6 +1390,21 @@ mod tests {
 
     fn facts<'a>(v: Option<&'a str>) -> SplitFacts<'a> {
         SplitFacts { requested: 4, size: Some(MIN_SPLIT_BYTES), validator: v, resumable: true, probe_ok: true, split_off: false }
+    }
+
+    #[test]
+    fn min_split_size_follows_aria2() {
+        const M: u64 = 1024 * 1024;
+        let f = |size: u64| SplitFacts { requested: 16, size: Some(size), validator: Some("\"e\""), resumable: true, probe_ok: true, split_off: false };
+        // `-k 20M`: a file under 40 MiB isn't split; above, no part is under 20 MiB.
+        let k = split_sizes_for(20 * M);
+        assert_eq!(k, (40 * M, 20 * M));
+        assert_eq!(split_count_with(&f(39 * M), k), None);
+        assert_eq!(split_count_with(&f(40 * M), k), Some(2));
+        assert_eq!(split_count_with(&f(100 * M), k), Some(5));
+        assert_eq!(split_count_with(&f(10_000 * M), k), Some(16));
+        // Unset: the engine's own sizes.
+        assert_eq!(split_sizes_for(0), (MIN_SPLIT_BYTES, MIN_PART_BYTES));
     }
 
     #[test]
