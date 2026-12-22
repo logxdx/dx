@@ -173,7 +173,9 @@ fn parse_input(path: &Path, want: &[u8; 4]) -> Res<Input> {
         }
     }
 
-    // Fragments: each moof and everything up to the next moof (its mdat, maybe prft/emsg) is one chunk.
+    // Fragments: each moof and what follows it up to the next moof (its mdat, maybe emsg) is one chunk. Segment
+    // boxes (styp, sidx, ssix, prft) between fragments are left out: their times and track ids are the input's, and
+    // a sidx naming the wrong track misleads players about the joined file's duration.
     let moofs: Vec<&TopBox> = tops.iter().filter(|b| &b.typ == b"moof").collect();
     if moofs.is_empty() {
         return Err("not a fragmented MP4".into());
@@ -181,10 +183,13 @@ fn parse_input(path: &Path, want: &[u8; 4]) -> Res<Input> {
     let file_len = file.metadata().map_err(|e| e.to_string())?.len();
     let mut chunks = Vec::with_capacity(moofs.len());
     for (k, m) in moofs.iter().enumerate() {
-        let end = moofs.get(k + 1).map(|n| n.start).unwrap_or_else(|| {
-            // The last chunk stops before any trailing index box (mfra) the input may have.
-            tops.iter().filter(|b| b.start > m.start && &b.typ == b"mfra").map(|b| b.start).next().unwrap_or(file_len)
-        });
+        let next = moofs.get(k + 1).map(|n| n.start).unwrap_or(file_len);
+        let end = tops
+            .iter()
+            .filter(|b| b.start > m.start && b.start < next && matches!(&b.typ, b"mfra" | b"styp" | b"sidx" | b"ssix" | b"prft"))
+            .map(|b| b.start)
+            .next()
+            .unwrap_or(next);
         let buf = read_at(&mut file, m.start, m.size)?;
         let (dt, dur) = fragment_time(&buf, default_dur)?;
         chunks.push((m.start, end - m.start, dt, dur));
@@ -256,7 +261,9 @@ fn fragment_time(moof: &[u8], trex_default: u32) -> Res<(u64, u64)> {
 }
 
 /// Rewrites a moof for its new place: track id, sequence number, and any absolute base data offset.
-fn patch_moof(moof: &mut [u8], new_id: u32, seq: u32, old_pos: u64, new_pos: u64) -> Res<()> {
+/// Renumbers a fragment for the joined file: track id, sequence number, base data offset (moved from `old_pos` to
+/// `new_pos`) and decode time (`shift` earlier, so the joined file starts near zero).
+fn patch_moof(moof: &mut [u8], new_id: u32, seq: u32, old_pos: u64, new_pos: u64, shift: u64) -> Res<()> {
     let top = boxes_in(moof, 0, moof.len())?;
     let m = *top.first().ok_or("empty moof")?;
     for b in boxes_in(moof, m.body().start, m.body().end)? {
@@ -270,6 +277,16 @@ fn patch_moof(moof: &mut [u8], new_id: u32, seq: u32, old_pos: u64, new_pos: u64
                     if flags & 0x1 != 0 {
                         let old = be64(moof, body + 8);
                         put64(moof, body + 8, new_pos + old.saturating_sub(old_pos));
+                    }
+                }
+                if let Some(tfdt) = child(moof, &b, b"tfdt").filter(|_| shift > 0) {
+                    let body = tfdt.body().start;
+                    if moof[body] == 1 {
+                        let t = be64(moof, body + 4);
+                        put64(moof, body + 4, t.saturating_sub(shift));
+                    } else {
+                        let t = be32(moof, body + 4) as u64;
+                        put32(moof, body + 4, t.saturating_sub(shift) as u32);
                     }
                 }
             }
@@ -307,10 +324,19 @@ pub fn join(video: &Path, audio: &Path, out: &Path) -> Res<()> {
     let mb = boxes_in(&mvhd, 0, mvhd.len())?[0];
     let ver = mvhd[mb.body().start];
     let mv_ts = be32(&mvhd, mb.body().start + if ver == 1 { 20 } else { 12 }).max(1) as u64;
-    let secs = |i: &Input| {
-        i.chunks.last().map(|c| (c.2 + c.3) as f64 / i.timescale as f64).unwrap_or(0.0)
+    // Streams cut from a long-running encoder (HLS/DASH from broadcasters) start at decode times hours in; both
+    // tracks move back by the same span of seconds so the file starts near zero, still in sync.
+    let first = |i: &Input| i.chunks.first().map(|c| c.2 as f64 / i.timescale as f64).unwrap_or(0.0);
+    let base = first(&v).min(first(&a));
+    let shift_of = |i: &Input| {
+        let f = i.chunks.first().map(|c| c.2).unwrap_or(0);
+        ((base * i.timescale as f64).floor() as u64).min(f)
     };
-    let total = (secs(&v).max(secs(&a)) * mv_ts as f64).round() as u64;
+    let (v_shift, a_shift) = (shift_of(&v), shift_of(&a));
+    let secs = |i: &Input, shift: u64| {
+        i.chunks.last().map(|c| (c.2 + c.3).saturating_sub(shift) as f64 / i.timescale as f64).unwrap_or(0.0)
+    };
+    let total = (secs(&v, v_shift).max(secs(&a, a_shift)) * mv_ts as f64).round() as u64;
     if ver == 1 {
         put64(&mut mvhd, mb.body().start + 24, total);
     } else {
@@ -383,7 +409,7 @@ pub fn join(video: &Path, audio: &Path, out: &Path) -> Res<()> {
             (Some(_), None) => true,
             _ => false,
         };
-        let (inp, k, id) = if take_video { (&mut v, &mut iv, 1u32) } else { (&mut a, &mut ia, 2u32) };
+        let (inp, k, id, shift) = if take_video { (&mut v, &mut iv, 1u32, v_shift) } else { (&mut a, &mut ia, 2u32, a_shift) };
         let (start, len, dt, _) = inp.chunks[*k];
         *k += 1;
         // The moof first (patched), then the rest of the chunk copied as is.
@@ -396,9 +422,9 @@ pub fn join(video: &Path, audio: &Path, out: &Path) -> Res<()> {
             moof_size = be64(&hdr, 8);
         }
         let mut moof = read_at(&mut inp.file, start, moof_size)?;
-        patch_moof(&mut moof, id, seq, start, pos)?;
+        patch_moof(&mut moof, id, seq, start, pos, shift)?;
         seq += 1;
-        index.push((id, dt, pos));
+        index.push((id, dt.saturating_sub(shift), pos));
         wr(&mut w, &moof)?;
         let rest = len - moof_size;
         let mut r = BufReader::with_capacity(1 << 20, (&mut inp.file).take(rest));
