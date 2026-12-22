@@ -392,6 +392,21 @@ async fn via_graphql(http: &Http, id: &str) -> Result<Value> {
     legacy["_screen_name"] = json!(jstr(user, &["core", "screen_name"]).or_else(|| jstr(user, &["legacy", "screen_name"])));
     legacy["_name"] = json!(jstr(user, &["core", "name"]).or_else(|| jstr(user, &["legacy", "name"])));
     legacy["_views"] = json!(jstr(&r, &["views", "count"]));
+    // The card (a broadcast, a Space, an outside player, a unified card's videos), with its binding values as a map.
+    let card = &r["card"]["legacy"];
+    if card.is_object() {
+        let mut values = serde_json::Map::new();
+        for b in card["binding_values"].as_array().into_iter().flatten() {
+            if let Some(k) = jstr(b, &["key"]) {
+                values.insert(k, b["value"].clone());
+            }
+        }
+        legacy["_card"] = json!({"name": card["name"], "url": card["url"], "binding_values": values});
+    }
+    // A quoted post's videos count as this post's, as in yt-dlp.
+    let quoted = &r["quoted_status_result"]["result"];
+    let quoted = if quoted["tweet"].is_object() { &quoted["tweet"] } else { quoted };
+    legacy["_quoted_media"] = quoted["legacy"]["extended_entities"]["media"].clone();
     Ok(legacy)
 }
 
@@ -425,7 +440,8 @@ async fn via_syndication(http: &Http, id: &str) -> Result<Value> {
     Ok(json!({
         "full_text": d["text"], "created_at": d["created_at"], "favorite_count": d["favorite_count"],
         "extended_entities": {"media": d["mediaDetails"]},
-        "_screen_name": d["user"]["screen_name"], "_name": d["user"]["name"],
+        "_screen_name": d["user"]["screen_name"], "_name": d["user"]["name"], "_card": d["card"],
+        "_quoted_media": d["quoted_tweet"]["mediaDetails"],
     }))
 }
 
@@ -480,13 +496,54 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
         Err(e) if e.code == "LOGIN_REQUIRED" => return Err(e),
         Err(e) => via_syndication(http, &id).await.map_err(|_| e)?,
     };
+    let card = &post["_card"];
+    let card_name = jstr(card, &["name"]).map(|n| n.rsplit(':').next().unwrap_or("").to_string()).unwrap_or_default();
+    let binding = |k: &str| -> Option<String> {
+        let o = &card["binding_values"][k];
+        let t = jstr(o, &["type"])?.to_ascii_lowercase();
+        jstr(o, &[&format!("{t}_value")])
+    };
+    let unified: Value = if card_name == "unified_card" { binding("unified_card").and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null) } else { Value::Null };
+    let unified_media: Vec<Value> = unified["media_entities"].as_object().map(|m| m.values().cloned().collect()).unwrap_or_default();
     let videos: Vec<&Value> = post["extended_entities"]["media"]
         .as_array()
         .into_iter()
         .flatten()
+        .chain(post["_quoted_media"].as_array().into_iter().flatten())
+        .chain(unified_media.iter())
         .filter(|m| matches!(jstr(m, &["type"]).as_deref(), Some("video" | "animated_gif")))
         .collect();
     if videos.is_empty() {
+        // A card that is the post's media.
+        let url = match card_name.as_str() {
+            "player" => binding("player_url"),
+            "broadcast" => binding("broadcast_url"),
+            "audiospace" => binding("id").map(|i| format!("https://x.com/i/spaces/{i}")),
+            "summary" => binding("card_url"),
+            _ => None,
+        };
+        if let Some(u) = url.filter(|u| u.starts_with("http")) {
+            return Ok(Extracted::Url { url: u });
+        }
+        let vmap = if card_name == "amplify" { binding("amplify_url_vmap") } else { binding("player_stream_url") };
+        if let Some(v) = vmap.filter(|u| u.starts_with("http") && !card_name.is_empty() && card_name != "unified_card") {
+            let (_, xml) = http.get_text(&v, &[]).await?;
+            let formats = vmap_formats(&xml);
+            if !formats.is_empty() {
+                let text = jstr(&post, &["full_text"]).unwrap_or_default();
+                return Ok(Extracted::Video(Media {
+                    id: id.clone(),
+                    title: title_from_text(&text, 80).unwrap_or_else(|| format!("post {id}")),
+                    extractor: "twitter".into(),
+                    webpage_url: format!("https://x.com/i/web/status/{id}"),
+                    uploader: jstr(&post, &["_name"]),
+                    uploader_id: jstr(&post, &["_screen_name"]),
+                    duration: binding("content_duration_seconds").and_then(|d| d.parse().ok()),
+                    formats,
+                    ..Default::default()
+                }));
+            }
+        }
         return Err(ExtractError::unavailable("this post has no video"));
     }
     let screen = jstr(&post, &["_screen_name"]).unwrap_or_else(|| "i".into());

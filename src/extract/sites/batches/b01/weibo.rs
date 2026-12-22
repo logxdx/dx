@@ -140,6 +140,10 @@ fn formats_of(media: &Value) -> Vec<Format> {
     for p in media["playback_list"].as_array().into_iter().flatten() {
         let pi = &p["play_info"];
         let Some(u) = jstr(pi, &["url"]).filter(|u| u.starts_with("http")) else { continue };
+        // The list also holds the seek-preview sprite sheet (`scrubber_*`, an image).
+        if jstr(pi, &["mime"]).is_some_and(|m| m.starts_with("image")) || jstr(pi, &["label"]).is_some_and(|l| l.starts_with("scrubber")) {
+            continue;
+        }
         let ext = jstr(pi, &["mime"]).and_then(|m| crate::extract::util::mime_ext(&m).map(str::to_string)).unwrap_or_else(|| "mp4".into());
         let mut f = Format::http(&jstr(pi, &["label"]).unwrap_or_else(|| format!("v{}", out.len())), &u, &ext);
         f.format_note = jstr(pi, &["quality_desc"]);
@@ -353,6 +357,8 @@ mod tests {
             "quality_desc": "高清 720P", "mime": "video/mp4", "width": 1280, "height": 720, "bitrate": 0}}]});
         let f = formats_of(&media);
         assert_eq!((f[0].format_id.as_str(), f[0].height, f[0].tbr), ("mp4_720p", Some(720), None));
+        let sprite = json!({"playback_list": [{"play_info": {"url": "https://wx1.sinaimg.cn/large/a.jpg", "label": "scrubber_hd", "mime": "image/jpeg"}}]});
+        assert!(formats_of(&sprite).is_empty());
         let old = json!({"stream_url": "https://f/a.mp4?label=mp4_ld&template=640x360.25.0", "h5_url": "https://f/a.mp4?label=mp4_ld&template=640x360.25.0"});
         let f = formats_of(&old);
         assert_eq!((f.len(), f[0].height), (1, Some(360)));

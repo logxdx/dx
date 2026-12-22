@@ -246,6 +246,11 @@ async fn embed(http: &Http, url: &str, id: &str) -> Result<Extracted> {
     if let Some(c) = re.captures(&html) {
         return Ok(Extracted::Url { url: html_unescape(&c[1]) });
     }
+    // The embed player now links through a redirect domain (`rdrfw.com/videos/<slug>-<id>?utm_...`).
+    let any = Regex::new(&format!(r##"href="https?://[^"/]+/videos/([^"/?#]*-{id})[?"#]"##)).unwrap();
+    if let Some(c) = any.captures(&html) {
+        return Ok(Extracted::Url { url: format!("https://xhamster.com/videos/{}", &c[1]) });
+    }
     static VARS: OnceLock<Regex> = OnceLock::new();
     let vars = VARS.get_or_init(|| Regex::new(r"(?s)vars\s*:\s*(\{.+?\})\s*,\s*\n").unwrap());
     let v: Value = vars.captures(&html).and_then(|c| serde_json::from_str(&c[1]).ok()).unwrap_or(Value::Null);

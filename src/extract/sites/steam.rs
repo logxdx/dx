@@ -72,7 +72,8 @@ fn file_youtube_id(html: &str) -> Option<String> {
 async fn extract_community(http: &Http, url: &str, c: Community) -> Result<Extracted> {
     match c {
         Community::File(id) => {
-            let (_, html) = http.get_text(&format!("https://steamcommunity.com/sharedfiles/filedetails/?id={id}"), &[]).await?;
+            let page = format!("https://steamcommunity.com/sharedfiles/filedetails/?id={id}");
+            let (_, html) = http.get_text(&page, &[]).await?;
             let yt = file_youtube_id(&html).ok_or_else(|| ExtractError::unavailable("Steam: this community file has no video"))?;
             Ok(Extracted::Url { url: format!("https://www.youtube.com/watch?v={yt}") })
         }

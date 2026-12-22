@@ -212,12 +212,13 @@ fn play_formats(info: &Value) -> Vec<Format> {
     let mut out = Vec::new();
     for s in info.pointer("/data/0/playerUrls").and_then(Value::as_array).into_iter().flatten() {
         let (Some(u), Some(t)) = (jstr(s, &["url"]).filter(|u| u.starts_with("http")), jstr(s, &["type"]).filter(|t| !t.is_empty())) else { continue };
-        if matches!(t.as_str(), "hls" | "live_hls" | "live_playback_hls") || u.contains(".m3u8") {
+        if t.contains("hls") || u.contains(".m3u8") {
             out.push(Format::hls(&t, &u));
-        } else if t == "dash" {
-            out.push(Format::dash(&t, &u));
         } else if matches!(t.as_str(), "live_dash" | "live_playback_dash") {
             continue;
+        } else if t.contains("dash") || t == "dash_sep" {
+            // `dash`, `ondemand_dash`: manifests.
+            out.push(Format::dash(&t, &u));
         } else {
             let mut f = Format::http(&t, &u, "mp4");
             if let Some((_, w, h)) = RES.iter().find(|(k, _, _)| *k == t) {
