@@ -11,6 +11,7 @@ pub mod arte;
 pub mod audioboom;
 pub mod audius;
 pub mod bandcamp;
+pub mod bbc;
 pub mod bilibili;
 pub mod bilibili_intl;
 pub mod bitchute;
@@ -20,7 +21,9 @@ pub mod buzzsprout;
 pub mod castbox;
 pub mod catbox;
 pub mod cbc;
+pub mod cnn;
 pub mod coub;
+pub mod cspan;
 pub mod dailymotion;
 pub mod dropbox;
 pub mod drtv;
@@ -51,6 +54,7 @@ pub mod mega;
 pub mod mediafire;
 pub mod mixcloud;
 pub mod naver;
+pub mod nhk;
 pub mod niconico;
 pub mod ninegag;
 pub mod nrk;
@@ -107,6 +111,7 @@ pub const NAMES: &[&str] = &[
     "ardmediathek", "zdf", "arte",
     "francetv", "raiplay", "rai", "rtve", "svtplay", "nrk", "drtv",
     "yle_areena", "cbc", "pbs",
+    "cspan", "nhkworld", "cnn", "bbc",
     // Podcasts and audio.
     "rss", "apple:podcasts", "audius", "audius:playlist", "audius:album", "audius:artist", "hearthis.at",
     "hearthis.at:artist", "audioboom", "audioboom:channel", "iheartradio", "iheartradio:podcast", "tunein:station",
@@ -132,7 +137,7 @@ pub fn claims(url: &str) -> bool {
         soundcloud, bandcamp, archive_org, bilibili, bilibili_intl, imgur, telegram, jwplayer, brightcove, wistia, kaltura, vidyard,
         loom, kick, odysee, mixcloud, coub, ted, niconico, bitchute, ninegag, pinterest, tumblr, peertube, threads,
         linkedin, giphy, tenor, flickr, medaltv, patreon, substack, googledrive, dropbox, onedrive, mediafire,
-        pixeldrain, catbox, wetransfer, mega, rutube, vk, okru, dzen, naver, soop, vidio, ard, zdf, arte, francetv, rai, rtve, svt, nrk, drtv, yle, cbc, pbs
+        pixeldrain, catbox, wetransfer, mega, rutube, vk, okru, dzen, naver, soop, vidio, ard, zdf, arte, francetv, rai, rtve, svt, nrk, drtv, yle, cbc, pbs, cspan, nhk, cnn, bbc
     ) || audio_claims(url)
 }
 
@@ -150,7 +155,7 @@ pub async fn extract_once(http: &Http, url: &str) -> Result<Extracted> {
         facebook, soundcloud, bandcamp, archive_org, bilibili, bilibili_intl, imgur, telegram, jwplayer, brightcove, wistia, kaltura,
         vidyard, loom, kick, odysee, mixcloud, coub, ted, niconico, bitchute, ninegag, pinterest, tumblr, threads,
         linkedin, giphy, tenor, flickr, medaltv, patreon, substack, googledrive, dropbox, onedrive, mediafire,
-        pixeldrain, catbox, wetransfer, mega, rutube, vk, okru, dzen, naver, soop, vidio, ard, zdf, arte, francetv, rai, rtve, svt, nrk, drtv, yle, cbc, pbs
+        pixeldrain, catbox, wetransfer, mega, rutube, vk, okru, dzen, naver, soop, vidio, ard, zdf, arte, francetv, rai, rtve, svt, nrk, drtv, yle, cbc, pbs, cspan, nhk, cnn, bbc
     );
     route!(
         url, http, feed, applepodcasts, audius, hearthis, audioboom, iheart, tunein, freesound, jamendo, castbox,
