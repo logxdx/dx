@@ -237,6 +237,10 @@ fn run(o: Opts) -> Outcome {
             let engine = serde_json::from_str::<Value>(&v).unwrap_or(Value::String(v));
             Outcome::ok(json!({ "version": env!("CARGO_PKG_VERSION"), "engine": engine }))
         }
+        // `dx extractors URL...`: whether a dedicated extractor (not the generic page scan) claims each link.
+        "extractors" if !o.inputs.is_empty() => Outcome::ok(json!({
+            "claims": o.inputs.iter().map(|i| (i.link.clone(), json!(extract::sites::claims(&i.link)))).collect::<serde_json::Map<String, Value>>()
+        })),
         "extractors" => Outcome::ok(json!({ "extractors": extract::sites::NAMES })),
         "audio" => {
             let file = PathBuf::from(&o.inputs[0].link);

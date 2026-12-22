@@ -539,7 +539,11 @@ pub fn parse_args(args: &[String]) -> Result<Opts, String> {
     o.cmd = match first {
         "" | "-h" | "--help" | "help" => return Err(String::new()),
         "version" | "--version" | "-V" => return Ok(Opts { cmd: "version".into(), ..Default::default() }),
-        "extractors" | "--list-extractors" => return Ok(Opts { cmd: "extractors".into(), ..Default::default() }),
+        "extractors" | "--list-extractors" => {
+            // `dx extractors URL...` asks which links a dedicated extractor claims.
+            let inputs = args.iter().skip(1).map(|s| Input { link: s.clone(), ..Default::default() }).collect();
+            return Ok(Opts { cmd: "extractors".into(), inputs, ..Default::default() });
+        }
         "get" | "info" | "serve" | "mux" | "audio" => {
             let c = first.to_string();
             it.next();
