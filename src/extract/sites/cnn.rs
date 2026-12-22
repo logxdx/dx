@@ -14,8 +14,76 @@ pub fn matches(url: &str) -> bool {
     let h = host(url);
     let Ok(u) = url::Url::parse(url) else { return false };
     let path = u.path();
+    if h == "cnnindonesia.com" {
+        return indonesia_id(path).is_some();
+    }
     matches!(h.as_str(), "cnn.com" | "edition.cnn.com" | "money.cnn.com" | "cnnespanol.cnn.com")
         && (path.contains("/video/") || path.starts_with("/videos/") || is_dated(path))
+}
+
+/// The video id of a CNN Indonesia link: `/<section>/<yyyymmdd>NNNNNN-NN-<id>/<slug>` or `/embed/video/<id>`.
+fn indonesia_id(path: &str) -> Option<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"^/(?:[\w-]+/\d{8}\d+-\d+-(\d+)/[\w-]+|embed/video/(\d+))/?$").unwrap());
+    let c = re.captures(path)?;
+    Some(c.get(1).or_else(|| c.get(2))?.as_str().to_string())
+}
+
+/// CNN Indonesia: the article's JSON-LD `VideoObject` (its `contentUrl` is the HLS master), else the player in the
+/// embed page it names (`videoUrl : '...m3u8'`).
+async fn extract_indonesia(http: &Http, url: &str) -> Result<Extracted> {
+    use crate::extract::util::{json_ld, meta};
+    let path = url::Url::parse(url).map(|u| u.path().to_string()).unwrap_or_default();
+    let id = indonesia_id(&path).ok_or_else(|| ExtractError::unsupported(url))?;
+    let (page_url, html) = http.get_text(url, &[]).await?;
+    let lds = json_ld(&html);
+    let article = lds.iter().find(|v| jstr(v, &["@type"]).as_deref() == Some("NewsArticle")).cloned().unwrap_or(Value::Null);
+    let video = lds
+        .iter()
+        .flat_map(|v| [Some(v), v.get("video")])
+        .flatten()
+        .find(|v| jstr(v, &["@type"]).as_deref() == Some("VideoObject"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let mut stream = jstr(&video, &["contentUrl"]).filter(|u| u.contains(".m3u8"));
+    if stream.is_none() {
+        let embed_html = match jstr(&video, &["embedUrl"]) {
+            Some(e) if e != page_url => http.get_text(&e, &[]).await.map(|r| r.1).unwrap_or_default(),
+            _ => html.clone(),
+        };
+        stream = indonesia_player_url(&embed_html);
+    }
+    let stream = stream.ok_or_else(|| ExtractError::unavailable("CNN Indonesia: no video on this page"))?;
+    let ts = jstr(&video, &["uploadDate"]).or_else(|| jstr(&article, &["datePublished"])).and_then(|d| unix_from_iso(&d));
+    let thumb = jstr(&video, &["thumbnailUrl"]).or_else(|| meta(&html, &["og:image"]));
+    let tags: Vec<String> = jstr(&video, &["keywords"])
+        .or_else(|| meta(&html, &["keywords"]))
+        .map(|k| k.split(',').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect())
+        .unwrap_or_default();
+    Ok(Extracted::Video(Media {
+        id: id.clone(),
+        title: jstr(&video, &["name"]).or_else(|| meta(&html, &["og:title"])).map(|t| html_unescape(&t)).unwrap_or(id.clone()),
+        extractor: "CNNIndonesia".into(),
+        webpage_url: page_url,
+        description: jstr(&video, &["description"]).or_else(|| meta(&html, &["og:description", "description"])).map(|t| html_unescape(&t)),
+        duration: jstr(&video, &["duration"]).and_then(|d| parse_duration(&d)),
+        uploader: jstr(&article, &["author", "name"]),
+        timestamp: ts,
+        // The link carries the date the story was filed, as yt-dlp reports it.
+        upload_date: path.split('/').nth(2).and_then(|s| s.get(..8)).filter(|d| d.bytes().all(|b| b.is_ascii_digit())).map(str::to_string).or(ts.map(date_from_unix)),
+        thumbnails: thumb.iter().map(|u| Thumbnail { url: u.clone(), width: None, height: None }).collect(),
+        thumbnail: thumb,
+        tags,
+        formats: vec![Format::hls("hls", &stream)],
+        ..Default::default()
+    }))
+}
+
+/// The HLS link in a CNN Indonesia player page (`videoUrl : 'https://...m3u8'`).
+fn indonesia_player_url(html: &str) -> Option<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r#"videoUrl\s*:\s*['"](https?://[^'"]+\.m3u8[^'"]*)['"]"#).unwrap());
+    re.captures(html).map(|c| c[1].to_string())
 }
 
 /// An article path, `/2026/12/17/...` (articles often carry a player).
@@ -105,6 +173,9 @@ async fn media_for(http: &Http, p: &BTreeMap<String, String>, app_id: Option<&st
 }
 
 pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
+    if host(url) == "cnnindonesia.com" {
+        return extract_indonesia(http, url).await;
+    }
     let (page_url, html) = http.get_text(url, &[]).await?;
     let app_id = json_after(&html, "window.env").and_then(|e| jstr(&e, &["TOP_AUTH_SERVICE_APP_ID"]));
     let ps = players(&html);
@@ -158,5 +229,15 @@ mod tests {
         let p = players(h);
         assert_eq!(p.len(), 1);
         assert_eq!(p[0]["data-headline"], "A & B");
+    }
+
+    #[test]
+    fn indonesia() {
+        assert!(matches("https://www.cnnindonesia.com/ekonomi/20220909212635-89-845885/alasan-harga-bbm-di-indonesia-masih-disubsidi"));
+        assert!(matches("https://www.cnnindonesia.com/embed/video/845885"));
+        assert!(!matches("https://www.cnnindonesia.com/ekonomi"));
+        assert_eq!(indonesia_id("/internasional/20220911104341-139-846189/video-momen").as_deref(), Some("846189"));
+        let h = "imageUrl : 'x',\n videoUrl    : 'https://vod.cnnindonesia.com/mc/a.smil/playlist.m3u8',";
+        assert_eq!(indonesia_player_url(h).as_deref(), Some("https://vod.cnnindonesia.com/mc/a.smil/playlist.m3u8"));
     }
 }
