@@ -44,8 +44,31 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
     if html.contains("captcha-delivery.com") || (html.len() < 4000 && html.contains("var dd={")) {
         return Err(ExtractError::blocked("inc.com"));
     }
-    let (partner, entry) = kaltura_ids(&html).ok_or_else(|| ExtractError::unavailable("Inc.: no video on this page"))?;
-    Ok(Extracted::Url { url: kaltura::canonical(&partner, &entry) })
+    if let Some((partner, entry)) = kaltura_ids(&html) {
+        return Ok(Extracted::Url { url: kaltura::canonical(&partner, &entry) });
+    }
+    // Newer pages: a player dx knows, named in an iframe or the page's VideoObject.
+    if let Some(u) = other_player(&html) {
+        return Ok(Extracted::Url { url: u });
+    }
+    let title = crate::extract::util::html_title(&html).unwrap_or_default();
+    Err(ExtractError::unavailable(format!("Inc.: no video on this page ({title})")))
+}
+
+/// A JW Player, Brightcove, YouTube or Kaltura link on the page, or a VideoObject's `embedUrl`/`contentUrl`.
+fn other_player(html: &str) -> Option<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r#"(https?:)?//(?:cdn\.jwplayer\.com/(?:v2/media|players|previews)/[\w-]+|players\.brightcove\.net/\d+/[^"'\s]+videoId=\d+|www\.youtube(?:-nocookie)?\.com/embed/[\w-]{11}|[\w.]*kaltura\.com/[^"'\s]+entry_id[=/][\w]+)"#).unwrap()
+    });
+    if let Some(m) = re.find(html) {
+        let u = crate::extract::util::html_unescape(m.as_str());
+        return Some(if u.starts_with("//") { format!("https:{u}") } else { u });
+    }
+    crate::extract::util::json_ld(html)
+        .iter()
+        .filter(|v| crate::extract::util::jstr(v, &["@type"]).as_deref() == Some("VideoObject"))
+        .find_map(|v| crate::extract::util::jstr(v, &["embedUrl"]).or_else(|| crate::extract::util::jstr(v, &["contentUrl"])))
 }
 
 #[cfg(test)]
@@ -64,5 +87,10 @@ mod tests {
             Some(("1234".into(), "1_wqig47aq".into()))
         );
         assert!(kaltura::matches(&kaltura::canonical("1034971", "1_kqs38cgm")));
+        assert_eq!(other_player(r#"<iframe src="//cdn.jwplayer.com/players/zH4jZaR5-abc.html">"#).as_deref(), Some("https://cdn.jwplayer.com/players/zH4jZaR5-abc"));
+        assert_eq!(
+            other_player(r#"<script type="application/ld+json">{"@type":"VideoObject","contentUrl":"https://v/a.mp4"}</script>"#).as_deref(),
+            Some("https://v/a.mp4")
+        );
     }
 }

@@ -194,7 +194,7 @@ async fn player(http: &Http, url: &str, id: &str) -> Result<Extracted> {
 /// read from the element's start onwards.
 fn embed_media(html: &str, id: &str, url: &str) -> Option<Media> {
     static DIV: OnceLock<Regex> = OnceLock::new();
-    let div = DIV.get_or_init(|| Regex::new(r"<div\b[^>]*?\bdata-video-id\s*=").unwrap());
+    let div = DIV.get_or_init(|| Regex::new(r"<[a-z]+\b[^>]*?\bdata-video-id\s*=").unwrap());
     let start = div.find(html)?.start();
     let tag: String = html[start..].chars().take(200_000).collect();
     if let Some(v) = attr(&tag, "data-settings").and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
@@ -349,7 +349,7 @@ mod tests {
         let m = player_json(&j, "112203", "u").unwrap();
         assert_eq!(m.id, "e9be7ea899a9bbfc0674accc22a36cc8");
         assert_eq!(m.formats[0].height, Some(360));
-        let page = r#"<div class="v" data-video-id="112203" data-json='{&quot;title&quot;: &quot;A &gt; B&quot;, &quot;mediaFiles&quot;: {&quot;360&quot;: &quot;https://a/640/e9be7ea899a9bbfc0674accc22a36cc8-500000-1-w.mp4&quot;}}'></div>"#;
+        let page = r#"<figure class="v" data-video-id="112203" data-json='{&quot;title&quot;: &quot;A &gt; B&quot;, &quot;mediaFiles&quot;: {&quot;360&quot;: &quot;https://a/640/e9be7ea899a9bbfc0674accc22a36cc8-500000-1-w.mp4&quot;}}'></div>"#;
         assert_eq!(embed_media(page, "112203", "u").unwrap().title, "A > B");
         let grid = r#"<section class="x content-feed-grid"><a class="a" href="/videos/one-video">1</a><a href="/videos/one-video">1</a><a href="/videos/2013/06/05/two">2</a></section>"#;
         assert_eq!(grid_links("https://www.ign.com/videos", grid), vec!["https://www.ign.com/videos/one-video", "https://www.ign.com/videos/2013/06/05/two"]);
