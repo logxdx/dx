@@ -7,7 +7,8 @@ JSON-RPC. Made for scripts and AI agents: every call prints exactly one JSON obj
 ```bash
 dx 'https://www.youtube.com/watch?v=jNQXAC9IVRw'          # best video + audio, joined in Rust (no ffmpeg)
 dx -f 'bv[height<=720]+ba/b' -o '%(title)s.%(ext)s' URL   # yt-dlp format selector and output template
-dx -x 'https://soundcloud.com/...'                         # audio only
+dx -x 'https://soundcloud.com/...'                         # audio only, as it comes (m4a/opus/mp3)
+dx -x --audio-format mp3 --embed-metadata --embed-thumbnail URL  # converted, tagged, with cover art
 dx -F URL      dx -j URL      dx --print '%(title)s' URL   # formats, info JSON, templates
 dx https://example.org/big.iso -s 16 --checksum sha-256=…  # 16 connections, verified
 dx -i links.txt --jobs 4                                   # aria2 input file
@@ -22,8 +23,8 @@ dx serve --rpc-secret s3cret                               # aria2 RPC on :6800 
 
 ## Install
 
-Needs Rust (stable) and a C compiler. Nothing else at run time; `ffmpeg` on `PATH` is used only as a fallback for
-codecs the Rust muxer doesn't rewrap (see below).
+Needs Rust (stable) and a C compiler (for aws-lc, the TLS crypto). Nothing else at run time: joining, rewrapping,
+audio conversion and tagging are all done in Rust, and dx never looks for ffmpeg.
 
 ```bash
 git clone https://github.com/logxdx/dx && cd dx
@@ -71,13 +72,27 @@ in its scripts, and its oEmbed document. `dx extractors` lists them. Reddit and 
 - **Extras:** `--write-info-json`, `--write-subs`, `--write-auto-subs`, `--sub-langs`, `--write-thumbnail`,
   `--write-description`, `--no-overwrites`.
 - **Network:** `--cookies`, `--proxy` (http/https/socks5), `-U`, `--referer`, `--header`, `--limit-rate`.
-- **Muxing in Rust, no ffmpeg:**
-  - fragmented MP4 video + audio → MP4;
-  - WebM/Matroska video + audio → WebM/MKV;
-  - MPEG-TS (H.264 + AAC) → MP4.
-
-  The TS rewrap decodes bit-identically to the source. A 30-minute 720p HLS stream downloads and rewraps with no
-  ffmpeg on the machine. `dx mux` runs these on their own.
+- **Muxing in Rust, no ffmpeg:** a general stream-copy remuxer. It reads MP4 (progressive or fragmented, edit
+  lists), Matroska/WebM (any lacing, CodecDelay, DiscardPadding) and MPEG-TS (H.264, HEVC, AAC, MP3, AC-3, E-AC-3).
+  It writes MP4, MKV or WebM, picking the container the codecs allow, as yt-dlp does (a VP9 + AAC pair becomes MKV).
+  Priming and padding carry over, so every output decodes frame-for-frame like its sources. This was checked on 11
+  codec and container pairs, including H.264 with B-frames, HEVC, AV1, VP8/VP9, AAC, Opus, Vorbis, FLAC, MP3 and
+  (E-)AC-3. A 30-minute 720p HLS stream downloads and rewraps with no ffmpeg on the machine. `dx mux` runs the muxer
+  on its own.
+- **Audio extraction and conversion, in Rust:** `-x` takes the audio out after the download (`-k` keeps the
+  download). `--audio-format` takes yt-dlp's values: `best` (the default) copies the stream into its own file
+  (`.m4a`, `.opus`, `.ogg`, `.mp3`, `.flac`), and `mp3`, `aac`/`m4a`, `opus`, `vorbis`, `flac`, `alac` or `wav`
+  convert, as do rules like `webm>opus/mp3`. A source already in the wanted codec is copied, not re-encoded.
+  - Decoding is done by symphonia and rusty-opus.
+  - Encoding: MP3 (sori-mp3, with a gapless LAME/Info tag), AAC (ferrite-aac), Opus (rusty-opus), Vorbis
+    (vorbis-enc), FLAC (flacenc), ALAC (alac-encoder).
+  - `--audio-quality` works as in yt-dlp: 0–10 VBR (default 5) or a bit rate like `128K`.
+  - The source's priming and padding are cut, and the encoder's are signalled (edit list, Opus pre-skip and end
+    granule, LAME tag). Every conversion is the source's length to the sample, with no time shift.
+  - `dx audio FILE` converts a file on its own.
+- **Metadata:** `--embed-metadata` writes the title, artist, date, description and link into MP4/M4A (also a
+  fragmented MP4, rewritten plain first), MP3 (ID3v2.4), Ogg Opus/Vorbis and FLAC files. `--embed-thumbnail` adds
+  the thumbnail as cover art (JPEG or PNG).
 
 ## As an aria2c replacement
 
@@ -126,13 +141,15 @@ Both tools produced identical files.
 
 - **stdout:** one JSON object.
   - Success: `{"ok":true,"kind","id","name","folder","files":[absolute paths],"bytes","secs",…}`. Site downloads add
-    yt-dlp's info fields (`title`, `uploader`, `duration`, `format_id`, …); SFTP adds `host_key` (`known` or `new`)
-    and `host_key_fingerprint`.
+    yt-dlp's info fields (`title`, `uploader`, `duration`, `format_id`, …), and with `-x` an `audio` object
+    (`codec`, `converted`); SFTP adds `host_key` (`known` or `new`) and `host_key_fingerprint`.
   - Several links: `{"ok","count","failed","results":[…]}`.
   - Failure: `{"ok":false,"code","message"}`. `code` is one of:
     - engine and transfer codes: `HTTP_STATUS`, `NETWORK`, `NOT_FOUND`, `NEEDS_LINK`, `CHECKSUM_MISMATCH`,
       `FTP_FAILED`, `SFTP_FAILED`, `TLS_CERTIFICATE`, `HOST_KEY_MISMATCH`, `LOGIN_REQUIRED` (FTP/SFTP login refused);
     - site codes: `LOGIN_REQUIRED`, `GEO_BLOCKED`, `VIDEO_UNAVAILABLE`, `FORMAT_UNAVAILABLE`;
+    - after the download: `POSTPROCESS_FAILED` (audio extraction or tagging failed; the downloaded file stays and is
+      listed), `AUDIO_FAILED` (`dx audio`);
     - call codes: `USAGE`, `TIMEOUT`.
 - **stderr:** with `--progress N` (default 5, 0 = off), one JSON progress line every N seconds.
 - **Exit codes:** 0 done, 1 failed, 2 bad usage, 3 timed out.
@@ -149,13 +166,13 @@ Both tools produced identical files.
 
 ## Not done yet
 
-- **Re-encoding:** audio conversion (`--audio-format mp3`) and the rest of yt-dlp's post-processors that re-encode.
-  `-x` keeps the original audio stream.
+- **Video re-encoding and other post-processors:** `--recode-video`, `--embed-subs`, `--embed-chapters`, SponsorBlock
+  and `--exec` aren't there. Tags aren't written into Matroska/WebM files.
+- **Decoding limits:** AC-3/E-AC-3 and HE-AAC can be copied (`best`) but not converted, since symphonia has no
+  decoder for them. Multichannel sources are folded to stereo for MP3, AAC and Opus.
 - **Sites:** only the ones above, plus the players they embed. yt-dlp has well over a thousand extractors; dx
   covers the popular sites and player platforms plus a generic page scan. Not done: Rumble and Newgrounds (bot
   checks), Audiomack (signed API), and anything that needs a login form or a JavaScript challenge.
-- **Rewrapping other codecs:** HEVC, AC-3 or MP3 inside MPEG-TS still go through ffmpeg when it's installed, and
-  otherwise stay a `.ts` file.
 - **FTP and SFTP extras:** `--limit-rate` doesn't apply to them, `dx info` doesn't read them, and `dx serve` can't
   pause them (remove and add again: they resume). SFTP keys with a passphrase work only through `ssh-agent`.
 
@@ -165,7 +182,9 @@ dx's download engine comes from [Maglev](https://github.com/Kaos599/Maglev), the
 ([@Kaos599](https://github.com/Kaos599)) and contributors, taken out of the app without its Android and JNI parts. The
 command line, the extractors (`src/extract/`), the muxers (`src/mux/`), FTP/FTPS (`src/ftp.rs`), SFTP (`src/sftp.rs`,
 on [russh](https://github.com/warp-tech/russh)) and the RPC server with its WebSocket were written for dx, with
-yt-dlp's and aria2's behaviour as the reference.
+yt-dlp's and aria2's behaviour as the reference. Audio goes through
+[symphonia](https://github.com/pdeljanov/Symphonia), rusty-opus, sori-mp3, ferrite-aac, vorbis-enc, flacenc and
+alac-encoder, all pure Rust.
 
 - Maglev: GPL-3.0
 - [librqbit](https://github.com/ikatson/rqbit): Apache-2.0, vendored with Maglev's patches in `vendor/` (see `vendor/librqbit/MAGLEV_PATCH.md`)

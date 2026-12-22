@@ -242,6 +242,7 @@ fn codec_id(c: Codec) -> &'static str {
         Codec::Flac => "A_FLAC",
         Codec::Ac3 => "A_AC3",
         Codec::Eac3 => "A_EAC3",
+        Codec::Alac => "A_ALAC",
     }
 }
 
@@ -255,7 +256,7 @@ fn track_entry(n: u64, t: &TrackInfo) -> Res<Vec<u8>> {
     }
     b.extend(el(0x86, codec_id(t.codec).as_bytes()));
     let private = match t.codec {
-        Codec::H264 | Codec::Hevc | Codec::Av1 | Codec::Aac | Codec::Vorbis => t.config.clone(),
+        Codec::H264 | Codec::Hevc | Codec::Av1 | Codec::Aac | Codec::Vorbis | Codec::Alac => t.config.clone(),
         Codec::Opus => media::dops_to_opus_head(&t.config)?,
         Codec::Flac => [&b"fLaC"[..], &t.config].concat(),
         _ => Vec::new(),

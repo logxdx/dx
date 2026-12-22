@@ -40,10 +40,9 @@ libc = "0.2"
 roxmltree = "=0.21.2"
 aes = "=0.8.4"
 cbc = { version = "=0.1.2", features = ["alloc"] }
-# The engine still carries Maglev's ad-block filter, MP3 encoder and file take-over modules; dx doesn't call them yet.
+# The engine still carries Maglev's ad-block filter and file take-over modules; dx doesn't call them yet.
 adblock = { version = "=0.13.6", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling", "css-validation"] }
 arc-swap = "1"
-mp3lame-sys = "=0.2.0"
 sha1w = { package = "librqbit-sha1-wrapper", version = "=9.1.0", default-features = false }
 # FTPS: the rustls that reqwest already brings (aws-lc-rs provider), checked against the bundled Mozilla roots.
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
@@ -52,6 +51,15 @@ webpki-roots = "1"
 # SFTP: pure-Rust SSH on the same aws-lc-rs crypto, no OpenSSL.
 russh = "0.66"
 russh-sftp = "4"
+# Audio conversion (`-x --audio-format`), all pure Rust: symphonia decodes, the encoders below write MP3, AAC, Opus,
+# Vorbis, FLAC and ALAC.
+symphonia = { version = "0.6.1", default-features = false, features = ["aac", "mp3", "mp1", "mp2", "flac", "vorbis", "alac", "pcm"] }
+rusty-opus = "1.2.1"
+sori-mp3-enc = "0.3.0"
+ferrite-aac = "2.0.2"
+vorbis-enc = "0.1.2"
+flacenc = "0.5.1"
+alac-encoder = "0.3.0"
 
 [dev-dependencies]
 librqbit-dualstack-sockets = "0.7"

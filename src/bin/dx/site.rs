@@ -399,6 +399,64 @@ pub fn job_for(http: &Http, o: &Opts, media: &Media, pick: &Pick, folder: PathBu
     JobSpec::Link { url, folder, name: Some(name), headers, stream, parts, mirrors: Vec::new(), checksum: o.checksum.clone(), kind }
 }
 
+/// Bytes of the best JPEG or PNG thumbnail (cover art wants one of those; YouTube's maxres may be missing).
+fn fetch_cover(rt: &tokio::runtime::Runtime, http: &Http, media: &Media) -> Option<Vec<u8>> {
+    let mut urls: Vec<String> = media
+        .thumbnails
+        .iter()
+        .rev()
+        .map(|t| t.url.clone())
+        .filter(|u| !matches!(dx_core::extract::util::url_ext(u).as_deref(), Some("webp")))
+        .collect();
+    urls.extend(media.thumbnail.clone());
+    for url in urls.into_iter().take(4) {
+        let got = rt.block_on(async {
+            let mut req = http.client().get(&url);
+            for (k, v) in &media.http_headers {
+                req = req.header(k.as_str(), v.as_str());
+            }
+            let resp = req.header("User-Agent", http.user_agent.as_str()).send().await.ok()?.error_for_status().ok()?;
+            resp.bytes().await.ok().map(|b| b.to_vec())
+        });
+        if let Some(b) = got.filter(|b| b.starts_with(&[0xFF, 0xD8, 0xFF]) || b.starts_with(b"\x89PNG")) {
+            return Some(b);
+        }
+    }
+    None
+}
+
+/// What runs after the download (`post::run`): the audio taken out, tags, cover art. None when nothing does.
+pub fn post_plan(rt: &tokio::runtime::Runtime, http: &Http, o: &Opts, media: &Media, folder: &Path, stem: &str) -> Option<Value> {
+    if !(o.extract_audio || o.embed_metadata || o.embed_thumbnail) {
+        return None;
+    }
+    let mut plan = json!({"keep": o.keep_video});
+    if o.extract_audio {
+        plan["audio"] = json!({"format": o.audio_format.as_deref().unwrap_or("best"), "quality": o.audio_quality});
+    }
+    if o.embed_metadata {
+        plan["tags"] = json!({
+            "title": media.title,
+            "artist": media.uploader.clone().or_else(|| media.channel.clone()),
+            "album": media.playlist,
+            "date": media.upload_date,
+            "description": media.description,
+            "url": media.webpage_url,
+            "track": media.playlist_index,
+        });
+    }
+    if o.embed_thumbnail {
+        if let Some(b) = fetch_cover(rt, http, media) {
+            let _ = std::fs::create_dir_all(folder);
+            let p = folder.join(format!(".{stem}.dx-cover"));
+            if std::fs::write(&p, b).is_ok() {
+                plan["cover"] = json!(p.to_string_lossy());
+            }
+        }
+    }
+    Some(plan)
+}
+
 /// What a site job's result carries besides files.
 pub fn extra_for(media: &Media, info: &Value) -> Extra {
     let mut e = Extra::new();

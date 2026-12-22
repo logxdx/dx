@@ -22,6 +22,7 @@ pub enum Codec {
     Flac,
     Ac3,
     Eac3,
+    Alac,
 }
 
 impl Codec {
@@ -52,6 +53,7 @@ impl Codec {
             Codec::Flac => "flac",
             Codec::Ac3 => "ac3",
             Codec::Eac3 => "eac3",
+            Codec::Alac => "alac",
         }
     }
 }
@@ -79,7 +81,7 @@ pub struct TrackInfo {
     pub channels: u16,
     /// The codec's configuration in its MP4 box form: avcC / hvcC / av1C, the vpcC body after version and flags,
     /// the AAC AudioSpecificConfig, the dOps body, the FLAC metadata blocks (no "fLaC"), the dac3 / dec3 body.
-    /// Vorbis: Matroska's Xiph-laced three headers. Empty when the codec has none (MP3, VP8).
+    /// ALAC: the 24-byte ALACSpecificConfig (the magic cookie). Vorbis: Matroska's Xiph-laced three headers. Empty when the codec has none (MP3, VP8).
     pub config: Vec<u8>,
     pub lang: Option<String>,
     /// Media time where the presentation starts (the edit list's media time: AAC priming, Opus pre-skip, a
@@ -884,6 +886,8 @@ pub fn sample_entry(t: &TrackInfo) -> Res<Vec<u8>> {
         }
         Codec::Ac3 => audio(b"ac-3", t.channels, t.rate, &[bx(b"dac3", &t.config)]),
         Codec::Eac3 => audio(b"ec-3", t.channels, t.rate, &[bx(b"dec3", &t.config)]),
+        // The ALACSpecificConfig in an `alac` full box inside the `alac` sample entry.
+        Codec::Alac => audio(b"alac", t.channels, t.rate, &[fullbox(b"alac", 0, 0, &t.config)]),
         Codec::Vp8 | Codec::Vorbis => return Err(format!("{} can't go in an MP4 (use .mkv or .webm)", t.codec.name())),
     })
 }

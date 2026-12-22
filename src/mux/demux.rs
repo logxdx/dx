@@ -157,7 +157,7 @@ fn sample_entry(buf: &[u8], e: Bx, t: &mut TrackInfo) -> Res<()> {
                 t.config = media::vp9_vpcc(&[], t.width, t.height);
             }
         }
-        b"mp4a" | b"Opus" | b"fLaC" | b"ac-3" | b"ec-3" | b".mp3" => {
+        b"mp4a" | b"Opus" | b"fLaC" | b"ac-3" | b"ec-3" | b".mp3" | b"alac" => {
             if b.len() < 28 {
                 return Err("short audio sample entry".into());
             }
@@ -209,6 +209,14 @@ fn sample_entry(buf: &[u8], e: Bx, t: &mut TrackInfo) -> Res<()> {
                 b"ec-3" => {
                     t.codec = Codec::Eac3;
                     t.config = find(&k, b"dec3").ok_or("E-AC-3 track without dec3")?;
+                }
+                b"alac" => {
+                    t.codec = Codec::Alac;
+                    t.config = find(&k, b"alac").map(|d| d.get(4..).unwrap_or(&[]).to_vec()).ok_or("ALAC track without its alac box")?;
+                    // The cookie's own rate (the entry's field stops at 65535 Hz).
+                    if let Some(r) = t.config.get(20..24) {
+                        t.rate = u32::from_be_bytes([r[0], r[1], r[2], r[3]]).max(1);
+                    }
                 }
                 _ => t.codec = Codec::Mp3,
             }
@@ -615,6 +623,7 @@ fn mkv_track(d: &[u8], from: usize, to: usize) -> Option<MkvTrack> {
         "A_FLAC" => Codec::Flac,
         "A_AC3" => Codec::Ac3,
         "A_EAC3" => Codec::Eac3,
+        "A_ALAC" => Codec::Alac,
         _ => return None,
     };
     if (ty == 1) != codec.is_video() {

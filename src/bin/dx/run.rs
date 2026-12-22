@@ -365,6 +365,8 @@ pub struct Runner {
     pub active: Vec<Tracked>,
     mux_started: HashSet<String>,
     mux_jobs: Vec<(String, std::thread::JoinHandle<Result<(), String>>)>,
+    /// Finished downloads whose audio extraction or tagging runs on a worker thread (`post::run`).
+    post_jobs: Vec<(String, std::thread::JoinHandle<Value>)>,
     ftp: std::collections::HashMap<String, FtpRun>,
     ftp_n: u64,
 }
@@ -381,6 +383,7 @@ impl Runner {
             active: Vec::new(),
             mux_started: HashSet::new(),
             mux_jobs: Vec::new(),
+            post_jobs: Vec::new(),
             ftp: Default::default(),
             ftp_n: 0,
         }
@@ -574,6 +577,19 @@ impl Runner {
             self.last_progress = Instant::now();
         }
         let (started, seeding) = (self.started, self.seeding);
+        // Post-processing that finished reports now.
+        let mut ready: Vec<(String, Value)> = Vec::new();
+        let mut k = 0;
+        while k < self.post_jobs.len() {
+            if self.post_jobs[k].1.is_finished() {
+                let (id, h) = self.post_jobs.swap_remove(k);
+                let v = h.join().unwrap_or_else(|_| json!({"ok": false, "code": "POSTPROCESS_FAILED", "message": "post-processing crashed", "id": id}));
+                ready.push((id, v));
+            } else {
+                k += 1;
+            }
+        }
+        let mut spawned: Vec<(String, std::thread::JoinHandle<Value>)> = Vec::new();
         let mut finished: Vec<(usize, Value)> = self.step_ftp(show);
         for (i, t) in self.active.iter_mut().enumerate() {
             if t.is_ftp() {
@@ -614,7 +630,15 @@ impl Runner {
             }
             let state = item["state"].as_str().unwrap_or("");
             match state {
-                "finished" => finished.push((i, link_done(&engine, t, &item, started))),
+                "finished" => {
+                    let v = link_done(&engine, t, &item, started);
+                    if v["ok"].as_bool() == Some(true) && v.get(crate::post::KEY).is_some() {
+                        spawned.push((t.id.clone(), std::thread::spawn(move || crate::post::run(v))));
+                        finished.push((i, Value::Null));
+                    } else {
+                        finished.push((i, v));
+                    }
+                }
                 "error" | "needs_link" => {
                     // Another mirror of the same file first, then one fresh try, then the error.
                     let JobSpec::Link { mirrors, folder, name, headers, stream, parts, .. } = &t.spec else { continue };
@@ -681,10 +705,20 @@ impl Runner {
         let mut out = Vec::with_capacity(finished.len());
         for (i, v) in finished {
             let t = self.active.remove(i);
-            out.push((t.id, v));
+            // Null: the download went on to post-processing, and reports when that ends.
+            if !v.is_null() {
+                out.push((t.id, v));
+            }
         }
         out.reverse();
+        self.post_jobs.extend(spawned);
+        out.extend(ready);
         Ok(out)
+    }
+
+    /// Whether post-processing (audio extraction, tagging) is still running for a finished download.
+    pub fn post_busy(&self) -> bool {
+        !self.post_jobs.is_empty()
     }
 
     /// Follows a download the engine already has (restored from an earlier `dx serve`).
@@ -762,7 +796,7 @@ pub fn run_all(engine: &Arc<MaglevEngine>, o: &Opts, mut next: impl FnMut() -> O
                 }
             }
         }
-        if exhausted && runner.active.is_empty() {
+        if exhausted && runner.active.is_empty() && !runner.post_busy() {
             return (results, false);
         }
         match runner.step() {

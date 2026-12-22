@@ -53,6 +53,11 @@ pub struct Opts {
     pub quality: Option<String>,
     pub extract_audio: bool,
     pub audio_format: Option<String>,
+    pub audio_quality: Option<String>,
+    /// `-k`: keep the downloaded file after the audio was taken out of it.
+    pub keep_video: bool,
+    pub embed_metadata: bool,
+    pub embed_thumbnail: bool,
     pub merge_format: Option<String>,
     pub segments: Option<u32>,
     pub stream_chunks: Option<u32>,
@@ -113,7 +118,9 @@ USAGE
   dx info  <link> [options]       What a link holds: torrent files, stream qualities, a site's formats
   dx serve [--rpc-listen-port N]  aria2-compatible JSON-RPC server, HTTP and WebSocket (aria2.addUri, ...)
   dx mux <video> <audio> <out>    Join a video and an audio file without re-encoding (mp4 or webm)
-  dx mux <in.ts> <out.mp4>        Rewrap an MPEG-TS stream (H.264 + AAC) into MP4 without re-encoding
+  dx mux <in> <out>               Rewrap without re-encoding (TS, MP4, MKV/WebM in; mp4, mkv or webm out)
+  dx audio <file> [--audio-format F] [--audio-quality Q] [--embed-metadata]
+                                  Take the audio out of a media file: copied, or converted in Rust
   dx extractors | version
 
 LINKS
@@ -135,7 +142,14 @@ WHERE
 WHAT
   -f, --format SPEC            yt-dlp format selector (default bv*+ba/b), e.g. 'bv[height<=720]+ba/b'
   --quality Q                  best | worst | 720 ... (shortcut for -f)
-  -x, --extract-audio          Best audio only, in its own container (m4a/webm/opus)
+  -x, --extract-audio          Best audio only, then the audio file: copied into its own container
+                               (m4a, opus, ogg, mp3, flac), or converted with --audio-format
+  --audio-format F             best (default) | mp3 | aac | m4a | opus | vorbis | flac | alac | wav,
+                               or rules such as webm>opus/mp3. Converted in Rust; no ffmpeg
+  --audio-quality Q            0 (best) to 10 VBR, or a bit rate such as 128K (default 5)
+  -k, --keep-video             Keep the downloaded file after -x
+  --embed-metadata             Title, artist, date, description and link into the audio/mp4 file
+  --embed-thumbnail            The thumbnail as cover art (JPEG/PNG; with -x)
   --merge-output-format EXT    mp4 | mkv | webm for joined video+audio
   --files, --select-file 0,2   Torrent files to download (indexes from `dx info`)
   -I, --playlist-items 1,3-5   --playlist-start N  --playlist-end N  --yes-playlist  --flat-playlist
@@ -217,7 +231,7 @@ pub fn parse_args(args: &[String]) -> Result<Opts, String> {
         "" | "-h" | "--help" | "help" => return Err(String::new()),
         "version" | "--version" | "-V" => return Ok(Opts { cmd: "version".into(), ..Default::default() }),
         "extractors" | "--list-extractors" => return Ok(Opts { cmd: "extractors".into(), ..Default::default() }),
-        "get" | "info" | "serve" | "mux" => {
+        "get" | "info" | "serve" | "mux" | "audio" => {
             let c = first.to_string();
             it.next();
             c
@@ -272,7 +286,22 @@ pub fn parse_args(args: &[String]) -> Result<Opts, String> {
                     o.segments = Some(num(&val(&mut it)?, &flag)?);
                 }
             }
-            "--audio-format" => o.audio_format = Some(val(&mut it)?),
+            "--audio-format" => {
+                let f = val(&mut it)?;
+                dx_core::mux::audio::check_format(&f)?;
+                o.audio_format = Some(f);
+            }
+            "--audio-quality" => {
+                let q = val(&mut it)?;
+                dx_core::mux::audio::parse_quality(&q)?;
+                o.audio_quality = Some(q);
+            }
+            "-k" | "--keep-video" => o.keep_video = true,
+            "--no-keep-video" => o.keep_video = false,
+            "--embed-metadata" | "--add-metadata" => o.embed_metadata = true,
+            "--no-embed-metadata" | "--no-add-metadata" => o.embed_metadata = false,
+            "--embed-thumbnail" => o.embed_thumbnail = true,
+            "--no-embed-thumbnail" => o.embed_thumbnail = false,
             "--merge-output-format" | "--remux-video" => o.merge_format = Some(val(&mut it)?),
             "-N" | "--concurrent-fragments" => o.stream_chunks = Some(num(&val(&mut it)?, &flag)?),
             "--header" | "--add-header" => {
@@ -347,6 +376,9 @@ pub fn parse_args(args: &[String]) -> Result<Opts, String> {
     }
     if o.cmd == "info" && o.inputs.len() > 1 {
         return Err("`dx info` takes one link".into());
+    }
+    if o.cmd == "audio" && o.inputs.len() != 1 {
+        return Err("dx audio takes one media file".into());
     }
     if o.cmd == "mux" && !(2..=3).contains(&o.inputs.len()) {
         return Err("`dx mux` takes a video file, an audio file and the output file (or one .ts file and the output)".into());

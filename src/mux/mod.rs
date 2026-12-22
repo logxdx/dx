@@ -7,10 +7,12 @@
 //! - `demux` + `remux`: the general path for everything else: any MP4 (progressive or fragmented) or Matroska/WebM
 //!   in, MP4 or Matroska/WebM out, sample by sample.
 
+pub mod audio;
 pub mod demux;
 pub mod media;
 pub mod mkv;
 pub mod mp4;
+pub mod ogg;
 pub mod remux;
 pub mod ts;
 

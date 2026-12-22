@@ -9,6 +9,7 @@
 mod args;
 mod metalink;
 mod mux;
+mod post;
 mod run;
 mod serve;
 mod site;
@@ -191,6 +192,27 @@ fn run(o: Opts) -> Outcome {
             Outcome::ok(json!({ "version": env!("CARGO_PKG_VERSION"), "engine": engine }))
         }
         "extractors" => Outcome::ok(json!({ "extractors": extract::sites::NAMES })),
+        "audio" => {
+            let file = PathBuf::from(&o.inputs[0].link);
+            let started = std::time::Instant::now();
+            let q = o.audio_quality.as_deref().map(dx_core::mux::audio::parse_quality).transpose();
+            let tags = o.embed_metadata.then(|| dx_core::mux::audio::Tags {
+                title: file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+                ..Default::default()
+            });
+            match q.and_then(|q| dx_core::mux::audio::extract(&file, o.audio_format.as_deref().unwrap_or("best"), q, tags.as_ref())) {
+                // The input stays: this command converts, it doesn't clean up.
+                Ok(x) => {
+                    Outcome::ok(json!({
+                        "files": [x.path.to_string_lossy()],
+                        "bytes": std::fs::metadata(&x.path).map(|m| m.len()).ok(),
+                        "audio": {"codec": x.codec, "converted": x.encoded},
+                        "secs": started.elapsed().as_secs_f64(),
+                    }))
+                }
+                Err(e) => Outcome::fail(1, "AUDIO_FAILED", e),
+            }
+        }
         "mux" => {
             let p = |i: usize| PathBuf::from(&o.inputs[i].link);
             let started = std::time::Instant::now();
@@ -553,7 +575,10 @@ fn media_job(ctx: &mut Ctx, engine: &Arc<MaglevEngine>, mut media: Media, input:
         let mut v = info.clone();
         v["_filename"] = json!(folder.join(&name).to_string_lossy());
         if o.dump_json {
-            ctx.printed.push(v.clone());
+            // yt-dlp's -j carries every format, as -J and the info json do.
+            let mut full = v.clone();
+            full["formats"] = json!(media.formats);
+            ctx.printed.push(full);
         }
         if o.get_url {
             match &pick {
@@ -589,6 +614,11 @@ fn media_job(ctx: &mut Ctx, engine: &Arc<MaglevEngine>, mut media: Media, input:
     if !extra_errors.is_empty() {
         extra.insert("warnings".into(), json!(extra_errors));
     }
+    if !o.skip_download {
+        if let Some(plan) = site::post_plan(&ctx.rt, &ctx.http, o, &media, &folder, &stem) {
+            extra.insert(post::KEY.into(), plan);
+        }
+    }
     if o.skip_download {
         let mut v = json!({"ok": true, "kind": "site", "input": input, "skipped": "skip-download", "files": extras});
         for (k, x) in extra {
@@ -603,6 +633,10 @@ fn media_job(ctx: &mut Ctx, engine: &Arc<MaglevEngine>, mut media: Media, input:
             "bytes": std::fs::metadata(&target).map(|m| m.len()).ok()});
         for (k, x) in extra {
             v[k] = x;
+        }
+        // `-x` or tags on a file from an earlier run still happen.
+        if v.get(post::KEY).is_some() {
+            v = post::run(v);
         }
         return Produced::Done(v);
     }
