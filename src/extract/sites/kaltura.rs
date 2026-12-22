@@ -76,20 +76,24 @@ fn formats_from(data_url: &str, flavors: &[Value]) -> (Vec<Format>, bool) {
         };
         let Some(fid) = jstr(f, &["id"]) else { continue };
         let bitrate = jnum(f, &["bitrate"]);
-        let mut fm = Format::http(&format!("{ext}-{}", bitrate.unwrap_or(0.0) as u64), &format!("{data_url}/flavorId/{fid}"), &ext);
+        // The uploaded original is `source-...`: `extract` keeps it only when it is served (yt-dlp's `_is_valid_url`).
+        let original = f.get("isOriginal").and_then(Value::as_bool) == Some(true);
+        let id = format!("{}{ext}-{}", if original { "source-" } else { "" }, bitrate.unwrap_or(0.0) as u64);
+        let mut fm = Format::http(&id, &format!("{data_url}/flavorId/{fid}"), &ext);
         fm.tbr = bitrate.filter(|b| *b > 0.0);
         fm.fps = jnum(f, &["frameRate"]).filter(|x| *x > 0.0);
         fm.width = jnum(f, &["width"]).filter(|x| *x > 0.0).map(|x| x as u32);
         fm.height = jnum(f, &["height"]).filter(|x| *x > 0.0).map(|x| x as u32);
         fm.filesize_approx = jnum(f, &["size"]).map(|s| (s * 1024.0) as u64);
-        if f.get("videoCodecId").is_none() && jnum(f, &["frameRate"]) == Some(0.0) {
+        // Audio-only: no video codec and no picture (a frame rate of 0, or none at all and no size; UN Web TV's
+        // per-language tracks send neither), which would otherwise be `worst`'s pick as a video of unknown size.
+        let no_picture = jnum(f, &["frameRate"]).unwrap_or(0.0) == 0.0 && fm.width.is_none() && fm.height.is_none();
+        let vcodec = jstr(f, &["videoCodecId"]).filter(|c| !c.is_empty());
+        if vcodec.is_none() && (jnum(f, &["frameRate"]) == Some(0.0) || no_picture) {
             fm = fm.audio_only("mp4a.40.2");
+            fm.language = jstr(f, &["languageCode"]).or_else(|| jstr(f, &["language"])).filter(|l| !l.is_empty() && l != "Undefined");
         } else {
-            fm.vcodec = jstr(f, &["videoCodecId"]);
-        }
-        // The uploaded original is often not served; let the transcodes win ties.
-        if f.get("isOriginal").and_then(Value::as_bool) == Some(true) {
-            fm.preference = Some(-1);
+            fm.vcodec = vcodec;
         }
         out.push(fm);
     }
@@ -109,7 +113,16 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
     let info = parts.get(1).and_then(|p| p.pointer("/objects/0")).ok_or_else(|| ExtractError::unavailable("Kaltura: entry not found"))?;
     let data_url = jstr(info, &["dataUrl"]).ok_or_else(|| ExtractError::parse("Kaltura: entry without a data link"))?;
     let flavors: Vec<Value> = parts.get(2).and_then(Value::as_array).cloned().unwrap_or_default();
-    let (formats, drm) = formats_from(&data_url, &flavors);
+    let (mut formats, drm) = formats_from(&data_url, &flavors);
+    // The original is often not served. It ranks by its own size and resolution like any flavor (a lower preference
+    // would make it `worst`'s pick although it is the largest file), so one that doesn't answer is dropped here.
+    let mut served = Vec::with_capacity(formats.len());
+    for f in formats.drain(..) {
+        if !f.format_id.starts_with("source-") || http.probe(&f.url, &[]).await.is_ok() {
+            served.push(f);
+        }
+    }
+    let formats = served;
     if formats.is_empty() {
         return Err(if drm { ExtractError::drm("Kaltura") } else { ExtractError::unavailable("Kaltura has no playable flavor for this entry") });
     }
@@ -171,10 +184,18 @@ mod tests {
             serde_json::json!({"id":"0_a","status":2,"fileExt":"mp4","bitrate":467,"width":640,"height":360,"frameRate":29.97,"videoCodecId":"avc1","size":300}),
             serde_json::json!({"id":"0_b","status":2,"fileExt":"wvm"}),
             serde_json::json!({"id":"0_c","status":1,"fileExt":"mp4"}),
+            serde_json::json!({"id":"0_d","status":2,"fileExt":"mp4","bitrate":9000,"width":1920,"height":1080,"isOriginal":true,"videoCodecId":"avc1"}),
+            serde_json::json!({"id":"0_e","status":2,"fileExt":"mp4","bitrate":66,"language":"French"}),
         ];
         let (f, drm) = formats_from("https://c/p/1/sp/100/playManifest/entryId/0_x/format/url/protocol/https", &fl);
         assert!(drm);
         assert_eq!(f[0].url, "https://c/p/1/sp/100/playManifest/entryId/0_x/format/url/protocol/https/flavorId/0_a");
-        assert_eq!(f[1].url, "https://c/p/1/sp/100/playManifest/entryId/0_x/format/applehttp/protocol/https/a.m3u8");
+        // The original keeps its own rank (no lower preference), so `worst` takes the 360p transcode.
+        assert_eq!((f[1].format_id.as_str(), f[1].preference), ("source-mp4-9000", None));
+        assert!(f[2].is_audio_only() && f[2].language.as_deref() == Some("French"));
+        assert_eq!(f[3].url, "https://c/p/1/sp/100/playManifest/entryId/0_x/format/applehttp/protocol/https/a.m3u8");
+        // (The HLS master is expanded into its variants before selection in a real run.)
+        let worst = crate::extract::select::select_sorted(&f[..3], "worst", false, None).unwrap();
+        assert!(matches!(worst, crate::extract::select::Pick::One(0)), "{worst:?}");
     }
 }
