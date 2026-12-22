@@ -84,7 +84,32 @@ pub fn join_av(video: &Path, audio: &Path, out: &Path) -> Result<(), String> {
 
 /// Copies the first video and first audio track of `inputs` into `out`.
 pub fn remux_files(inputs: &[&Path], out: &Path) -> Result<(), String> {
-    remux::write(&pick(inputs)?, out)
+    // An MPEG-TS input (an HLS video rendition) is rewrapped into a scratch MP4 first: its frames are spread over
+    // 188-byte packets, so they can't be copied from it in place. Raw AAC (HLS packed audio) is read where it is.
+    let mut scratch: Vec<PathBuf> = Vec::new();
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut r = Ok(());
+    for (i, p) in inputs.iter().enumerate() {
+        if ts::is_ts(p) {
+            let mid = out.with_extension(format!("ts{i}.mux.mp4"));
+            if let Err(e) = ts::remux(p, &mid) {
+                r = Err(format!("{}: {e}", p.display()));
+                break;
+            }
+            scratch.push(mid.clone());
+            paths.push(mid);
+        } else {
+            paths.push(p.to_path_buf());
+        }
+    }
+    let r = r.and_then(|_| {
+        let refs: Vec<&Path> = paths.iter().map(|p| p.as_path()).collect();
+        remux::write(&pick(&refs)?, out)
+    });
+    for s in scratch {
+        let _ = std::fs::remove_file(s);
+    }
+    r
 }
 
 /// Rewraps one downloaded stream into `out`: an MPEG-TS into MP4, or an MP4/Matroska file into another container.

@@ -26,15 +26,89 @@ fn read_at(f: &mut File, at: u64, n: usize) -> Res<Vec<u8>> {
     Ok(v)
 }
 
-/// Every track of an MP4 or Matroska/WebM file.
+/// Every track of an MP4, Matroska/WebM or raw ADTS AAC file.
 pub fn read(path: &Path) -> Res<Vec<TrackInfo>> {
     if super::mkv::is_mkv(path) {
         read_mkv(path)
     } else if super::mp4::is_mp4(path) {
         read_mp4(path)
+    } else if is_adts(path) {
+        read_adts(path).map(|t| vec![t])
     } else {
-        Err(format!("{}: not an MP4 or Matroska/WebM file", path.display()))
+        Err(format!("{}: not an MP4, Matroska/WebM or AAC (ADTS) file", path.display()))
     }
+}
+
+// ---- raw AAC (ADTS) ----
+
+/// Where the audio starts: after an ID3v2 tag (HLS packed audio starts with one carrying its timestamp).
+fn id3_skip(head: &[u8]) -> usize {
+    if head.len() >= 10 && &head[..3] == b"ID3" {
+        let size = head[6..10].iter().fold(0usize, |a, b| (a << 7) | (*b as usize & 0x7f));
+        10 + size + if head[5] & 0x10 != 0 { 10 } else { 0 }
+    } else {
+        0
+    }
+}
+
+/// One ADTS header at `d`: (header length, frame length, profile, sampling index, channels, raw blocks - 1).
+fn adts_header(d: &[u8]) -> Option<(usize, usize, u8, u8, u8, u8)> {
+    if d.len() < 7 || d[0] != 0xFF || d[1] & 0xF6 != 0xF0 {
+        return None;
+    }
+    let hdr = if d[1] & 1 == 1 { 7 } else { 9 };
+    let profile = d[2] >> 6;
+    let sf = (d[2] >> 2) & 0x0F;
+    let ch = ((d[2] & 1) << 2) | (d[3] >> 6);
+    let len = (((d[3] & 3) as usize) << 11) | ((d[4] as usize) << 3) | (d[5] as usize >> 5);
+    if sf > 12 || len < hdr {
+        return None;
+    }
+    Some((hdr, len, profile, sf, ch, d[6] & 3))
+}
+
+/// Whether the file is raw AAC in ADTS frames (two frames in a row after any ID3 tag).
+pub fn is_adts(path: &Path) -> bool {
+    let Ok(mut f) = File::open(path) else { return false };
+    let mut head = vec![0u8; 64 * 1024];
+    let n = f.read(&mut head).unwrap_or(0);
+    head.truncate(n);
+    let at = id3_skip(&head);
+    let Some((_, len, ..)) = head.get(at..).and_then(adts_header) else { return false };
+    head.get(at + len..).and_then(adts_header).is_some() || at + len >= n
+}
+
+/// A raw ADTS file as one AAC track: each frame's payload is a sample, in place.
+fn read_adts(path: &Path) -> Res<TrackInfo> {
+    let d = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut i = id3_skip(&d);
+    let mut track: Option<TrackInfo> = None;
+    let mut dts = 0i64;
+    while i < d.len() {
+        let Some((hdr, len, profile, sf, ch, blocks)) = adts_header(&d[i..]) else {
+            // Another ID3 tag between frames (a joined playlist), or junk: look for the next frame.
+            let skip = id3_skip(&d[i..]);
+            i += if skip > 0 { skip } else { 1 };
+            continue;
+        };
+        if i + len > d.len() {
+            break;
+        }
+        let t = track.get_or_insert_with(|| {
+            let rate = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350][sf as usize];
+            let mut t = TrackInfo::new(Codec::Aac, rate);
+            t.rate = rate;
+            t.channels = ch.max(1) as u16;
+            t.config = media::aac_asc(profile + 1, sf, ch);
+            t
+        });
+        // Several raw blocks in one frame can't be told apart without parsing them: a sample of their total length.
+        let dur = 1024 * (blocks as u32 + 1);
+        t.samples.push(Sample { pos: (i + hdr) as u64, size: (len - hdr) as u32, dts, cts: 0, dur, key: true });
+        dts += dur as i64;
+        i += len;
+    }
+    track.filter(|t| !t.samples.is_empty()).ok_or_else(|| format!("{}: no AAC frames", path.display()))
 }
 
 // ---- MP4 ----
