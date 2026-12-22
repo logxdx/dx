@@ -1153,6 +1153,7 @@ dependencies = [
  "ferrite-aac",
  "filmcraft-ac3",
  "flacenc",
+ "flate2",
  "futures",
  "libc",
  "librqbit",

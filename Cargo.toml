@@ -32,6 +32,8 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls", "s
 # Site extraction (src/extract): page parsing and URL handling.
 regex = "1"
 url = "2"
+# Raw DEFLATE for players that pack their data into the link (CBS News embeds); already in the tree via reqwest.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 # --checksum (RustCrypto, pure Rust).
 md-5 = "0.10"
 sha1 = "0.10"

@@ -92,6 +92,13 @@ downloader refuses HLS playlists that have no end. MIT OpenCourseWare and Smiths
 through the generic extractor. Huya live rooms answer `BLOCKED` (their stream links need a signature the web player
 computes).
 
+**News:** NBC News and TODAY (video pages and articles with a lead video), CBS News (the local stations' videos,
+from Anvato/Lura; see below for the national ones), ABC News (video pages and stories), Fox News and Fox Business
+(video pages and articles), Yahoo video pages (news, finance, entertainment...), The Washington Post and The New York
+Times (video links; their articles answer `BLOCKED`), The Guardian (videos, which it hosts on YouTube; podcast
+episodes and series), Al Jazeera, DW (Deutsche Welle), Bloomberg (video pages, also as MP3), the Daily Mail, The
+Independent and CNBC (also as MP3). Vice's videos are YouTube embeds, which the generic extractor hands on.
+
 ## As a yt-dlp replacement
 
 - **Format selection:** yt-dlp's selector language (`bv*+ba/b`, `[height<=720]`, `[ext=mp4]`, `best`/`worst`,
@@ -253,7 +260,8 @@ BitTorrent, the Debian 13.8 netinst ISO (795 MB, from `.torrent`), whole file to
   Trovo and DLive (shut down), Triller (domain gone), Douyu, Kuaishou and Huya live (stream links signed by
   obfuscated page scripts), Truth Social media, Gab, Minds, Khan Academy, Library of Congress, si.edu and Udemy (bot
   checks), Snapchat public stories (profile pages answer 403), Likee (not reachable from India, so untested), Coursera
-  lectures (login), and anything
+  lectures (login), Reuters, AP News, Axios and Politico (bot checks), Sky News, NPR and France 24
+  (they answer 403 to dx), and anything
   that needs a login form or a JavaScript challenge. Flickr's REST API answers 502 from some networks; its videos
   then can't be read. Podcast audio served through Triton Digital's ad stitching (iHeartRadio and other
   Omny-hosted shows) extracts, but its download stops with `FILE_CHANGED`: every request gets a differently stitched

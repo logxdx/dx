@@ -210,6 +210,10 @@ impl Http {
             if r.headers().get("cf-mitigated").and_then(|v| v.to_str().ok()) == Some("challenge") {
                 return Err(ExtractError::blocked(&host_of(url)));
             }
+            // DataDome's bot check (Reuters, the New York Times): a 401/403 that carries its header.
+            if matches!(status.as_u16(), 401 | 403) && r.headers().contains_key("x-datadome") {
+                return Err(ExtractError::blocked(&host_of(url)));
+            }
             let code = match status.as_u16() {
                 401 | 403 => "HTTP_FORBIDDEN",
                 404 | 410 => "NOT_FOUND",

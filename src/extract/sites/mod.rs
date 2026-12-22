@@ -127,6 +127,24 @@ pub mod youtube;
 pub mod yuja;
 pub mod zdf;
 
+// News.
+pub mod abcnews;
+pub mod aljazeera;
+pub mod amp;
+pub mod anvato;
+pub mod bloomberg;
+pub mod cbsnews;
+pub mod cnbc;
+pub mod dailymail;
+pub mod dw;
+pub mod foxnews;
+pub mod independent;
+pub mod nbcnews;
+pub mod nytimes;
+pub mod theguardian;
+pub mod washingtonpost;
+pub mod yahoo;
+
 use super::{Extracted, Http, Result};
 
 /// The extractors dx has, for `dx extractors`.
@@ -151,6 +169,8 @@ pub const NAMES: &[&str] = &[
     "cloudflarestream", "mux", "bunnycdn", "apivideo", "videopress", "panopto", "panopto:playlist", "vhx:embed", "dacast:vod", "dacast:playlist", "uplynk", "sproutvideo", "ustream", "ustream:channel", "box", "googlephotos", "googlephotos:album", "icloud:sharedalbum", "yuja", "viloud", "viloud:channel", "spotlightr",
     // Live, social and education.
     "picarto", "picarto:vod", "bilibili:live", "acfun", "huya:video", "huya:live", "steam", "snapchat:spotlight", "redgifs", "ifunny", "imgflip", "nasa:library", "nasa:plus", "nebula:video", "bigthink", "capcut:template",
+    // News.
+    "nbcnews", "cbsnews", "anvato", "abcnews", "abcnews:video", "foxnews", "foxnews:article", "yahoo", "washingtonpost", "washingtonpost:article", "nytimes", "nytimes:article", "theguardian:podcast", "aljazeera", "dw", "dailymail", "independent", "cnbc", "bloomberg",
     "generic",
 ];
 
@@ -175,6 +195,15 @@ pub fn claims(url: &str) -> bool {
     ) || audio_claims(url)
         || player_claims(url)
         || social2_claims(url)
+        || news_claims(url)
+}
+
+/// News and magazine sites.
+fn news_claims(url: &str) -> bool {
+    any_matches!(
+        url, nbcnews, cbsnews, anvato, abcnews, foxnews, yahoo, washingtonpost, nytimes, theguardian, aljazeera, dw, dailymail,
+        independent, cnbc, bloomberg
+    )
 }
 
 /// Podcast and audio sites.
@@ -215,6 +244,10 @@ pub async fn extract_once(http: &Http, url: &str) -> Result<Extracted> {
         boxcom, googlephotos, icloud, yuja, viloud, spotlightr
     );
     route!(url, http, picarto, bilibili_live, acfun, huya, steam, snapchat, redgifs, ifunny, imgflip, nasa, nebula, bigthink, capcut);
+    route!(
+        url, http, nbcnews, cbsnews, anvato, abcnews, foxnews, yahoo, washingtonpost, nytimes, theguardian, aljazeera, dw, dailymail,
+        independent, cnbc, bloomberg
+    );
     // PeerTube runs on any host, so its links are recognised by shape; a look-alike elsewhere goes on to `generic`.
     if peertube::matches(url) {
         match peertube::extract(http, url).await {
