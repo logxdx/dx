@@ -229,19 +229,48 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
             ..Default::default()
         }));
     }
-    if !ctype.as_deref().unwrap_or("text/html").contains("html") {
+    let ctype = ctype.unwrap_or_else(|| "text/html".into());
+    // An RSS or Atom feed (a podcast): a playlist of its episodes.
+    if super::feed::is_feed_type(&ctype) || ctype.starts_with("text/plain") {
+        let (feed_url, body) = http.get_text(&final_url, &[]).await?;
+        if super::feed::looks_like_feed(&body) {
+            if let Some(found) = super::feed::from_text(&feed_url, &body) {
+                return Ok(found);
+            }
+        }
+        return Err(ExtractError::unsupported(url));
+    }
+    if !ctype.contains("html") {
         return Err(ExtractError::unsupported(url));
     }
     let (page_url, html) = http.get_text(&final_url, &[]).await?;
+    // Some servers send feeds as text/html.
+    if super::feed::looks_like_feed(&html) {
+        if let Some(found) = super::feed::from_text(&page_url, &html) {
+            return Ok(found);
+        }
+    }
     match from_html(&page_url, &html) {
         Err(e) if e.code == "UNSUPPORTED_URL" => {
             if let Some(found) = from_oembed(http, &page_url, &html).await {
+                return Ok(found);
+            }
+            // A podcast's own page: the feed it names (its home page) or the episode of it (an episode page).
+            if let Some(found) = super::feed::from_page(http, &page_url, &html).await {
                 return Ok(found);
             }
             if let Some(next) = player_page(&page_url, &html) {
                 return Ok(Extracted::Url { url: next });
             }
             Err(e)
+        }
+        // Audio files loose in a podcast's page (its episode list, or one episode): the feed the page names says
+        // which episode is which, with its metadata.
+        Ok(Extracted::Video(m)) if m.formats.iter().all(|f| f.is_audio_only() && f.protocol == Protocol::Https) => {
+            match super::feed::from_page(http, &page_url, &html).await {
+                Some(found) => Ok(found),
+                None => Ok(Extracted::Video(m)),
+            }
         }
         other => other,
     }

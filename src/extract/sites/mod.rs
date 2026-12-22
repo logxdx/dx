@@ -4,27 +4,38 @@
 //! Every site module has the same two functions: `matches(url) -> bool` and
 //! `async extract(http, url) -> Result<Extracted>`.
 
+pub mod applepodcasts;
 pub mod archive_org;
+pub mod audioboom;
+pub mod audius;
 pub mod bandcamp;
 pub mod bilibili;
 pub mod bitchute;
 pub mod bluesky;
 pub mod brightcove;
+pub mod buzzsprout;
+pub mod castbox;
 pub mod catbox;
 pub mod coub;
 pub mod dailymotion;
 pub mod dropbox;
 pub mod facebook;
+pub mod feed;
 pub mod filehost;
 pub mod flickr;
+pub mod freesound;
 pub mod generic;
 pub mod giphy;
 pub mod googledrive;
+pub mod hearthis;
+pub mod iheart;
 pub mod imgur;
 pub mod instagram;
+pub mod jamendo;
 pub mod jwplayer;
 pub mod kaltura;
 pub mod kick;
+pub mod libsyn;
 pub mod linkedin;
 pub mod loom;
 pub mod mastodon;
@@ -40,8 +51,11 @@ pub mod patreon;
 pub mod peertube;
 pub mod pinterest;
 pub mod pixeldrain;
+pub mod pocketcasts;
 pub mod reddit;
 pub mod soundcloud;
+pub mod spotify;
+pub mod spreaker;
 pub mod streamable;
 pub mod substack;
 pub mod ted;
@@ -50,6 +64,7 @@ pub mod tenor;
 pub mod threads;
 pub mod tiktok;
 pub mod tumblr;
+pub mod tunein;
 pub mod twitch;
 pub mod twitter;
 pub mod vidyard;
@@ -67,7 +82,13 @@ pub const NAMES: &[&str] = &[
     "bilibili", "imgur", "telegram", "peertube", "peertube:playlist", "jwplatform", "brightcove", "wistia", "kaltura",
     "vidyard", "loom", "kick:live", "kick:vod", "kick:clip", "odysee", "mixcloud", "coub", "ted", "niconico", "bitchute",
     "9gag", "pinterest", "tumblr", "mastodon", "threads", "linkedin", "giphy", "tenor", "flickr", "medaltv", "patreon",
-    "substack", "googledrive", "dropbox", "onedrive", "mediafire", "pixeldrain", "catbox", "wetransfer", "mega", "generic",
+    "substack", "googledrive", "dropbox", "onedrive", "mediafire", "pixeldrain", "catbox", "wetransfer", "mega",
+    // Podcasts and audio.
+    "rss", "apple:podcasts", "audius", "audius:playlist", "audius:album", "audius:artist", "hearthis.at",
+    "hearthis.at:artist", "audioboom", "audioboom:channel", "iheartradio", "iheartradio:podcast", "tunein:station",
+    "tunein:podcast", "tunein:podcast:program", "freesound", "jamendo", "jamendo:album", "castbox", "castbox:channel",
+    "pocketcasts", "pocketcasts:podcast", "spreaker", "spreaker:show", "buzzsprout", "libsyn", "spotify",
+    "generic",
 ];
 
 macro_rules! route {
@@ -88,6 +109,14 @@ pub fn claims(url: &str) -> bool {
         loom, kick, odysee, mixcloud, coub, ted, niconico, bitchute, ninegag, pinterest, tumblr, peertube, threads,
         linkedin, giphy, tenor, flickr, medaltv, patreon, substack, googledrive, dropbox, onedrive, mediafire,
         pixeldrain, catbox, wetransfer, mega
+    ) || audio_claims(url)
+}
+
+/// Podcast and audio sites.
+fn audio_claims(url: &str) -> bool {
+    any_matches!(
+        url, feed, applepodcasts, audius, hearthis, audioboom, iheart, tunein, freesound, jamendo, castbox,
+        pocketcasts, spreaker, buzzsprout, libsyn, spotify
     )
 }
 
@@ -98,6 +127,10 @@ pub async fn extract_once(http: &Http, url: &str) -> Result<Extracted> {
         vidyard, loom, kick, odysee, mixcloud, coub, ted, niconico, bitchute, ninegag, pinterest, tumblr, threads,
         linkedin, giphy, tenor, flickr, medaltv, patreon, substack, googledrive, dropbox, onedrive, mediafire,
         pixeldrain, catbox, wetransfer, mega
+    );
+    route!(
+        url, http, feed, applepodcasts, audius, hearthis, audioboom, iheart, tunein, freesound, jamendo, castbox,
+        pocketcasts, spreaker, buzzsprout, libsyn, spotify
     );
     // PeerTube runs on any host, so its links are recognised by shape; a look-alike elsewhere goes on to `generic`.
     if peertube::matches(url) {

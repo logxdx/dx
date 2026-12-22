@@ -534,10 +534,13 @@ pub fn guess_kind(link: &str) -> Kind {
         if dx_core::extract::sites::claims(link) {
             return Kind::Site;
         }
-        let last = path.rsplit('/').next().unwrap_or("");
+        // The last segment of the path, not of the host (`https://example.com` is a page, not a `.com` file).
+        let after_host = path.split_once("://").map(|(_, r)| r).unwrap_or(path);
+        let last = after_host.split_once('/').map(|(_, p)| p).unwrap_or("").rsplit('/').next().unwrap_or("");
         let ext = last.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
         // A path that names a file (zip, iso, mp4, ...) is a file; a page (no extension, .html, .php) may hold a video.
-        if !ext.is_empty() && !matches!(ext, "html" | "htm" | "php" | "asp" | "aspx" | "jsp" | "shtml") {
+        // Feeds (.rss, .xml) may be a podcast; one that isn't is downloaded as a file after all.
+        if !ext.is_empty() && !matches!(ext, "html" | "htm" | "php" | "asp" | "aspx" | "jsp" | "shtml" | "rss" | "xml" | "atom") {
             return Kind::File;
         }
         return Kind::Site;
@@ -596,6 +599,9 @@ mod tests {
         assert_eq!(guess_kind("lbry://@BrodieRobertson#5/apple-is-tracking-everything-you-do-on#e"), Kind::Site);
         assert_eq!(guess_kind("https://cdn.jwplayer.com/v2/media/nPripu9l"), Kind::Site);
         assert_eq!(guess_kind("https://blog.example/post/12"), Kind::Site);
+        assert_eq!(guess_kind("https://show.podbean.com"), Kind::Site);
+        assert_eq!(guess_kind("https://feeds.example/show.rss"), Kind::Site);
+        assert_eq!(guess_kind("https://feeds.example/podcast.xml?x=1"), Kind::Site);
         assert_eq!(guess_kind("ftp://ftp.example/a.iso"), Kind::Ftp);
         assert_eq!(guess_kind("ftps://ftp.example/a.iso"), Kind::Ftp);
         assert_eq!(guess_kind("FTPES://ftp.example/a.iso"), Kind::Ftp);
