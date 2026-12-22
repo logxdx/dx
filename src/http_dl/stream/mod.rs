@@ -182,6 +182,12 @@ pub struct StreamSpec {
     /// as yt-dlp's `extra_param_to_segment_url`).
     #[serde(default, alias = "segmentQuery")]
     pub segment_query: Option<String>,
+    /// Added to every AES key link instead (yt-dlp's `extra_param_to_key_url`); keys get no query without it.
+    #[serde(default, alias = "keyQuery")]
+    pub key_query: Option<String>,
+    /// Added to the media playlists a master lists; `segment_query` when unset.
+    #[serde(default, alias = "playlistQuery")]
+    pub playlist_query: Option<String>,
 }
 
 /// One file of `options.parts`: its link and, when the site states it exactly, its size in bytes.
@@ -217,6 +223,10 @@ pub struct StreamRec {
     pub chunks: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub segment_query: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_query: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playlist_query: Option<String>,
 }
 
 fn default_chunks() -> u32 {
@@ -230,6 +240,8 @@ impl StreamRec {
             variant_id: self.variant_id.clone(),
             audio_id: self.audio_id.clone(),
             segment_query: self.segment_query.clone(),
+            key_query: self.key_query.clone(),
+            playlist_query: self.playlist_query.clone(),
         }
     }
 }
@@ -472,14 +484,15 @@ fn track_of(role: TrackRole, plan: &MediaPlan) -> TrackPlan {
 }
 
 /// Reads the link the user is about to save: kinds, qualities, audio tracks, estimates.
-pub async fn probe(ctx: &fetch::ReqCtx, url: &str) -> Result<plan::StreamProbe, ResolveFail> {
+/// `playlist_query` is added to the media playlist read from a master (a site that signs each playlist request).
+pub async fn probe(ctx: &fetch::ReqCtx, url: &str, playlist_query: &str) -> Result<plan::StreamProbe, ResolveFail> {
     let (text, final_url) = fetch::fetch_text(ctx, url).await?;
     match detect(&text)? {
         Detected::Hls => match hls::parse(&text, &final_url)? {
             hls::Doc::Master(m) => {
                 // One media playlist is read for the length (and to refuse a live or encrypted stream early).
                 let best = plan::best_hls_variant(&m).ok_or(StreamError::Unsupported)?;
-                let media = fetch_media(ctx, &best.uri).await?;
+                let media = fetch_media(ctx, &with_query(&best.uri, playlist_query)).await?;
                 Ok(plan::probe_hls_master(&m, media.duration_sec))
             }
             hls::Doc::Media(p) => Ok(plan::probe_hls_media(&p)),
@@ -494,12 +507,14 @@ pub async fn probe(ctx: &fetch::ReqCtx, url: &str) -> Result<plan::StreamProbe, 
 /// Reads the playlists again for the variant (and audio track) the download was added with.
 pub async fn resolve(ctx: &fetch::ReqCtx, url: &str, spec: &StreamSpec) -> Result<Resolved, ResolveFail> {
     let mut r = resolve_plain(ctx, url, spec).await?;
-    if let Some(q) = spec.segment_query.as_deref().filter(|q| !q.is_empty()) {
+    let seg = spec.segment_query.as_deref().unwrap_or("");
+    let key = spec.key_query.as_deref().unwrap_or("");
+    if !seg.is_empty() || !key.is_empty() {
         for t in &mut r.tracks {
             for item in &mut t.items {
-                item.url = with_query(&item.url, q);
+                item.url = with_query(&item.url, seg);
                 if let Some(k) = &mut item.key {
-                    k.uri = with_query(&k.uri, q);
+                    k.uri = with_query(&k.uri, key);
                 }
             }
         }
@@ -522,7 +537,7 @@ pub fn with_query(url: &str, q: &str) -> String {
 }
 
 async fn resolve_plain(ctx: &fetch::ReqCtx, url: &str, spec: &StreamSpec) -> Result<Resolved, ResolveFail> {
-    let q = spec.segment_query.as_deref().unwrap_or("");
+    let q = spec.playlist_query.as_deref().or(spec.segment_query.as_deref()).unwrap_or("");
     let (text, final_url) = fetch::fetch_text(ctx, url).await?;
     let found = detect(&text)?;
     let want = match found {

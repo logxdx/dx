@@ -38,6 +38,12 @@ pub struct Format {
     /// Added to every playlist, segment and key link of an HLS/DASH format (a site that signs each request).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub segment_query: Option<String>,
+    /// Added to every AES key link of an HLS format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_query: Option<String>,
+    /// Added to the media playlists of an HLS master (else `segment_query`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playlist_query: Option<String>,
     pub format_id: String,
     pub url: String,
     pub ext: String,

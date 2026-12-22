@@ -22,7 +22,7 @@ impl Downloads {
                 return Err(EngineError::new(ErrorCode::InvalidArgument, "Those download options aren't valid"));
             }
             parse_http_url(&p.audio.url)?;
-            opts.stream = Some(StreamSpec { kind: StreamKind::Parts, variant_id: "parts".to_string(), audio_id: None, segment_query: None });
+            opts.stream = Some(StreamSpec { kind: StreamKind::Parts, variant_id: "parts".to_string(), audio_id: None, segment_query: None, key_query: None, playlist_query: None });
         }
         let base_folder = opts
             .folder
@@ -152,6 +152,8 @@ impl Downloads {
                     variant_id: s.variant_id.clone(),
                     audio_id: s.audio_id.clone(),
                     segment_query: s.segment_query.clone(),
+                    key_query: s.key_query.clone(),
+                    playlist_query: s.playlist_query.clone(),
                     segments_done: 0,
                     segments_total: 0,
                     chunks: opts.stream_chunks.unwrap_or(super::stream::DEFAULT_IN_FLIGHT as u32),

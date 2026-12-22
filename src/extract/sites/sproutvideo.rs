@@ -1,8 +1,9 @@
 //! SproutVideo (`videos.sproutvideo.com/embed/<id>/<token>`, and `<account>.vids.io/videos/<id>/<slug>` pages):
-//! the player's base64 `dat` blob. The MP4 files the owner allowed downloading are offered directly. The HLS stream
-//! needs a CloudFront signature appended to every segment and key request, which dx's HLS downloader doesn't do, so a
-//! video without downloads answers UNSUPPORTED_URL with that reason. Pages with a SproutVideo iframe are sent here by
-//! `generic` with the page as Referer (embeds are often limited to their site).
+//! the player's base64 `dat` blob. The HLS stream signs each kind of request with its own CloudFront policy (`m` for
+//! playlists, `t` for segments, `k` for keys), which rides on the format as `playlist_query`, `segment_query` and
+//! `key_query`, as yt-dlp's `extra_param_to_segment_url`/`extra_param_to_key_url`. The MP4 files the owner allowed
+//! downloading are offered too. Pages with a SproutVideo iframe are sent here by `generic` with the page as Referer
+//! (embeds are often limited to their site).
 
 use crate::extract::util::{base64_decode, host, html_unescape, jnum, jstr, path_parts, smuggle_referer, unsmuggle_referer};
 use crate::extract::{ExtractError, Extracted, Format, Http, Media, Result, Subtitle, Thumbnail};
@@ -67,6 +68,37 @@ fn download_formats(d: &Value) -> Vec<Format> {
     out
 }
 
+/// The query string of one of the player's CloudFront policies (`m`, `t` or `k`) plus its session id.
+fn policy_qs(d: &Value, key: &str) -> Option<String> {
+    let sig = d["signatures"][key].as_object()?;
+    let mut q = url::form_urlencoded::Serializer::new(String::new());
+    for (k, v) in sig {
+        let v = match v {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        q.append_pair(k.strip_prefix("CloudFront-").unwrap_or(k), &v);
+    }
+    if let Some(sid) = d["sessionID"].as_str() {
+        q.append_pair("sessionID", sid);
+    }
+    Some(q.finish())
+}
+
+/// The signed HLS master, when the player offers HLS.
+fn hls_format(d: &Value) -> Option<Format> {
+    if !d["hls"].as_bool().unwrap_or(false) {
+        return None;
+    }
+    let (base, user, video) = (d["base"].as_str()?, d["s3_user_hash"].as_str()?, d["s3_video_hash"].as_str()?);
+    let m = policy_qs(d, "m")?;
+    let mut f = Format::hls("hls", &format!("https://{base}.videos.sproutvideo.com/{user}/{video}/video/index.m3u8?{m}"));
+    f.playlist_query = Some(m);
+    f.segment_query = policy_qs(d, "t");
+    f.key_query = policy_qs(d, "k");
+    Some(f)
+}
+
 pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
     let (url, embedder) = unsmuggle_referer(url);
     if embed_id(&url).is_none() {
@@ -96,12 +128,10 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
     if jstr(&d, &["videoUid"]).as_deref() != Some(id.as_str()) {
         return Err(ExtractError::unavailable("SproutVideo answered with another video's data (embed limited to its site?)"));
     }
-    let formats = download_formats(&d);
+    let mut formats = download_formats(&d);
+    formats.extend(hls_format(&d));
     if formats.is_empty() {
-        return Err(ExtractError::new(
-            "UNSUPPORTED_URL",
-            "SproutVideo: this video is only streamed (HLS with a signature on every segment, which dx doesn't add) and the owner didn't allow downloads",
-        ));
+        return Err(ExtractError::unavailable("SproutVideo: the player offers no stream and no download"));
     }
     let mut subtitles: BTreeMap<String, Vec<Subtitle>> = BTreeMap::new();
     for s in d["subtitleData"].as_array().into_iter().flatten() {
@@ -131,6 +161,25 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn signed_hls() {
+        let d = json!({
+            "hls": true, "base": "cdn", "s3_user_hash": "u1", "s3_video_hash": "v1", "sessionID": "s 1",
+            "signatures": {
+                "m": {"CloudFront-Policy": "pm", "CloudFront-Signature": "sm", "CloudFront-Key-Pair-Id": "K"},
+                "t": {"CloudFront-Policy": "pt", "CloudFront-Signature": "s/t+", "CloudFront-Key-Pair-Id": "K"},
+                "k": {"CloudFront-Policy": "pk", "CloudFront-Signature": "sk", "CloudFront-Key-Pair-Id": "K"}
+            }
+        });
+        let f = hls_format(&d).unwrap();
+        assert!(f.url.starts_with("https://cdn.videos.sproutvideo.com/u1/v1/video/index.m3u8?"));
+        assert!(f.url.contains("Policy=pm") && f.url.contains("sessionID=s+1"));
+        assert_eq!(f.segment_query.as_deref(), Some("Key-Pair-Id=K&Policy=pt&Signature=s%2Ft%2B&sessionID=s+1"));
+        assert!(f.key_query.as_deref().unwrap().contains("Policy=pk"));
+        assert_eq!(f.playlist_query.as_deref().map(|q| q.contains("Policy=pm")), Some(true));
+        assert!(hls_format(&json!({"hls": false})).is_none());
+    }
 
     #[test]
     fn links_and_data() {

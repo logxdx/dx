@@ -348,7 +348,11 @@ impl Downloads {
             auth,
             origin_host: host.clone(),
         };
-        stream::probe(&ctx, clean.as_str()).await.map_err(|e| probe_error(probe_fail_of(e, &host)))
+        let q = serde_json::from_str::<serde_json::Value>(options_json)
+            .ok()
+            .and_then(|v| v["playlist_query"].as_str().map(str::to_string))
+            .unwrap_or_default();
+        stream::probe(&ctx, clean.as_str(), &q).await.map_err(|e| probe_error(probe_fail_of(e, &host)))
     }
 
     /// Kotlin finished (or failed) joining parts or extracting the audio track into `<name>`.
@@ -1382,7 +1386,7 @@ mod tests {
             state: State::Verifying,
             mux_needed: true,
             size: Some(100),
-            stream: Some(StreamRec { segment_query: None,
+            stream: Some(StreamRec { segment_query: None, key_query: None, playlist_query: None,
                 kind: crate::http_dl::stream::StreamKind::Hls,
                 variant_id: "v1".into(),
                 audio_id: None,
@@ -1890,7 +1894,7 @@ mod tests {
             folder: folder.to_string_lossy().into_owned(),
             state,
             from_read: true,
-            stream: Some(StreamRec { segment_query: None,
+            stream: Some(StreamRec { segment_query: None, key_query: None, playlist_query: None,
                 kind: crate::http_dl::stream::StreamKind::Parts,
                 variant_id: "v1".into(),
                 audio_id: None,

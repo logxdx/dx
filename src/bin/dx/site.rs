@@ -46,7 +46,8 @@ pub fn expand_streams(engine: &Arc<MaglevEngine>, http: &Http, o: &Opts, media: 
         for (k, v) in &headers {
             h.insert(k.clone(), json!(v));
         }
-        let probe = engine.probe_stream(&f.url, &json!({ "headers": h }).to_string(), 30_000);
+        let pq = f.playlist_query.as_deref().or(f.segment_query.as_deref());
+        let probe = engine.probe_stream(&f.url, &json!({ "headers": h, "playlist_query": pq }).to_string(), 30_000);
         let probe = match probe {
             Ok(p) => p,
             // FairPlay/Widevine/PlayReady (`SAMPLE-AES`, an `skd://` key): nothing here dx can save.
@@ -127,6 +128,9 @@ pub fn expand_streams(engine: &Arc<MaglevEngine>, http: &Http, o: &Opts, media: 
                 variant_id: Some(id),
                 audio_id: if audio == "separate" { best_audio.clone() } else { None },
                 http_headers: f.http_headers.clone(),
+                segment_query: f.segment_query.clone(),
+                key_query: f.key_query.clone(),
+                playlist_query: f.playlist_query.clone(),
                 language: f.language.clone(),
                 format_note: Some(kind.clone()),
                 ..Default::default()
@@ -181,6 +185,9 @@ pub fn audio_track_formats(f: &Format, tracks: &[Value], prefix: &str, made: &[F
             variant_id: Some(format!("{AUDIO_TRACK}{id}")),
             audio_id: Some(id.to_string()),
             http_headers: f.http_headers.clone(),
+            segment_query: f.segment_query.clone(),
+            key_query: f.key_query.clone(),
+            playlist_query: f.playlist_query.clone(),
             language: lang.or_else(|| f.language.clone()),
             format_note: t["name"].as_str().map(str::to_string).or_else(|| Some("audio track".into())),
             ..Default::default()
@@ -672,7 +679,7 @@ pub fn job_for(http: &Http, o: &Opts, media: &Media, pick: &Pick, folder: PathBu
         Pick::One(i) => {
             let f = &media.formats[*i];
             let stream = f.variant_id.as_ref().map(|v| {
-                json!({"kind": if f.protocol == Protocol::Dash { "dash" } else { "hls" }, "variant_id": v, "audio_id": f.audio_id, "segment_query": f.segment_query})
+                json!({"kind": if f.protocol == Protocol::Dash { "dash" } else { "hls" }, "variant_id": v, "audio_id": f.audio_id, "segment_query": f.segment_query, "key_query": f.key_query, "playlist_query": f.playlist_query})
             });
             (f.url.clone(), headers_for(http, o, media, f), stream, None)
         }

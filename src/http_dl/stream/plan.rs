@@ -333,7 +333,7 @@ mod tests {
     use super::*;
 
     fn spec(kind: StreamKind, v: &str, a: Option<&str>) -> StreamSpec {
-        StreamSpec { kind, variant_id: v.to_string(), audio_id: a.map(str::to_string), segment_query: None }
+        StreamSpec { kind, variant_id: v.to_string(), audio_id: a.map(str::to_string), segment_query: None, key_query: None, playlist_query: None }
     }
 
     fn master(text: &str) -> Master {
