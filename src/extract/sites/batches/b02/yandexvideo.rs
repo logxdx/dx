@@ -164,7 +164,11 @@ fn preview_link(html: &str, film_id: &str) -> Option<String> {
         static OLD: OnceLock<Regex> = OnceLock::new();
         let re = OLD.get_or_init(|| Regex::new(r#"window\.Ya\.__inline_params__\s*=\s*JSON\.parse\('([^']+)'\)"#).unwrap());
         let raw = re.captures(html)?[1].to_string();
-        let v: Value = serde_json::from_str(&format!("\"{raw}\"")).ok().and_then(|s: String| serde_json::from_str(&s).ok())?;
+        // A JS string holding JSON: unescape it as a JSON string, then read it (or read it as is).
+        let v: Value = serde_json::from_str::<String>(&format!("\"{raw}\""))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .or_else(|| serde_json::from_str(&raw).ok())?;
         jstr(&v, &["video", "url"])
     })?;
     Some(crate::extract::util::abs_url(&found))
@@ -206,8 +210,10 @@ mod tests {
     fn previews_and_streams() {
         let html = r#"{"a":{"player":{"embedUrl":"https://vkvideo.ru/x","playerId":"vk","videoUrl":"http:\/\/vk.com\/video-8320355_144316360"},"parentClipId":"112"}}"#;
         assert_eq!(preview_link(html, "112").as_deref(), Some("http://vk.com/video-8320355_144316360"));
-        let old = r#"window.Ya.__inline_params__ = JSON.parse('{"video":{"url":"https://ok.ru/video/1352565459459"}}');"#;
-        assert_eq!(preview_link(old, "1").as_deref(), Some("https://ok.ru/video/1352565459459"));
+        // The page escapes the JSON's quotes as `"`.
+        let old = format!("window.Ya.__inline_params__ = JSON.parse('{}');", r#"{"video":{"url":"https://ok.ru/video/1352565459459"}}"#.replace('"', "\\u0022"));
+        assert!(old.contains("\\u0022video"));
+        assert_eq!(preview_link(&old, "1").as_deref(), Some("https://ok.ru/video/1352565459459"));
         let c = serde_json::json!({"streams": [{"url": "https://s/a.m3u8"}, {"url": "https://s/b.mpd", "drmConfig": {"x": 1}}, {"url": "https://s/c.ismc"}], "content_url": "https://s/a.m3u8"});
         let (f, drm) = formats_from(&c);
         assert_eq!(f.len(), 1);

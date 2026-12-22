@@ -608,12 +608,8 @@ async fn bangumi_episode(http: &Http, url: &str, ep: &str) -> Result<Extracted> 
         .collect();
     let e = all.iter().find(|e| jstr(e, &["id"]).as_deref() == Some(ep)).copied().cloned().unwrap_or(Value::Null);
     let title = [jstr(&e, &["title"]), jstr(&e, &["long_title"])].into_iter().flatten().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
-    let title = match jstr(&info, &["title"]) {
-        Some(show) if !title.is_empty() => format!("{show} {title}"),
-        Some(show) => show,
-        None if !title.is_empty() => title,
-        None => format!("ep{ep}"),
-    };
+    // As yt-dlp: the episode's number and name (the show is `playlist`/`series` there).
+    let title = if title.is_empty() { jstr(&info, &["title"]).unwrap_or_else(|| format!("ep{ep}")) } else { title };
     let ts = jnum(&e, &["pub_time"]).map(|t| t as i64);
     Ok(Extracted::Video(Media {
         id: ep.to_string(),
@@ -697,7 +693,9 @@ async fn cheese_episode(http: &Http, season: &Value, ep: &str) -> Result<Media> 
 }
 
 async fn medialist(http: &Http, url: &str, id: &str) -> Result<Extracted> {
-    let (_, html) = http.get_text(url, &[("Referer", REFERER)]).await?;
+    let (_, html, set) = http.get_with_cookies(url, &[("Referer", REFERER)]).await?;
+    // The list API answers only a visitor who has the cookies (`buvid3`, ...) the page set, as a browser would.
+    let cookie = http.cookie_header("https://api.bilibili.com/").into_iter().chain(set).collect::<Vec<_>>().join("; ");
     let state = json_after(&html, "window.__INITIAL_STATE__=").or_else(|| json_after(&html, "__INITIAL_STATE__")).ok_or_else(|| ExtractError::parse("Bilibili: list page without its data"))?;
     for key in ["error", "listError"] {
         let e = &state[key];
@@ -730,7 +728,14 @@ async fn medialist(http: &Http, url: &str, id: &str) -> Result<Extracted> {
             Some(o) => format!("{base}&oid={o}"),
             None => base.clone(),
         };
-        let d = api_data(&api(http, &u, url).await?, "data")?;
+        let r = http.get_json(&u, &[("Referer", url), ("Cookie", cookie.as_str())]).await.map_err(|e| {
+            if e.message.contains("412") || e.code == "EXTRACT_FAILED" {
+                ExtractError::blocked("bilibili.com")
+            } else {
+                e
+            }
+        })?;
+        let d = api_data(&r, "data")?;
         entries.extend(bvid_entries(&d["media_list"]));
         let last = d["media_list"].as_array().and_then(|a| a.last()).and_then(|m| jstr(m, &["id"]));
         if d["has_more"].as_bool() != Some(true) || last.is_none() || last == oid {
