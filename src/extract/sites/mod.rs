@@ -22,11 +22,13 @@ pub mod catbox;
 pub mod coub;
 pub mod dailymotion;
 pub mod dropbox;
+pub mod drtv;
 pub mod dzen;
 pub mod facebook;
 pub mod feed;
 pub mod filehost;
 pub mod flickr;
+pub mod francetv;
 pub mod freesound;
 pub mod generic;
 pub mod giphy;
@@ -50,6 +52,7 @@ pub mod mixcloud;
 pub mod naver;
 pub mod niconico;
 pub mod ninegag;
+pub mod nrk;
 pub mod odysee;
 pub mod okru;
 pub mod onedrive;
@@ -58,7 +61,9 @@ pub mod peertube;
 pub mod pinterest;
 pub mod pixeldrain;
 pub mod pocketcasts;
+pub mod rai;
 pub mod reddit;
+pub mod rtve;
 pub mod rutube;
 pub mod soop;
 pub mod soundcloud;
@@ -66,6 +71,7 @@ pub mod spotify;
 pub mod spreaker;
 pub mod streamable;
 pub mod substack;
+pub mod svt;
 pub mod ted;
 pub mod telegram;
 pub mod tenor;
@@ -96,6 +102,7 @@ pub const NAMES: &[&str] = &[
     "substack", "googledrive", "dropbox", "onedrive", "mediafire", "pixeldrain", "catbox", "wetransfer", "mega",
     "rutube", "vk", "odnoklassniki", "dzen.ru", "naver", "soop", "vidio",
     "ardmediathek", "zdf", "arte",
+    "francetv", "raiplay", "rai", "rtve", "svtplay", "nrk", "drtv",
     // Podcasts and audio.
     "rss", "apple:podcasts", "audius", "audius:playlist", "audius:album", "audius:artist", "hearthis.at",
     "hearthis.at:artist", "audioboom", "audioboom:channel", "iheartradio", "iheartradio:podcast", "tunein:station",
@@ -121,7 +128,7 @@ pub fn claims(url: &str) -> bool {
         soundcloud, bandcamp, archive_org, bilibili, bilibili_intl, imgur, telegram, jwplayer, brightcove, wistia, kaltura, vidyard,
         loom, kick, odysee, mixcloud, coub, ted, niconico, bitchute, ninegag, pinterest, tumblr, peertube, threads,
         linkedin, giphy, tenor, flickr, medaltv, patreon, substack, googledrive, dropbox, onedrive, mediafire,
-        pixeldrain, catbox, wetransfer, mega, rutube, vk, okru, dzen, naver, soop, vidio, ard, zdf, arte
+        pixeldrain, catbox, wetransfer, mega, rutube, vk, okru, dzen, naver, soop, vidio, ard, zdf, arte, francetv, rai, rtve, svt, nrk, drtv
     ) || audio_claims(url)
 }
 
@@ -139,7 +146,7 @@ pub async fn extract_once(http: &Http, url: &str) -> Result<Extracted> {
         facebook, soundcloud, bandcamp, archive_org, bilibili, bilibili_intl, imgur, telegram, jwplayer, brightcove, wistia, kaltura,
         vidyard, loom, kick, odysee, mixcloud, coub, ted, niconico, bitchute, ninegag, pinterest, tumblr, threads,
         linkedin, giphy, tenor, flickr, medaltv, patreon, substack, googledrive, dropbox, onedrive, mediafire,
-        pixeldrain, catbox, wetransfer, mega, rutube, vk, okru, dzen, naver, soop, vidio, ard, zdf, arte
+        pixeldrain, catbox, wetransfer, mega, rutube, vk, okru, dzen, naver, soop, vidio, ard, zdf, arte, francetv, rai, rtve, svt, nrk, drtv
     );
     route!(
         url, http, feed, applepodcasts, audius, hearthis, audioboom, iheart, tunein, freesound, jamendo, castbox,
