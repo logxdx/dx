@@ -1,6 +1,6 @@
 //! Wikimedia Commons media files (`commons.wikimedia.org/wiki/File:<name>`): the original upload and its transcodes
 //! (WebM/VP9, MP4, ...) with subtitles, through the MediaWiki API. Wikimedia's robot policy asks automated clients to
-//! name themselves instead of using a browser User-Agent (a browser one gets 403), so these requests say `dx/<version>`.
+//! name themselves instead of using a browser User-Agent, so the API request says `dx/<version>`.
 
 use crate::extract::util::{date_from_unix, host, html_unescape, jnum, jstr, ju64, mime_ext, split_codecs, unix_from_iso};
 use crate::extract::{ExtractError, Extracted, Format, Http, Media, Result, Subtitle};
@@ -38,7 +38,7 @@ fn formats_from(vi: &Value) -> Vec<Format> {
     let mut out = Vec::new();
     if let Some(u) = jstr(vi, &["url"]).filter(|u| u.starts_with("http")) {
         let ext = crate::extract::util::url_ext(&u).unwrap_or_else(|| "webm".into());
-        let mut f = Format::http("source", &u, &ext).header("User-Agent", UA);
+        let mut f = Format::http("source", &u, &ext);
         f.width = ju64(vi, &["width"]).filter(|w| *w > 0).map(|w| w as u32);
         f.height = ju64(vi, &["height"]).filter(|h| *h > 0).map(|h| h as u32);
         f.filesize = ju64(vi, &["size"]);
@@ -57,7 +57,7 @@ fn formats_from(vi: &Value) -> Vec<Format> {
         let (ext, v, a) = ext_and_codecs(&ty);
         let ext = ext.or_else(|| crate::extract::util::url_ext(&u)).unwrap_or_else(|| "webm".into());
         let id = jstr(d, &["transcodekey"]).unwrap_or_else(|| format!("{ext}-{}", out.len()));
-        let mut f = Format::http(&id, &u, &ext).header("User-Agent", UA);
+        let mut f = Format::http(&id, &u, &ext);
         f.vcodec = v;
         f.acodec = a;
         f.width = ju64(d, &["width"]).filter(|w| *w > 0).map(|w| w as u32);
@@ -137,7 +137,6 @@ mod tests {
         assert_eq!(f.len(), 2);
         assert_eq!((f[0].format_id.as_str(), f[0].height, f[0].filesize), ("source", Some(1080), Some(48727669)));
         assert_eq!((f[1].vcodec.as_deref(), f[1].acodec.as_deref(), f[1].tbr), (Some("vp9"), Some("opus"), Some(264.024)));
-        assert_eq!(f[1].http_headers.get("User-Agent").map(String::as_str), Some(UA));
         assert_eq!(ext_and_codecs("audio/ogg").1.as_deref(), Some("none"));
     }
 }
