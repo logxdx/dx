@@ -1,6 +1,8 @@
 //! Steam store pages (`store.steampowered.com/app/<id>`): the game's trailers, from the page's highlight carousel
 //! (`data-props`), each with an HLS and DASH (H.264, AV1) manifest. A page with several trailers is a playlist; one
 //! trailer is `.../app/<id>/#dx-trailer=<movie id>`. The age gate is passed with the cookies the store's own form sets.
+//! Also Steam Community file pages (`steamcommunity.com/sharedfiles/filedetails/?id=<id>`, whose video is on YouTube)
+//! and live broadcasts (`steamcommunity.com/broadcast/watch/<steamid>`), as yt-dlp's SteamCommunity extractors.
 
 use crate::extract::util::{html_unescape, host, jstr, meta, path_parts};
 use crate::extract::{Entry, ExtractError, Extracted, Format, Http, Media, Playlist, Result, Thumbnail};
@@ -28,7 +30,79 @@ fn app_ref(url: &str) -> Option<(String, Option<String>)> {
 }
 
 pub fn matches(url: &str) -> bool {
-    app_ref(url).is_some()
+    app_ref(url).is_some() || community(url).is_some()
+}
+
+#[derive(Debug, PartialEq)]
+enum Community {
+    /// A Workshop/community file page (`sharedfiles/filedetails/?id=<id>`), whose video is on YouTube.
+    File(String),
+    /// A live broadcast (`broadcast/watch/<steamid>`).
+    Broadcast(String),
+}
+
+fn community(url: &str) -> Option<Community> {
+    if host(url) != "steamcommunity.com" {
+        return None;
+    }
+    let p = path_parts(url);
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    match p.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["sharedfiles", "filedetails", id, ..] if digits(id) => Some(Community::File(id.to_string())),
+        ["sharedfiles", "filedetails"] => crate::extract::util::query_param(url, "id").filter(|i| digits(i)).map(Community::File),
+        ["broadcast", "watch", id, ..] if digits(id) => Some(Community::Broadcast(id.to_string())),
+        _ => None,
+    }
+}
+
+/// The YouTube id of a community file page's video.
+fn file_youtube_id(html: &str) -> Option<String> {
+    static FLASH: OnceLock<Regex> = OnceLock::new();
+    let flash = FLASH.get_or_init(|| Regex::new(r#"["']?YOUTUBE_VIDEO_ID["']?\s*:\s*["']([\w-]{11})["']"#).expect("valid regex"));
+    if let Some(c) = flash.captures(html) {
+        return Some(c[1].to_string());
+    }
+    static FRAME: OnceLock<Regex> = OnceLock::new();
+    static ID: OnceLock<Regex> = OnceLock::new();
+    let frame = FRAME.get_or_init(|| Regex::new(r#"<[^>]+class="[^"]*\bmovieFrame modal\b[^"]*"[^>]*>"#).expect("valid regex"));
+    let id = ID.get_or_init(|| Regex::new(r#"\bid="([\w-]{11})""#).expect("valid regex"));
+    frame.find(html).and_then(|t| id.captures(t.as_str()).map(|c| c[1].to_string()))
+}
+
+async fn extract_community(http: &Http, url: &str, c: Community) -> Result<Extracted> {
+    match c {
+        Community::File(id) => {
+            let (_, html) = http.get_text(&format!("https://steamcommunity.com/sharedfiles/filedetails/?id={id}"), &[]).await?;
+            let yt = file_youtube_id(&html).ok_or_else(|| ExtractError::unavailable("Steam: this community file has no video"))?;
+            Ok(Extracted::Url { url: format!("https://www.youtube.com/watch?v={yt}") })
+        }
+        Community::Broadcast(id) => {
+            let (_, html) = http.get_text(url, &[]).await?;
+            let d = http.get_json(&format!("https://steamcommunity.com/broadcast/getbroadcastmpd/?steamid={id}"), &[("Referer", url)]).await?;
+            let hls = jstr(&d, &["hls_url"]).filter(|u| u.starts_with("http")).ok_or_else(|| {
+                let why = jstr(&d, &["success"]).unwrap_or_default();
+                ExtractError::new("NOT_LIVE", format!("Steam: this user is not broadcasting now{}", if why.is_empty() { String::new() } else { format!(" ({why})") }))
+            })?;
+            let user = http.get_json(&format!("https://steamcommunity.com/actions/ajaxresolveusers?steamids={id}"), &[]).await.unwrap_or(Value::Null);
+            let u = user.get(0).cloned().unwrap_or(Value::Null);
+            let title = meta(&html, &["og:title", "twitter:title"])
+                .or_else(|| crate::extract::util::html_title(&html))
+                .map(|t| html_unescape(&t))
+                .unwrap_or_else(|| format!("Steam broadcast {id}"));
+            Ok(Extracted::Video(Media {
+                id: id.clone(),
+                title,
+                extractor: "steam:community:broadcast".into(),
+                webpage_url: format!("https://steamcommunity.com/broadcast/watch/{id}"),
+                uploader: jstr(&u, &["persona_name"]),
+                uploader_id: jstr(&u, &["accountid"]),
+                view_count: crate::extract::util::ju64(&d, &["num_view"]),
+                is_live: Some(true),
+                formats: vec![Format::hls("hls", &hls)],
+                ..Default::default()
+            }))
+        }
+    }
 }
 
 fn carousel(html: &str) -> Option<Value> {
@@ -84,6 +158,9 @@ fn media_of(app: &str, app_name: &str, n: usize, t: &Value) -> Media {
 }
 
 pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
+    if let Some(c) = community(url) {
+        return extract_community(http, url, c).await;
+    }
     let (app, want) = app_ref(url).ok_or_else(|| ExtractError::unsupported(url))?;
     let page = format!("https://store.steampowered.com/app/{app}/");
     let cookie = match http.cookie_header(&page) {
@@ -143,6 +220,12 @@ mod tests {
         assert_eq!(app_ref("https://store.steampowered.com/app/105600/#dx-trailer=284912"), Some(("105600".into(), Some("284912".into()))));
         assert_eq!(app_ref("https://store.steampowered.com/sub/12345/"), None);
         assert_eq!(app_ref("https://steamcommunity.com/app/105600"), None);
+        assert_eq!(community("https://steamcommunity.com/sharedfiles/filedetails/2717708756"), Some(Community::File("2717708756".into())));
+        assert_eq!(community("https://steamcommunity.com/sharedfiles/filedetails/?id=3544291945"), Some(Community::File("3544291945".into())));
+        assert_eq!(community("https://steamcommunity.com/broadcast/watch/76561199073851486"), Some(Community::Broadcast("76561199073851486".into())));
+        assert_eq!(community("https://steamcommunity.com/app/105600"), None);
+        assert_eq!(file_youtube_id(r#"var rgMovieFlashvars = {"movie_x":{"YOUTUBE_VIDEO_ID":"39Sp2mB1Ly8"}};"#).as_deref(), Some("39Sp2mB1Ly8"));
+        assert_eq!(file_youtube_id(r#"<div class="movieFrame modal" id="5JZZlsAdsvI"></div>"#).as_deref(), Some("5JZZlsAdsvI"));
     }
 
     #[test]
