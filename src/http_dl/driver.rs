@@ -1619,7 +1619,9 @@ fn read_headers(h: &HeaderMap) -> Headers {
         content_range: text(CONTENT_RANGE),
         accept_ranges: text(ACCEPT_RANGES),
         etag: text(ETAG),
-        last_modified: text(LAST_MODIFIED),
+        // A Last-Modified equal to the answer's own Date is the moment it was generated, sent fresh with every answer
+        // (Apple's iCloud CDN does this): no proof the bytes are the same, so it is not used as a validator.
+        last_modified: text(LAST_MODIFIED).filter(|l| text(reqwest::header::DATE).is_none_or(|d| d.trim() != l.trim())),
         content_disposition: text(CONTENT_DISPOSITION),
         retry_after: text(RETRY_AFTER),
     }
@@ -2080,3 +2082,20 @@ mod sort_tests;
 
 #[cfg(test)]
 mod share_tests;
+
+#[cfg(test)]
+mod header_tests {
+    use super::*;
+
+    #[test]
+    fn a_last_modified_stamped_with_the_answer_date_is_no_validator() {
+        let mut h = HeaderMap::new();
+        h.insert(reqwest::header::DATE, HeaderValue::from_static("Tue, 22 Dec 2026 08:00:00 GMT"));
+        h.insert(LAST_MODIFIED, HeaderValue::from_static("Tue, 22 Dec 2026 08:00:00 GMT"));
+        assert_eq!(read_headers(&h).last_modified, None);
+        h.insert(LAST_MODIFIED, HeaderValue::from_static("Mon, 01 Jan 2024 00:00:00 GMT"));
+        assert_eq!(read_headers(&h).last_modified.as_deref(), Some("Mon, 01 Jan 2024 00:00:00 GMT"));
+        h.remove(reqwest::header::DATE);
+        assert!(read_headers(&h).last_modified.is_some());
+    }
+}
