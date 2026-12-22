@@ -66,6 +66,15 @@ vorbis-enc = "0.1.2"
 flacenc = "0.5.1"
 alac-encoder = "0.3.0"
 
+# --cookies-from-browser: Chromium's v11 password from the Secret Service over D-Bus (pure Rust zbus, RustCrypto).
+[target.'cfg(target_os = "linux")'.dependencies]
+secret-service = { version = "6", default-features = false, features = ["rt-tokio", "crypto-rust"] }
+
+# --cookies-from-browser on Windows: DPAPI (CryptUnprotectData) and Chromium's AES-256-GCM cookie values.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+aes-gcm = "0.10"
+
 [dev-dependencies]
 librqbit-dualstack-sockets = "0.7"
 librqbit-utp = "0.7"

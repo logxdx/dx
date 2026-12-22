@@ -15,6 +15,7 @@ pub mod android_log;
 pub mod boost;
 pub mod boost_torrent;
 pub mod config;
+pub mod cookies_browser;
 pub mod debrid;
 pub mod engine;
 pub mod error;

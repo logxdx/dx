@@ -190,6 +190,7 @@ fn http_for(o: &Opts) -> Result<Http, Outcome> {
         proxy: o.proxy.clone(),
         user_agent: o.user_agent.clone(),
         cookies_file: o.cookies.clone(),
+        cookies_from_browser: o.cookies_from_browser.clone(),
         headers,
         timeout_secs: Some(60),
         geo_country: None,

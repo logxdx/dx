@@ -76,6 +76,7 @@ pub struct Opts {
     pub user_agent: Option<String>,
     pub referer: Option<String>,
     pub cookies: Option<String>,
+    pub cookies_from_browser: Option<String>,
     pub proxy: Option<String>,
     pub limit_bps: Option<u64>,
     pub timeout: Option<u64>,
@@ -186,6 +187,8 @@ EXTRAS
 NETWORK
   --proxy, --all-proxy URL     http://, https://, socks5://
   --cookies FILE               Netscape cookies.txt
+  --cookies-from-browser BROWSER[+KEYRING][:PROFILE][::CONTAINER]   firefox, librewolf, zen, chrome, chromium,
+                               brave, edge, opera, vivaldi, whale, safari (with --cookies FILE, saved there too)
   -U, --user-agent UA          --referer URL     --header 'Name: value' (repeatable)
   -r, --limit-rate, --max-download-limit RATE   e.g. 500K, 4M (bytes/s)
   -m, --max-tries N            Tries per connection before giving up (default 10, 0 = no limit; --retries too)
@@ -403,6 +406,11 @@ pub fn parse_args(args: &[String]) -> Result<Opts, String> {
             "-U" | "--user-agent" => o.user_agent = Some(val(&mut it)?),
             "--referer" | "--referrer" => o.referer = Some(val(&mut it)?),
             "--cookies" | "--load-cookies" => o.cookies = Some(val(&mut it)?),
+            "--cookies-from-browser" => {
+                let v = val(&mut it)?;
+                dx_core::cookies_browser::BrowserSpec::parse(&v)?;
+                o.cookies_from_browser = Some(v);
+            }
             "--proxy" | "--all-proxy" | "--http-proxy" | "--https-proxy" => o.proxy = Some(val(&mut it)?),
             "-r" | "--limit-rate" | "--max-download-limit" | "--max-overall-download-limit" => {
                 o.limit_bps = Some(parse_rate(&val(&mut it)?)?)

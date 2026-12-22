@@ -89,6 +89,14 @@ gives it unless `-o` names it, and `dx -j` shows that name, the size and the add
 - **Network:** `--cookies`, `--proxy` (http/https/socks5), `-U`, `--referer`, `--header`, `--limit-rate`,
   `--retries`/`-m`, `--retry-wait`, `--socket-timeout`/`--connect-timeout`. A signed site link that expires mid-download
   (YouTube's) is read again from the page and the download carries on.
+  `--cookies-from-browser BROWSER[+KEYRING][:PROFILE][::CONTAINER]` reads your signed-in cookies straight from a
+  browser profile, as yt-dlp does: Firefox, LibreWolf and Zen (with Multi-Account Containers, `::none` for none),
+  Chrome, Chromium, Brave, Edge, Opera, Vivaldi and Whale, and Safari (`Cookies.binarycookies`). Linux reads
+  Chromium's v10 and v11 cookies, v11 with the password from the Secret Service (GNOME Keyring, KeePassXC, KDE) or
+  KWallet (`+GNOMEKEYRING`, `+KWALLET6`, ... or picked from the desktop); macOS asks the Keychain through `security`;
+  Windows uses DPAPI (Chrome's newer app-bound `v20` cookies can't be read). The databases are read by a small
+  SQLite reader in Rust, `-wal` included, while the browser keeps them open. With `--cookies FILE` as well, the merged
+  cookies are saved to FILE. dx prints only how many cookies it read, never their values.
 - **Muxing in Rust, no ffmpeg:** a general stream-copy remuxer. It reads MP4 (progressive or fragmented, edit
   lists), Matroska/WebM (any lacing, CodecDelay, DiscardPadding) and MPEG-TS (H.264, HEVC, AAC, MP3, AC-3, E-AC-3).
   It writes MP4, MKV or WebM, picking the container the codecs allow, as yt-dlp does (a VP9 + AAC pair becomes MKV).

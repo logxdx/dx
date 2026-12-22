@@ -15,6 +15,9 @@ pub struct HttpOptions {
     pub proxy: Option<String>,
     pub user_agent: Option<String>,
     pub cookies_file: Option<String>,
+    /// `--cookies-from-browser BROWSER[+KEYRING][:PROFILE][::CONTAINER]`. With `cookies_file` too, the merged cookies
+    /// are written back to that file, as yt-dlp does.
+    pub cookies_from_browser: Option<String>,
     /// Extra headers sent on every request (`Name`, `value`).
     pub headers: Vec<(String, String)>,
     pub timeout_secs: Option<u64>,
@@ -30,6 +33,8 @@ pub struct Cookie {
     pub secure: bool,
     pub name: String,
     pub value: String,
+    /// Unix time it expires at; None for a session cookie.
+    pub expires: Option<i64>,
 }
 
 pub struct Http {
@@ -57,7 +62,13 @@ impl Http {
         };
         let client = build(reqwest::redirect::Policy::limited(10))?;
         let no_redirect = build(reqwest::redirect::Policy::none())?;
-        let cookies = match opts.cookies_file.as_deref() {
+        let browser = match opts.cookies_from_browser.as_deref() {
+            Some(spec) => Some(browser_cookies(spec)?),
+            None => None,
+        };
+        let mut cookies = match opts.cookies_file.as_deref() {
+            // With browser cookies, a cookies file that isn't there yet is the one to write them to.
+            Some(path) if browser.is_some() && !std::path::Path::new(path).exists() => Vec::new(),
             Some(path) => {
                 let text = std::fs::read_to_string(path)
                     .map_err(|e| ExtractError::new("COOKIES", format!("can't read {path}: {e}")))?;
@@ -65,6 +76,14 @@ impl Http {
             }
             None => Vec::new(),
         };
+        if let Some(b) = browser {
+            // As yt-dlp: the browser's cookies first, the file's over them, and the result saved to the file.
+            cookies = crate::cookies_browser::merge(vec![b, cookies]);
+            if let Some(path) = opts.cookies_file.as_deref() {
+                write_private(path, &crate::cookies_browser::to_cookies_txt(&cookies))
+                    .map_err(|e| ExtractError::new("COOKIES", format!("can't write {path}: {e}")))?;
+            }
+        }
         Ok(Http {
             client,
             no_redirect,
@@ -136,13 +155,21 @@ impl Http {
         let host = u.host_str()?.to_ascii_lowercase();
         let path = u.path();
         let secure = u.scheme() == "https";
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        // A control character would make the whole header invalid; such a cookie is left out instead.
+        let clean = |s: &str| !s.bytes().any(|b| b < 0x20 || b == 0x7f || b == b';');
         let pairs: Vec<String> = self
             .cookies
             .iter()
             .filter(|c| {
                 let d = c.domain.trim_start_matches('.').to_ascii_lowercase();
                 let domain_ok = host == d || ((c.include_subdomains || c.domain.starts_with('.')) && host.ends_with(&format!(".{d}")));
-                domain_ok && path.starts_with(&c.path) && (!c.secure || secure)
+                domain_ok
+                    && path.starts_with(&c.path)
+                    && (!c.secure || secure)
+                    && c.expires.is_none_or(|e| e > now)
+                    && clean(&c.name)
+                    && clean(&c.value)
             })
             .map(|c| format!("{}={}", c.name, c.value))
             .collect();
@@ -373,9 +400,37 @@ pub fn parse_cookies_txt(text: &str) -> Vec<Cookie> {
                 secure: f[3].eq_ignore_ascii_case("TRUE"),
                 name: f[5].to_string(),
                 value: f[6].trim_end_matches('\r').to_string(),
+                // 0 or empty: a session cookie.
+                expires: f[4].trim().parse::<f64>().ok().map(|e| e as i64).filter(|&e| e > 0),
             })
         })
         .collect()
+}
+
+/// The cookies `--cookies-from-browser SPEC` names, read once per process (later clients reuse them, so a keyring
+/// is asked once). Prints one line to stderr with the count and the database read; never a value.
+fn browser_cookies(spec: &str) -> Result<Vec<Cookie>> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<String, std::result::Result<Vec<Cookie>, String>>>> = OnceLock::new();
+    let mut cache = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    let r = cache.entry(spec.to_string()).or_insert_with(|| {
+        let parsed = crate::cookies_browser::BrowserSpec::parse(spec)?;
+        let loaded = crate::cookies_browser::load(&parsed)?;
+        eprintln!("dx: {}", loaded.summary(&parsed));
+        Ok(loaded.cookies)
+    });
+    r.clone().map_err(|e| ExtractError::new("COOKIES", e))
+}
+
+/// Writes a file only its owner can read (it holds login cookies).
+fn write_private(path: &str, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    o.open(path)?.write_all(text.as_bytes())
 }
 
 #[cfg(test)]
@@ -392,5 +447,52 @@ mod tests {
         assert_eq!(http.cookie_header("http://www.youtube.com/watch"), None, "secure cookie over http");
         assert_eq!(http.cookie_header("https://www.x.com/a").as_deref(), Some("auth=1"));
         assert_eq!(http.cookie_header("https://api.x.com/a"), None, "host-only cookie");
+    }
+
+    #[test]
+    fn skips_expired_and_unsendable_cookies() {
+        let txt = "a.com\tFALSE\t/\tFALSE\t1000\told\t1\na.com\tFALSE\t/\tFALSE\t0\tsession\t2\n\
+                   a.com\tFALSE\t/\tFALSE\t4102444800\tlater\t3\na.com\tFALSE\t/\tFALSE\t0\tbad\tx\u{1}y\n";
+        let c = parse_cookies_txt(txt);
+        assert_eq!(c[0].expires, Some(1000));
+        assert_eq!(c[1].expires, None);
+        let http = Http { client: reqwest::Client::new(), no_redirect: reqwest::Client::new(), user_agent: String::new(), cookies: c, extra_headers: vec![] };
+        assert_eq!(http.cookie_header("https://a.com/").as_deref(), Some("session=2; later=3"));
+    }
+
+    #[test]
+    fn browser_cookies_merge_into_the_cookies_file() {
+        let dir = std::env::temp_dir().join(format!("dx-http-cookies-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("cookies.txt");
+        std::fs::write(&file, "# Netscape HTTP Cookie File\n.example.com\tTRUE\t/\tFALSE\t0\tnone\tfrom-file\n").unwrap();
+        let profile = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/cookies/firefox");
+        let http = Http::new(&HttpOptions {
+            cookies_file: Some(file.to_string_lossy().into_owned()),
+            cookies_from_browser: Some(format!("firefox:{profile}")),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(http.cookies.len(), 4);
+        // The fixture's cookies expired in 2025; the file's session cookie replaced the browser's `none`.
+        assert_eq!(http.cookie_header("https://www.example.com/").as_deref(), Some("none=from-file"));
+        let written = parse_cookies_txt(&std::fs::read_to_string(&file).unwrap());
+        assert_eq!(written, http.cookies);
+        // A cookies file that doesn't exist yet is created, readable by its owner only.
+        let new = dir.join("new.txt");
+        Http::new(&HttpOptions {
+            cookies_file: Some(new.to_string_lossy().into_owned()),
+            cookies_from_browser: Some(format!("firefox:{profile}::Work stuff")),
+            ..Default::default()
+        })
+        .unwrap();
+        let written = parse_cookies_txt(&std::fs::read_to_string(&new).unwrap());
+        assert_eq!(written.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["work"]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&new).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
