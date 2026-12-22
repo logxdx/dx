@@ -186,7 +186,9 @@ Both tools produced identical files.
   checks), Audiomack (signed API), Gofile (its API wants a token made by an obfuscated page script), Radio Garden
   (its API is behind a Cloudflare block), Spotify (DRM; answers `DRM_PROTECTED`), Google Drive folders, and anything
   that needs a login form or a JavaScript challenge. Flickr's REST API answers 502 from some networks; its videos
-  then can't be read.
+  then can't be read. Podcast audio served through Triton Digital's ad stitching (iHeartRadio and other
+  Omny-hosted shows) extracts, but its download stops with `FILE_CHANGED`: every request gets a differently stitched
+  file, and dx checks that each connection reads the same one.
 - **FTP and SFTP extras:** `--limit-rate` doesn't apply to them, `dx info` doesn't read them, and `dx serve` can't
   pause them (remove and add again: they resume). SFTP keys with a passphrase work only through `ssh-agent`.
 
