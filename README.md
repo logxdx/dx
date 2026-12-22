@@ -92,8 +92,8 @@ downloader refuses HLS playlists that have no end. MIT OpenCourseWare and Smiths
 through the generic extractor. Huya live rooms answer `BLOCKED` (their stream links need a signature the web player
 computes).
 
-**News:** NBC News and TODAY (video pages and articles with a lead video), CBS News (the local stations' videos,
-from Anvato/Lura; see below for the national ones), ABC News (video pages and stories), Fox News and Fox Business
+**News:** NBC News and TODAY (video pages and articles with a lead video), CBS News (national videos, and the local stations' videos
+from Anvato/Lura), ABC News (video pages and stories), Fox News and Fox Business
 (video pages and articles), Yahoo video pages (news, finance, entertainment...), The Washington Post and The New York
 Times (video links; their articles answer `BLOCKED`), The Guardian (videos, which it hosts on YouTube; podcast
 episodes and series), Al Jazeera, DW (Deutsche Welle), Bloomberg (video pages, also as MP3), the Daily Mail, The
