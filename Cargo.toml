@@ -45,7 +45,9 @@ adblock = { version = "=0.13.6", default-features = false, features = ["embedded
 arc-swap = "1"
 sha1w = { package = "librqbit-sha1-wrapper", version = "=9.1.0", default-features = false }
 # FTPS: the rustls that reqwest already brings (aws-lc-rs provider), checked against the bundled Mozilla roots.
-rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
+# `prefer-post-quantum` sends the X25519MLKEM768 key share first, as current browsers and curl do: some networks reset
+# a handshake that offers only X25519 to file hosts (MediaFire, Pixeldrain) while the browser's handshake goes through.
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws_lc_rs", "prefer-post-quantum"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["tls12", "aws_lc_rs"] }
 webpki-roots = "1"
 # SFTP: pure-Rust SSH on the same aws-lc-rs crypto, no OpenSSL.
