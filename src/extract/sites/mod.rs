@@ -10,6 +10,7 @@ pub mod audioboom;
 pub mod audius;
 pub mod bandcamp;
 pub mod bilibili;
+pub mod bilibili_intl;
 pub mod bitchute;
 pub mod bluesky;
 pub mod brightcove;
@@ -86,7 +87,7 @@ use super::{Extracted, Http, Result};
 pub const NAMES: &[&str] = &[
     "youtube", "youtube:playlist", "youtube:tab", "youtube:search", "vimeo", "vimeo:playlist", "dailymotion", "twitch", "streamable",
     "twitter", "reddit", "bluesky", "tiktok", "instagram", "facebook", "soundcloud", "bandcamp", "archive.org",
-    "bilibili", "imgur", "telegram", "peertube", "peertube:playlist", "jwplatform", "brightcove", "wistia", "kaltura",
+    "bilibili", "biliintl", "imgur", "telegram", "peertube", "peertube:playlist", "jwplatform", "brightcove", "wistia", "kaltura",
     "vidyard", "loom", "kick:live", "kick:vod", "kick:clip", "odysee", "mixcloud", "coub", "ted", "niconico", "bitchute",
     "9gag", "pinterest", "tumblr", "mastodon", "threads", "linkedin", "giphy", "tenor", "flickr", "medaltv", "patreon",
     "substack", "googledrive", "dropbox", "onedrive", "mediafire", "pixeldrain", "catbox", "wetransfer", "mega",
@@ -113,7 +114,7 @@ macro_rules! any_matches {
 pub fn claims(url: &str) -> bool {
     any_matches!(
         url, youtube, vimeo, dailymotion, twitch, streamable, twitter, reddit, bluesky, tiktok, instagram, facebook,
-        soundcloud, bandcamp, archive_org, bilibili, imgur, telegram, jwplayer, brightcove, wistia, kaltura, vidyard,
+        soundcloud, bandcamp, archive_org, bilibili, bilibili_intl, imgur, telegram, jwplayer, brightcove, wistia, kaltura, vidyard,
         loom, kick, odysee, mixcloud, coub, ted, niconico, bitchute, ninegag, pinterest, tumblr, peertube, threads,
         linkedin, giphy, tenor, flickr, medaltv, patreon, substack, googledrive, dropbox, onedrive, mediafire,
         pixeldrain, catbox, wetransfer, mega, rutube, vk, okru, dzen, naver, soop, vidio
@@ -131,7 +132,7 @@ fn audio_claims(url: &str) -> bool {
 pub async fn extract_once(http: &Http, url: &str) -> Result<Extracted> {
     route!(
         url, http, youtube, vimeo, dailymotion, twitch, streamable, twitter, reddit, bluesky, tiktok, instagram,
-        facebook, soundcloud, bandcamp, archive_org, bilibili, imgur, telegram, jwplayer, brightcove, wistia, kaltura,
+        facebook, soundcloud, bandcamp, archive_org, bilibili, bilibili_intl, imgur, telegram, jwplayer, brightcove, wistia, kaltura,
         vidyard, loom, kick, odysee, mixcloud, coub, ted, niconico, bitchute, ninegag, pinterest, tumblr, threads,
         linkedin, giphy, tenor, flickr, medaltv, patreon, substack, googledrive, dropbox, onedrive, mediafire,
         pixeldrain, catbox, wetransfer, mega, rutube, vk, okru, dzen, naver, soop, vidio
