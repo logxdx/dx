@@ -1,4 +1,4 @@
-//! TuneIn: radio stations (`tunein.com/radio/<name>-s<id>/`, live), podcast episodes
+//! TuneIn: short links (`tun.in/<code>`, resolved to the page they lead to), radio stations (`tunein.com/radio/<name>-s<id>/`, live), podcast episodes
 //! (`tunein.com/podcasts/.../<name>-p<id>/?topicId=<id>`), podcasts as playlists of their free episodes, and the
 //! embed player (`tunein.com/embed/player/<id>/`). Streams come from `opml.radiotime.com/Tune.ashx` (plain MP3/AAC
 //! links, HLS, or `.pls`/`.m3u` lists that name the stream), metadata from `api.tunein.com/profiles`.
@@ -8,7 +8,30 @@ use crate::extract::{Entry, ExtractError, Extracted, Format, Http, Media, Playli
 use serde_json::Value;
 
 pub fn matches(url: &str) -> bool {
-    host(url) == "tunein.com" && guide_id(url).is_some()
+    (host(url) == "tunein.com" && guide_id(url).is_some()) || short_id(url).is_some()
+}
+
+/// The code of a TuneIn short link (`tun.in/<code>`).
+fn short_id(url: &str) -> Option<String> {
+    if host(url) != "tun.in" {
+        return None;
+    }
+    match path_parts(url).as_slice() {
+        [code] if code.chars().all(|c| c.is_ascii_alphanumeric()) => Some(code.clone()),
+        _ => None,
+    }
+}
+
+/// Where a `tun.in` short link leads (it answers GET only, through `linkshortener.platform.tunein.com`).
+async fn resolve_short(http: &Http, url: &str) -> Result<Extracted> {
+    let (final_url, _) = http.get_text(url, &[]).await?;
+    let mut u = url::Url::parse(&final_url).map_err(|_| ExtractError::unsupported(url))?;
+    let _ = u.set_port(None);
+    let target = u.to_string();
+    if short_id(&target).is_some() || !(host(&target) == "tunein.com" && guide_id(&target).is_some()) {
+        return Err(ExtractError::unsupported(&target));
+    }
+    Ok(Extracted::Url { url: target })
 }
 
 /// The guide id: `s123` (station), `t123` (episode), `p123` (podcast).
@@ -89,6 +112,9 @@ async fn formats(http: &Http, id: &str) -> Result<Vec<Format>> {
 }
 
 pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
+    if short_id(url).is_some() {
+        return resolve_short(http, url).await;
+    }
     let id = guide_id(url).ok_or_else(|| ExtractError::unsupported(url))?;
     if id.starts_with('p') {
         let item = profile(http, &id).await;
@@ -162,5 +188,14 @@ mod tests {
         assert_eq!(guide_id("https://tunein.com/podcasts/World-News/BBC-News-p14/").as_deref(), Some("p14"));
         assert_eq!(guide_id("https://tunein.com/embed/player/s6404/").as_deref(), Some("s6404"));
         assert_eq!(guide_id("https://tunein.com/radio/home/"), None);
+    }
+
+    #[test]
+    fn short_links() {
+        assert_eq!(super::short_id("http://tun.in/ser7s").as_deref(), Some("ser7s"));
+        assert_eq!(super::short_id("http://tun.in/tqeeFw").as_deref(), Some("tqeeFw"));
+        assert_eq!(super::short_id("http://tun.in/"), None);
+        assert_eq!(super::short_id("https://tunein.com/ser7s"), None);
+        assert!(super::matches("http://tun.in/pei6i"));
     }
 }
