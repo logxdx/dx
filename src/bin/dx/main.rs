@@ -584,10 +584,16 @@ fn media_job(ctx: &mut Ctx, engine: &Arc<MaglevEngine>, mut media: Media, input:
     };
     let ext = site::pick_ext(o, &media, &pick);
     let info = site::info_for(&media, Some(&pick), &ext);
-    let tpl = output_name(o).unwrap_or_else(|| extract::template::DEFAULT.to_string());
-    let rendered = extract::template::render(&tpl, &info);
-    // A template that names another extension (`-o x.mkv`) still gets the real one.
-    let rendered = if rendered.ends_with(&format!(".{ext}")) { rendered } else { format!("{rendered}.{ext}") };
+    let rendered = match (output_name(o), host_file_name(&media, &pick)) {
+        // A file host's file keeps its own name, as a browser or aria2 would save it.
+        (None, Some(n)) => n,
+        (tpl, _) => {
+            let tpl = tpl.unwrap_or_else(|| extract::template::DEFAULT.to_string());
+            let rendered = extract::template::render(&tpl, &info);
+            // A template that names another extension (`-o x.mkv`) still gets the real one.
+            if rendered.ends_with(&format!(".{ext}")) { rendered } else { format!("{rendered}.{ext}") }
+        }
+    };
     let base = dir.map(|d| ctx.base.join(d)).unwrap_or_else(|| ctx.base.clone());
     let (folder, name) = site::place(&base, &rendered);
 
@@ -661,8 +667,30 @@ fn media_job(ctx: &mut Ctx, engine: &Arc<MaglevEngine>, mut media: Media, input:
         return Produced::Done(v);
     }
     site::fill_part_sizes(&ctx.rt, &ctx.http, o, &mut media, &pick);
+    let mut name = name;
+    if let Some(c) = &media.cipher {
+        // The host serves the file encrypted (Mega): it lands beside the target and is decrypted into it at the end.
+        let mut plan = extra.remove(post::KEY).unwrap_or_else(|| json!({}));
+        plan["decrypt"] = json!({"key": hex(&c.key), "iv": hex(&c.iv), "to": target.to_string_lossy()});
+        extra.insert(post::KEY.into(), plan);
+        name = format!("{name}.dx-encrypted");
+    }
     let spec = site::job_for(&ctx.http, o, &media, &pick, folder, name);
     Produced::Job { spec, extra, input: input.to_string() }
+}
+
+/// The name a file host gave the picked file, made safe, when the pick is that file itself.
+fn host_file_name(media: &Media, pick: &Pick) -> Option<String> {
+    let n = media.filename.as_deref()?;
+    let Pick::One(i) = pick else { return None };
+    let f = &media.formats[*i];
+    let ext = n.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    (f.protocol == extract::Protocol::Https && f.ext.eq_ignore_ascii_case(&ext))
+        .then(|| dx_core::http_dl::content_disposition::sanitize_filename(n))
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 fn human_size(n: Option<u64>) -> String {

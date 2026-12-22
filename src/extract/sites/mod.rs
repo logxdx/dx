@@ -10,33 +10,51 @@ pub mod bilibili;
 pub mod bitchute;
 pub mod bluesky;
 pub mod brightcove;
+pub mod catbox;
 pub mod coub;
 pub mod dailymotion;
+pub mod dropbox;
 pub mod facebook;
+pub mod filehost;
+pub mod flickr;
 pub mod generic;
+pub mod giphy;
+pub mod googledrive;
 pub mod imgur;
 pub mod instagram;
 pub mod jwplayer;
 pub mod kaltura;
 pub mod kick;
+pub mod linkedin;
 pub mod loom;
+pub mod mastodon;
+pub mod medaltv;
+pub mod mega;
+pub mod mediafire;
 pub mod mixcloud;
 pub mod niconico;
 pub mod ninegag;
 pub mod odysee;
+pub mod onedrive;
+pub mod patreon;
 pub mod peertube;
 pub mod pinterest;
+pub mod pixeldrain;
 pub mod reddit;
 pub mod soundcloud;
 pub mod streamable;
+pub mod substack;
 pub mod ted;
 pub mod telegram;
+pub mod tenor;
+pub mod threads;
 pub mod tiktok;
 pub mod tumblr;
 pub mod twitch;
 pub mod twitter;
 pub mod vidyard;
 pub mod vimeo;
+pub mod wetransfer;
 pub mod wistia;
 pub mod youtube;
 
@@ -48,7 +66,8 @@ pub const NAMES: &[&str] = &[
     "twitter", "reddit", "bluesky", "tiktok", "instagram", "facebook", "soundcloud", "bandcamp", "archive.org",
     "bilibili", "imgur", "telegram", "peertube", "peertube:playlist", "jwplatform", "brightcove", "wistia", "kaltura",
     "vidyard", "loom", "kick:live", "kick:vod", "kick:clip", "odysee", "mixcloud", "coub", "ted", "niconico", "bitchute",
-    "9gag", "pinterest", "tumblr", "generic",
+    "9gag", "pinterest", "tumblr", "mastodon", "threads", "linkedin", "giphy", "tenor", "flickr", "medaltv", "patreon",
+    "substack", "googledrive", "dropbox", "onedrive", "mediafire", "pixeldrain", "catbox", "wetransfer", "mega", "generic",
 ];
 
 macro_rules! route {
@@ -66,7 +85,9 @@ pub fn claims(url: &str) -> bool {
     any_matches!(
         url, youtube, vimeo, dailymotion, twitch, streamable, twitter, reddit, bluesky, tiktok, instagram, facebook,
         soundcloud, bandcamp, archive_org, bilibili, imgur, telegram, jwplayer, brightcove, wistia, kaltura, vidyard,
-        loom, kick, odysee, mixcloud, coub, ted, niconico, bitchute, ninegag, pinterest, tumblr, peertube
+        loom, kick, odysee, mixcloud, coub, ted, niconico, bitchute, ninegag, pinterest, tumblr, peertube, threads,
+        linkedin, giphy, tenor, flickr, medaltv, patreon, substack, googledrive, dropbox, onedrive, mediafire,
+        pixeldrain, catbox, wetransfer, mega
     )
 }
 
@@ -74,12 +95,21 @@ pub async fn extract_once(http: &Http, url: &str) -> Result<Extracted> {
     route!(
         url, http, youtube, vimeo, dailymotion, twitch, streamable, twitter, reddit, bluesky, tiktok, instagram,
         facebook, soundcloud, bandcamp, archive_org, bilibili, imgur, telegram, jwplayer, brightcove, wistia, kaltura,
-        vidyard, loom, kick, odysee, mixcloud, coub, ted, niconico, bitchute, ninegag, pinterest, tumblr
+        vidyard, loom, kick, odysee, mixcloud, coub, ted, niconico, bitchute, ninegag, pinterest, tumblr, threads,
+        linkedin, giphy, tenor, flickr, medaltv, patreon, substack, googledrive, dropbox, onedrive, mediafire,
+        pixeldrain, catbox, wetransfer, mega
     );
     // PeerTube runs on any host, so its links are recognised by shape; a look-alike elsewhere goes on to `generic`.
     if peertube::matches(url) {
         match peertube::extract(http, url).await {
             Err(e) if e.code == peertube::NOT_PEERTUBE => {}
+            other => return other,
+        }
+    }
+    // Mastodon too (`<host>/@user/<id>`).
+    if mastodon::matches(url) {
+        match mastodon::extract(http, url).await {
+            Err(e) if e.code == mastodon::NOT_MASTODON => {}
             other => return other,
         }
     }

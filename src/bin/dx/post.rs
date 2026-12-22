@@ -122,10 +122,43 @@ pub fn discard(plan: &Value) {
     }
 }
 
+/// Decrypts the downloaded `file` into the plan's `to` (AES-128-CTR, `key` and `iv` in hex) and removes it.
+fn decrypt(file: &std::path::Path, d: &Value) -> Result<PathBuf, String> {
+    let bytes16 = |k: &str| -> Result<[u8; 16], String> {
+        let h = d[k].as_str().unwrap_or("");
+        let v: Vec<u8> = (0..h.len())
+            .step_by(2)
+            .filter_map(|i| h.get(i..i + 2).and_then(|x| u8::from_str_radix(x, 16).ok()))
+            .collect();
+        v.try_into().map_err(|_| format!("bad {k} in the decrypt plan"))
+    };
+    let cipher = dx_core::extract::Cipher { key: bytes16("key")?, iv: bytes16("iv")? };
+    let to = PathBuf::from(d["to"].as_str().ok_or("no target in the decrypt plan")?);
+    cipher.decrypt_file(file, &to).map_err(|e| format!("decrypting {}: {e}", file.display()))?;
+    let _ = std::fs::remove_file(file);
+    Ok(to)
+}
+
 /// Runs the plan on the result of a finished download and returns the result to report.
 pub fn run(mut v: Value) -> Value {
     let plan = v.as_object_mut().and_then(|m| m.remove(KEY)).unwrap_or(Value::Null);
-    let Some(file) = v["files"][0].as_str().map(PathBuf::from) else { return v };
+    let Some(mut file) = v["files"][0].as_str().map(PathBuf::from) else { return v };
+    if let Some(d) = plan.get("decrypt").filter(|d| d.is_object()) {
+        match decrypt(&file, d) {
+            Ok(to) => {
+                v["files"] = json!([to.to_string_lossy()]);
+                v["name"] = json!(to.file_name().map(|n| n.to_string_lossy().into_owned()));
+                v["bytes"] = json!(std::fs::metadata(&to).map(|m| m.len()).ok());
+                file = to;
+            }
+            Err(e) => {
+                v["ok"] = json!(false);
+                v["code"] = json!("DECRYPT_FAILED");
+                v["message"] = json!(e);
+                return v;
+            }
+        }
+    }
     let cover_path = plan["cover"].as_str().map(PathBuf::from);
     let cover = cover_path.as_ref().and_then(|p| std::fs::read(p).ok()).unwrap_or_default();
     let mut warnings: Vec<Value> = plan["warnings"].as_array().cloned().unwrap_or_default();

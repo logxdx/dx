@@ -34,6 +34,8 @@ pub struct Cookie {
 
 pub struct Http {
     client: reqwest::Client,
+    /// The same client without redirects followed, for reading share links hop by hop.
+    no_redirect: reqwest::Client,
     pub user_agent: String,
     cookies: Vec<Cookie>,
     pub extra_headers: Vec<(String, String)>,
@@ -41,16 +43,20 @@ pub struct Http {
 
 impl Http {
     pub fn new(opts: &HttpOptions) -> Result<Self> {
-        let mut b = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(20))
-            .timeout(Duration::from_secs(opts.timeout_secs.unwrap_or(60)))
-            .redirect(reqwest::redirect::Policy::limited(10))
-            .gzip(true);
-        if let Some(p) = opts.proxy.as_deref().filter(|p| !p.is_empty()) {
-            let proxy = reqwest::Proxy::all(p).map_err(|e| ExtractError::new("BAD_PROXY", e.to_string()))?;
-            b = b.proxy(proxy);
-        }
-        let client = b.build().map_err(|e| ExtractError::new("NETWORK", e.to_string()))?;
+        let build = |policy: reqwest::redirect::Policy| -> Result<reqwest::Client> {
+            let mut b = reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(20))
+                .timeout(Duration::from_secs(opts.timeout_secs.unwrap_or(60)))
+                .redirect(policy)
+                .gzip(true);
+            if let Some(p) = opts.proxy.as_deref().filter(|p| !p.is_empty()) {
+                let proxy = reqwest::Proxy::all(p).map_err(|e| ExtractError::new("BAD_PROXY", e.to_string()))?;
+                b = b.proxy(proxy);
+            }
+            b.build().map_err(|e| ExtractError::new("NETWORK", e.to_string()))
+        };
+        let client = build(reqwest::redirect::Policy::limited(10))?;
+        let no_redirect = build(reqwest::redirect::Policy::none())?;
         let cookies = match opts.cookies_file.as_deref() {
             Some(path) => {
                 let text = std::fs::read_to_string(path)
@@ -61,6 +67,7 @@ impl Http {
         };
         Ok(Http {
             client,
+            no_redirect,
             user_agent: opts.user_agent.clone().unwrap_or_else(|| BROWSER_UA.to_string()),
             cookies,
             extra_headers: opts.headers.clone(),
@@ -69,6 +76,58 @@ impl Http {
 
     pub fn client(&self) -> &reqwest::Client {
         &self.client
+    }
+
+    /// The client with redirects left to the caller.
+    pub fn no_redirect_client(&self) -> &reqwest::Client {
+        &self.no_redirect
+    }
+
+    /// Asks for the first byte of `url` to learn what it is without downloading it: the final address, the type, the
+    /// file name the host gives (`Content-Disposition`), the whole size, and the body when the answer is a page
+    /// (HTML, JSON or text, up to 2 MB) rather than a file.
+    pub async fn peek(&self, url: &str, headers: &[(&str, &str)]) -> Result<Peek> {
+        let mut h = self.headers_for(url, headers);
+        h.insert(reqwest::header::RANGE, HeaderValue::from_static("bytes=0-0"));
+        h.insert(reqwest::header::ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+        let mut r = self.send(self.client.get(url).headers(h), url).await?;
+        let header = |r: &reqwest::Response, n: reqwest::header::HeaderName| {
+            r.headers().get(n).and_then(|v| v.to_str().ok()).map(str::to_string)
+        };
+        let content_type = header(&r, reqwest::header::CONTENT_TYPE).map(|s| s.to_ascii_lowercase());
+        let filename = header(&r, reqwest::header::CONTENT_DISPOSITION)
+            .and_then(|d| crate::http_dl::content_disposition::parse_filename(&d));
+        let size = match header(&r, reqwest::header::CONTENT_RANGE) {
+            Some(cr) => cr.rsplit('/').next().and_then(|t| t.trim().parse().ok()),
+            None if r.status().as_u16() == 200 => r.content_length(),
+            None => None,
+        };
+        let final_url = r.url().to_string();
+        let cookies = r
+            .headers()
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .filter_map(|v| v.split(';').next())
+            .map(|s| s.trim().to_string())
+            .filter(|s| s.contains('='))
+            .collect();
+        let ct = content_type.as_deref().unwrap_or("");
+        let is_page = filename.is_none()
+            && (ct.starts_with("text/") || ct.contains("html") || ct.contains("json") || ct.contains("xml"));
+        let body = if is_page {
+            let mut b = Vec::new();
+            while let Some(chunk) = r.chunk().await.map_err(|e| ExtractError::new("NETWORK", short_err(&e)))? {
+                b.extend_from_slice(&chunk);
+                if b.len() >= 2 << 20 {
+                    break;
+                }
+            }
+            Some(String::from_utf8_lossy(&b).into_owned())
+        } else {
+            None
+        };
+        Ok(Peek { url: final_url, content_type, filename, size, body, cookies })
     }
 
     /// The `Cookie` header value for `url`, from the loaded cookies.txt.
@@ -251,6 +310,22 @@ impl Http {
     }
 }
 
+/// What [`Http::peek`] learned about a link.
+#[derive(Debug, Clone, Default)]
+pub struct Peek {
+    /// The address after redirects.
+    pub url: String,
+    pub content_type: Option<String>,
+    /// From `Content-Disposition`, not sanitised.
+    pub filename: Option<String>,
+    /// The whole file's size.
+    pub size: Option<u64>,
+    /// The page, when the answer was one instead of a file.
+    pub body: Option<String>,
+    /// `name=value` pairs from `Set-Cookie`.
+    pub cookies: Vec<String>,
+}
+
 fn host_of(url: &str) -> String {
     url::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_else(|| url.to_string())
 }
@@ -298,7 +373,7 @@ mod tests {
         let txt = "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tabc\n#HttpOnly_www.x.com\tFALSE\t/\tFALSE\t0\tauth\t1\n";
         let c = parse_cookies_txt(txt);
         assert_eq!(c.len(), 2);
-        let http = Http { client: reqwest::Client::new(), user_agent: String::new(), cookies: c, extra_headers: vec![] };
+        let http = Http { client: reqwest::Client::new(), no_redirect: reqwest::Client::new(), user_agent: String::new(), cookies: c, extra_headers: vec![] };
         assert_eq!(http.cookie_header("https://www.youtube.com/watch").as_deref(), Some("SID=abc"));
         assert_eq!(http.cookie_header("http://www.youtube.com/watch"), None, "secure cookie over http");
         assert_eq!(http.cookie_header("https://www.x.com/a").as_deref(), Some("auth=1"));

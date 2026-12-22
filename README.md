@@ -51,14 +51,20 @@ cp target/release/dx ~/.local/bin/
 **Sites:** YouTube (videos, playlists, channels, search), Vimeo (videos, showcases, channels, users), Dailymotion,
 Twitch (VODs, clips, live), Kick (VODs, clips, live), Streamable, X/Twitter, Reddit, Bluesky, TikTok, Instagram,
 Facebook (public videos and reels), Tumblr, Pinterest, 9GAG, Telegram (public channel posts), SoundCloud, Bandcamp,
-Mixcloud, archive.org, Bilibili, Niconico, Imgur, Coub, TED, Odysee/LBRY, BitChute, PeerTube (any instance), and the
-player platforms sites embed: JW Player, Brightcove, Wistia, Kaltura, Vidyard and Loom. The generic extractor reads
-any other page: a player of any site above embedded in it is handed to that site's extractor (several make a
-playlist), then JSON-LD `VideoObject`/`AudioObject`, `og:video`/`og:audio`, `<video>`/`<audio>` tags, HLS/DASH links
-in its scripts, and its oEmbed document. `dx extractors` lists them. Reddit and Instagram need
-`--cookies cookies.txt`; TikTok answers `GEO_BLOCKED` in some countries (use `--proxy`). A site behind a bot check
-(Cloudflare and the like, e.g. Rumble from some networks) answers `BLOCKED`; DRM-protected media answers
-`DRM_PROTECTED`.
+Mixcloud, archive.org, Bilibili, Niconico, Imgur, Coub, TED, Odysee/LBRY, BitChute, PeerTube (any instance),
+Mastodon (any instance), Threads, LinkedIn (public posts), Patreon (public posts), Substack (video and podcast posts),
+Medal.tv, GIPHY, Tenor, and the player platforms sites embed: JW Player, Brightcove, Wistia, Kaltura, Vidyard and Loom.
+The generic extractor reads any other page: a player of any site above embedded in it is handed to that site's
+extractor (several make a playlist), then JSON-LD `VideoObject`/`AudioObject`, `og:video`/`og:audio`,
+`<video>`/`<audio>` tags, HLS/DASH links in its scripts, and its oEmbed document. `dx extractors` lists them. Reddit
+and Instagram need `--cookies cookies.txt`; TikTok answers `GEO_BLOCKED` in some countries (use `--proxy`). A site
+behind a bot check (Cloudflare and the like, e.g. Rumble from some networks) answers `BLOCKED`; DRM-protected media
+answers `DRM_PROTECTED`.
+
+**File hosts:** Google Drive (including files too large for Drive's virus scan), Dropbox, OneDrive/SharePoint,
+MediaFire, Pixeldrain (files and lists), Catbox/Litterbox (files and collections), WeTransfer and Mega (files and
+folders; stored end-to-end encrypted, decrypted in Rust with the key in the link). The file keeps the name the host
+gives it unless `-o` names it, and `dx -j` shows that name, the size and the address before anything is downloaded.
 
 ## As a yt-dlp replacement
 
@@ -172,7 +178,9 @@ Both tools produced identical files.
   decoder for them. Multichannel sources are folded to stereo for MP3, AAC and Opus.
 - **Sites:** only the ones above, plus the players they embed. yt-dlp has well over a thousand extractors; dx
   covers the popular sites and player platforms plus a generic page scan. Not done: Rumble and Newgrounds (bot
-  checks), Audiomack (signed API), and anything that needs a login form or a JavaScript challenge.
+  checks), Audiomack (signed API), Gofile (its API wants a token made by an obfuscated page script), Google Drive
+  folders, and anything that needs a login form or a JavaScript challenge. Flickr's REST API answers 502 from some
+  networks; its videos then can't be read.
 - **FTP and SFTP extras:** `--limit-rate` doesn't apply to them, `dx info` doesn't read them, and `dx serve` can't
   pause them (remove and add again: they resume). SFTP keys with a passphrase work only through `ssh-agent`.
 

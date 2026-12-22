@@ -13,7 +13,7 @@ pub mod util;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub use http::{Http, HttpOptions};
+pub use http::{Http, HttpOptions, Peek};
 
 /// How a format's bytes are fetched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -194,6 +194,69 @@ pub struct Media {
     pub playlist_index: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub playlist_count: Option<usize>,
+    /// The file's own name on a file host (`report.pdf`): saved under it when no `-o` is given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+    /// A file the host stores encrypted with a key the link carries (Mega): decrypted after the download.
+    #[serde(skip)]
+    pub cipher: Option<Cipher>,
+}
+
+/// How to decrypt a downloaded file: AES-128-CTR with this key and initial counter block.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Cipher {
+    pub key: [u8; 16],
+    pub iv: [u8; 16],
+}
+
+impl Cipher {
+    /// XORs `buf`, which starts at byte `offset` of the stream, with the AES-128-CTR key stream (big-endian 128-bit
+    /// counter). Encrypting and decrypting are the same operation.
+    pub fn apply(&self, offset: u64, buf: &mut [u8]) {
+        use aes::cipher::{generic_array::GenericArray, BlockEncrypt, KeyInit};
+        let aes = aes::Aes128::new(GenericArray::from_slice(&self.key));
+        let start = u128::from_be_bytes(self.iv);
+        let mut pos = 0usize;
+        while pos < buf.len() {
+            let abs = offset + pos as u64;
+            let mut block = GenericArray::clone_from_slice(&start.wrapping_add((abs / 16) as u128).to_be_bytes());
+            aes.encrypt_block(&mut block);
+            let skip = (abs % 16) as usize;
+            let n = (16 - skip).min(buf.len() - pos);
+            for k in 0..n {
+                buf[pos + k] ^= block[skip + k];
+            }
+            pos += n;
+        }
+    }
+
+    /// Decrypts the file `src` into `dst`, in 4 MiB pieces.
+    pub fn decrypt_file(&self, src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+        use std::io::{Read, Write};
+        let mut r = std::fs::File::open(src)?;
+        let tmp = dst.with_file_name(format!(".{}.dx-part", dst.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()));
+        let mut w = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+        let mut buf = vec![0u8; 4 << 20];
+        let mut offset = 0u64;
+        loop {
+            let mut n = 0;
+            while n < buf.len() {
+                let got = r.read(&mut buf[n..])?;
+                if got == 0 {
+                    break;
+                }
+                n += got;
+            }
+            if n == 0 {
+                break;
+            }
+            self.apply(offset, &mut buf[..n]);
+            w.write_all(&buf[..n])?;
+            offset += n as u64;
+        }
+        w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        std::fs::rename(&tmp, dst)
+    }
 }
 
 /// One chapter: from `start_time` to `end_time` (seconds).
@@ -313,5 +376,32 @@ pub fn merge_ext(v: &Format, a: &Format) -> &'static str {
         "webm"
     } else {
         "mkv"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    #[test]
+    fn aes_ctr_matches_nist_at_any_offset() {
+        // NIST SP 800-38A, F.5.1 (CTR-AES128.Encrypt), first two blocks.
+        let c = super::Cipher {
+            key: unhex("2b7e151628aed2a6abf7158809cf4f3c").try_into().unwrap(),
+            iv: unhex("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff").try_into().unwrap(),
+        };
+        let plain = unhex("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51");
+        let want = unhex("874d6191b620e3261bef6864990db6ce9806f66b7970fdff8617187bb9fffdff");
+        let mut buf = plain.clone();
+        c.apply(0, &mut buf);
+        assert_eq!(buf, want);
+        // Pieces that start mid-block give the same bytes.
+        let mut split = plain.clone();
+        let (a, b) = split.split_at_mut(7);
+        c.apply(0, a);
+        c.apply(7, b);
+        assert_eq!(split, want);
     }
 }
