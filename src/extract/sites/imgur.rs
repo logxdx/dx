@@ -1,5 +1,6 @@
 //! Imgur videos and GIFs (`imgur.com/<id>`, `imgur.com/gallery/<slug-id>`, `imgur.com/a/<slug-id>`,
-//! `i.imgur.com/<id>.gifv`) through the post API the web app uses. An album of several videos is a playlist.
+//! `imgur.com/t/<topic>/<id>`, `/topic/<topic>/<id>`, `/r/<subreddit>/<id>`, `i.imgur.com/<id>.gifv`) through the
+//! post API the web app uses. An album or gallery of several videos is a playlist.
 
 use crate::extract::util::{host, jnum, jstr, ju64, path_parts, unix_from_iso, date_from_unix};
 use crate::extract::{Entry, ExtractError, Extracted, Format, Http, Media, Playlist, Result};
@@ -30,7 +31,9 @@ fn target(url: &str) -> Option<(&'static str, String)> {
         .then(|| id.to_string())
     };
     match p.as_slice() {
-        [kind, slug] if kind == "a" || kind == "gallery" || kind == "t" => Some(("albums", id_of(slug)?)),
+        [kind, slug] if kind == "a" || kind == "gallery" => Some(("albums", id_of(slug)?)),
+        // A gallery post seen from a topic or a subreddit (yt-dlp's ImgurGalleryIE).
+        [kind, _, slug] if kind == "t" || kind == "topic" || kind == "r" => Some(("albums", id_of(slug)?)),
         [one] => Some(("media", id_of(one)?)),
         _ => None,
     }
@@ -101,9 +104,10 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
             entries: videos
                 .iter()
                 .filter_map(|m| {
+                    let mid = jstr(m, &["id"])?;
                     Some(Entry {
-                        url: jstr(m, &["url"])?,
-                        id: jstr(m, &["id"]),
+                        url: format!("https://imgur.com/{mid}"),
+                        id: Some(mid),
                         title: jstr(m, &["metadata", "title"]).or_else(|| jstr(m, &["id"])),
                         duration: jnum(m, &["metadata", "duration"]),
                         uploader: None,
@@ -122,5 +126,9 @@ mod tests {
         assert_eq!(super::target("https://i.imgur.com/A61SaA1.gifv"), Some(("media", "A61SaA1".into())));
         assert_eq!(super::target("https://imgur.com/gallery/funny-cat-XyZ12ab"), Some(("albums", "XyZ12ab".into())));
         assert_eq!(super::target("https://imgur.com/upload"), None);
+        assert_eq!(super::target("http://imgur.com/topic/Aww/ll5Vk"), Some(("albums", "ll5Vk".into())));
+        assert_eq!(super::target("https://imgur.com/t/unmuted/penguins-penguins-6lAn9VQ"), Some(("albums", "6lAn9VQ".into())));
+        assert_eq!(super::target("http://imgur.com/r/aww/VQcQPhM"), Some(("albums", "VQcQPhM".into())));
+        assert_eq!(super::target("https://imgur.com/t/unmuted"), None);
     }
 }
