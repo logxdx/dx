@@ -350,10 +350,14 @@ async fn paged(http: &Http, url: &str, host: &str, id: &str) -> Result<Extracted
 }
 
 async fn playlist(http: &Http, url: &str, host: &str, id: &str) -> Result<Extracted> {
-    let (final_url, page) = get(http, url, "").await?;
+    let (final_url, _) = get(http, url, "").await?;
     let host = site_host(&final_url, host).trim_start_matches("www.").to_string();
+    // The page's token is good for the session cookie the same answer sets, which the later chunks must carry.
+    let age = cookies_with(http, &final_url, AGE);
+    let (_, page, session) = http.get_with_cookies(&final_url, &[("Cookie", &age)]).await?;
+    let cookie = std::iter::once(age).chain(session).collect::<Vec<_>>().join("; ");
     let pid = search(&page, &[r#"var\s+playlistId\s*=\s*"([^"]+)""#]).ok_or_else(|| ExtractError::parse("Pornhub: no playlist id"))?;
-    let count: f64 = search(&page, &[r"var\s+itemsCount\s*=\s*([0-9]+)\s*\|\|"]).and_then(|c| c.parse().ok()).unwrap_or(0.0);
+    let count: f64 = search(&page, &[r"\bitemsCount\s*=\s*([0-9]+)\s*\|\|"]).and_then(|c| c.parse().ok()).unwrap_or(0.0);
     let token = search(&page, &[r#"var\s+token\s*=\s*"([^"]+)""#]).unwrap_or_default();
     let pages = (((count - 36.0) / 40.0).ceil() as i64 + 1).clamp(1, MAX_PAGES as i64) as u32;
     let title = meta(&page, &["og:title", "twitter:title"])
@@ -363,7 +367,7 @@ async fn playlist(http: &Http, url: &str, host: &str, id: &str) -> Result<Extrac
     let mut entries = page_entries(&page, &host);
     for n in 2..=pages {
         let u = format!("https://www.{host}/playlist/viewChunked?id={}&page={n}&token={}", crate::extract::util::enc(&pid), crate::extract::util::enc(&token));
-        let (_, chunk) = get(http, &u, "").await?;
+        let (_, chunk) = http.get_text(&u, &[("Cookie", &cookie), ("Referer", &final_url)]).await?;
         let found = page_entries(&chunk, &host);
         if found.is_empty() {
             break;
@@ -441,6 +445,8 @@ mod tests {
     fn js_variables() {
         let v = js_vars(r#"var ra = "https://ev.ph"/* x */;var rb="ncdn.com/a.mp4";var media_0=ra + rb;"#);
         assert_eq!(v["media_0"], "https://ev.phncdn.com/a.mp4");
+        let page = "var itemsCount  = image[i];\n    itemsCount = 51 || 0;";
+        assert_eq!(search(page, &[r"\bitemsCount\s*=\s*([0-9]+)\s*\|\|"]).as_deref(), Some("51"));
     }
 
     #[test]
