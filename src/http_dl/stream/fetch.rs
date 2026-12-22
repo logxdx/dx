@@ -253,6 +253,33 @@ pub async fn fetch_text(ctx: &ReqCtx, url: &str) -> Result<(String, String), Fet
     Ok((String::from_utf8_lossy(&out).into_owned(), final_url))
 }
 
+/// Masters read in the last minute: `(link, text, final address, when)`. Some live sites (Chaturbate) hand out a link
+/// that opens its master playlist only once, while a download reads the master up to three times (the site's format
+/// list, the probe, the recording). A master doesn't change, so its text is reused; media playlists are never kept.
+static MASTERS: std::sync::Mutex<Vec<(String, String, String, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
+const MASTER_TTL: Duration = Duration::from_secs(60);
+
+/// `fetch_text` for a playlist that may be a master: one read in the last minute is reused.
+pub async fn fetch_text_master(ctx: &ReqCtx, url: &str) -> Result<(String, String), FetchFail> {
+    if let Some((_, text, fin, _)) = MASTERS.lock().ok().and_then(|mut m| {
+        m.retain(|e| e.3.elapsed() < MASTER_TTL);
+        m.iter().find(|e| e.0 == url).cloned()
+    }) {
+        return Ok((text, fin));
+    }
+    let (text, fin) = fetch_text(ctx, url).await?;
+    if text.contains("#EXT-X-STREAM-INF") {
+        if let Ok(mut m) = MASTERS.lock() {
+            m.retain(|e| e.0 != url && e.3.elapsed() < MASTER_TTL);
+            if m.len() >= 32 {
+                m.remove(0);
+            }
+            m.push((url.to_string(), text.clone(), fin.clone(), std::time::Instant::now()));
+        }
+    }
+    Ok((text, fin))
+}
+
 /// AES-128-CBC with PKCS#7 padding (HLS `METHOD=AES-128`, whole segment). A length that is not a multiple of 16, or
 /// bad padding, is `STREAM_UNSUPPORTED`.
 pub fn decrypt_aes128_cbc(key: &[u8; 16], iv: &[u8; 16], data: &[u8]) -> Result<Vec<u8>, StreamError> {

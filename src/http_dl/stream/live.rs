@@ -65,7 +65,7 @@ fn fail(e: FetchFail) -> String {
 
 /// Records `url` (a master or a media playlist) into `<out_base>.live<N>.<ts|mp4>`, one file per track.
 pub async fn record(ctx: &ReqCtx, url: &str, spec: &StreamSpec, out_base: &Path, stop: &LiveStop<'_>, bytes: &AtomicU64) -> Result<LiveOut, String> {
-    let (text, final_url) = fetch::fetch_text(ctx, url).await.map_err(fail)?;
+    let (text, final_url) = fetch::fetch_text_master(ctx, url).await.map_err(fail)?;
     let pq = spec.playlist_query.as_deref().or(spec.segment_query.as_deref()).unwrap_or("");
     let mut playlists = Vec::new();
     match hls::parse(&text, &final_url) {

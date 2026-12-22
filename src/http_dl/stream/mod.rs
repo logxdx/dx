@@ -487,7 +487,7 @@ fn track_of(role: TrackRole, plan: &MediaPlan) -> TrackPlan {
 /// Reads the link the user is about to save: kinds, qualities, audio tracks, estimates.
 /// `playlist_query` is added to the media playlist read from a master (a site that signs each playlist request).
 pub async fn probe(ctx: &fetch::ReqCtx, url: &str, playlist_query: &str) -> Result<plan::StreamProbe, ResolveFail> {
-    let (text, final_url) = fetch::fetch_text(ctx, url).await?;
+    let (text, final_url) = fetch::fetch_text_master(ctx, url).await?;
     match detect(&text)? {
         Detected::Hls if !matches!(hls::parse(&text, &final_url), Err(StreamError::Live)) => match hls::parse(&text, &final_url)? {
             hls::Doc::Master(m) => {
@@ -555,7 +555,7 @@ pub fn with_query(url: &str, q: &str) -> String {
 
 async fn resolve_plain(ctx: &fetch::ReqCtx, url: &str, spec: &StreamSpec) -> Result<Resolved, ResolveFail> {
     let q = spec.playlist_query.as_deref().or(spec.segment_query.as_deref()).unwrap_or("");
-    let (text, final_url) = fetch::fetch_text(ctx, url).await?;
+    let (text, final_url) = fetch::fetch_text_master(ctx, url).await?;
     let found = detect(&text)?;
     let want = match found {
         Detected::Hls => StreamKind::Hls,
