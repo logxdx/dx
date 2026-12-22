@@ -249,6 +249,9 @@ against 20 ms).
 BitTorrent, the Debian 13.8 netinst ISO (795 MB, from `.torrent`), whole file to a verified SHA-256: dx 41 s, 48 s,
 42 s and 57 s; aria2c 122 s, and in two other runs it got no data within 240–300 s (same machine, same hour).
 
+YouTube's file servers answer parallel ranges of one link with 403 and then refuse the link, so YouTube files go over
+one connection each, as yt-dlp fetches them: a 1080p video and its audio (146 MB) took 8.9 s.
+
 ## Output contract
 
 - **stdout:** one JSON object.
@@ -299,7 +302,9 @@ BitTorrent, the Debian 13.8 netinst ISO (795 MB, from `.torrent`), whole file to
   obfuscated page scripts), Truth Social media, Gab, Minds, Khan Academy, Library of Congress, si.edu and Udemy (bot
   checks), Snapchat public stories (profile pages answer 403), Likee (not reachable from India, so untested), Coursera
   lectures (login), Reuters, AP News, Axios and Politico (bot checks), Sky News, NPR and France 24
-  (they answer 403 to dx), and anything
+  (they answer 403 to dx), Vimeo videos streamed with FairPlay/Widevine (answer `DRM_PROTECTED`) or that ask this
+  network's location to sign in (Vimeo error 5460: `LOGIN_REQUIRED`; cookies of a signed-in browser get past it), and
+  anything
   that needs a login form or a JavaScript challenge. Flickr's REST API answers 502 from some networks; its videos
   then can't be read. Podcast audio served through Triton Digital's ad stitching (iHeartRadio and other
   Omny-hosted shows) extracts, but its download stops with `FILE_CHANGED`: every request gets a differently stitched
