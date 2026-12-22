@@ -19,11 +19,30 @@ pub fn matches(url: &str) -> bool {
     if h == "on.soundcloud.com" {
         return true;
     }
+    if embedded(url).is_some() {
+        return true;
+    }
     if h == "api.soundcloud.com" || h == "api-v2.soundcloud.com" {
-        return path_parts(url).first().is_some_and(|p| p == "tracks" || p == "playlists");
+        return path_parts(url).first().is_some_and(|p| p == "tracks" || p == "playlists" || p == "users");
     }
     let p = path_parts(url);
+    // `discover/sets/<name>`: SoundCloud's own sets (charts, weekly mixes).
+    if h == "soundcloud.com" && p.len() >= 3 && p[0] == "discover" && p[1] == "sets" {
+        return true;
+    }
     h == "soundcloud.com" && !p.is_empty() && !RESERVED.contains(&p[0].as_str())
+}
+
+/// The link inside a player embed (`w.soundcloud.com/player/?url=<link>`), with its secret token if any.
+fn embedded(url: &str) -> Option<String> {
+    if !matches!(host(url).as_str(), "w.soundcloud.com" | "player.soundcloud.com" | "p.soundcloud.com") || path_parts(url).first().map(String::as_str) != Some("player") {
+        return None;
+    }
+    let inner = crate::extract::util::query_param(url, "url").filter(|u| u.starts_with("http"))?;
+    Some(match crate::extract::util::query_param(url, "secret_token") {
+        Some(t) if !inner.contains("secret_token=") => format!("{inner}{}secret_token={}", if inner.contains('?') { '&' } else { '?' }, enc(&t)),
+        _ => inner,
+    })
 }
 
 fn client_id_cache() -> &'static Mutex<Option<String>> {
@@ -141,7 +160,16 @@ fn entry_of(t: &Value) -> Option<Entry> {
 }
 
 pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
+    if let Some(inner) = embedded(url) {
+        return Ok(Extracted::Url { url: inner });
+    }
     let mut page = url.split(['?', '#']).next().unwrap_or(url).trim_end_matches('/').to_string();
+    // A private item's API link carries its secret token, which `resolve` needs.
+    if matches!(host(url).as_str(), "api.soundcloud.com" | "api-v2.soundcloud.com") {
+        if let Some(t) = crate::extract::util::query_param(url, "secret_token") {
+            page = format!("{page}?secret_token={}", enc(&t));
+        }
+    }
     if host(&page) == "on.soundcloud.com" {
         page = http.probe(&page, &[]).await?.0;
     }
@@ -153,7 +181,7 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
     let d = api(http, &format!("/resolve?url={}", enc(&page))).await?;
     match jstr(&d, &["kind"]).as_deref() {
         Some("track") => Ok(Extracted::Video(track(http, &d).await?)),
-        Some("playlist") => {
+        Some("playlist" | "system-playlist") => {
             let tracks: Vec<&Value> = d["tracks"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
             // Sets list only ids past the first few tracks; fill those in, 50 at a time.
             let missing: Vec<String> = tracks.iter().filter(|t| t.get("permalink_url").is_none()).filter_map(|t| jstr(t, &["id"])).collect();
@@ -214,6 +242,13 @@ mod tests {
         assert!(super::matches("https://soundcloud.com/ethmusic/sets/x"));
         assert!(super::matches("https://on.soundcloud.com/abc"));
         assert!(!super::matches("https://soundcloud.com/discover"));
+        assert!(super::matches("https://soundcloud.com/discover/sets/weekly::flacmatic"));
+        assert!(super::matches("https://api.soundcloud.com/users/30909869"));
+        assert_eq!(
+            super::embedded("https://w.soundcloud.com/player/?visual=true&url=https%3A%2F%2Fapi.soundcloud.com%2Fplaylists%2F922213810&show_artwork=true&secret_token=s-ziYey").as_deref(),
+            Some("https://api.soundcloud.com/playlists/922213810?secret_token=s-ziYey")
+        );
+        assert_eq!(super::embedded("https://soundcloud.com/player/?url=https%3A%2F%2Fx"), None);
         assert_eq!(super::codec_of("aac_160k", "audio/mp4"), ("aac", "m4a"));
         assert_eq!(super::codec_of("mp3_0_0", "audio/mpeg"), ("mp3", "mp3"));
     }

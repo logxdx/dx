@@ -1,16 +1,69 @@
 //! Bilibili's international site, Bstation (`bilibili.tv/<lang>/video/<aid>`, `bilibili.tv/<lang>/play/<season>/<ep>`,
-//! `biliintl.com`): the page's JSON-LD names the video, the gateway's `playurl` API gives separate video and audio
+//! `biliintl.com`; a whole series, `bilibili.tv/<lang>/play/<season>` or `/media/<season>`, as a playlist of its
+//! episodes): the page's JSON-LD names the video, the gateway's `playurl` API gives separate video and audio
 //! files, joined after the download. Bstation is not available in every country (`GEO_BLOCKED`), and some episodes
 //! need a signed-in session (`--cookies`).
 
 use crate::extract::util::{date_from_iso, host, jnum, jstr, json_ld, meta, parse_duration, path_parts, unix_from_iso};
-use crate::extract::{ExtractError, Extracted, Format, Http, Media, Result};
+use crate::extract::{Entry, ExtractError, Extracted, Format, Http, Media, Playlist, Result};
 use serde_json::Value;
 
 const REFERER: &str = "https://www.bilibili.tv/";
 
 pub fn matches(url: &str) -> bool {
-    ids(url).is_some()
+    ids(url).is_some() || series(url).is_some()
+}
+
+/// A series (`bilibili.tv/<lang>/play/<season>`, `/media/<season>`): its season id.
+fn series(url: &str) -> Option<String> {
+    if !matches!(host(url).as_str(), "bilibili.tv" | "biliintl.com") {
+        return None;
+    }
+    let p = path_parts(url);
+    let mut parts: Vec<&str> = p.iter().map(String::as_str).collect();
+    if parts.first().is_some_and(|l| l.len() == 2 && l.chars().all(|c| c.is_ascii_alphabetic())) {
+        parts.remove(0);
+    }
+    match parts.as_slice() {
+        ["play" | "media", id] if !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()) => Some(id.to_string()),
+        _ => None,
+    }
+}
+
+/// The episodes of a series, as links to their pages.
+async fn extract_series(http: &Http, url: &str, season: &str) -> Result<Extracted> {
+    let api = "https://api.bilibili.tv/intl/gateway/web/v2/ogv/play";
+    let eps = gateway_data(&http.get_json(&format!("{api}/episodes?season_id={season}&platform=web"), &[("Referer", REFERER)]).await?)?;
+    let info = http
+        .get_json(&format!("{api}/season_info?season_id={season}&platform=web"), &[("Referer", REFERER)])
+        .await
+        .ok()
+        .and_then(|r| gateway_data(&r).ok())
+        .map(|d| d["season"].clone())
+        .unwrap_or(Value::Null);
+    let lang = path_parts(url).first().filter(|l| l.len() == 2 && l.chars().all(|c| c.is_ascii_alphabetic())).map(|l| l.to_ascii_lowercase()).unwrap_or_else(|| "en".into());
+    let entries = eps["sections"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|s| s["episodes"].as_array().into_iter().flatten())
+        .filter_map(|e| {
+            let ep = jstr(e, &["episode_id"])?;
+            let title = jstr(e, &["title_display"]).or_else(|| {
+                let t = [jstr(e, &["short_title_display"]), jstr(e, &["long_title_display"])].into_iter().flatten().collect::<Vec<_>>().join(" - ");
+                (!t.is_empty()).then_some(t)
+            });
+            Some(Entry { url: format!("https://www.bilibili.tv/{lang}/play/{season}/{ep}"), id: Some(ep), title, duration: None, uploader: None })
+        })
+        .collect();
+    Ok(Extracted::Playlist(Playlist {
+        id: season.to_string(),
+        title: jstr(&info, &["title"]).unwrap_or_else(|| season.to_string()),
+        extractor: "biliIntl:series".into(),
+        webpage_url: url.split(['?', '#']).next().unwrap_or(url).to_string(),
+        uploader: None,
+        entries,
+    }))
 }
 
 /// (episode id, aid): one of the two.
@@ -77,6 +130,9 @@ fn formats_from(playurl: &Value) -> Vec<Format> {
 }
 
 pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
+    if let Some(season) = series(url) {
+        return extract_series(http, url, &season).await;
+    }
     let (ep, aid) = ids(url).ok_or_else(|| ExtractError::unsupported(url))?;
     let id = ep.clone().or(aid.clone()).unwrap_or_default();
     let q = match (&ep, &aid) {
@@ -133,6 +189,11 @@ mod tests {
         assert_eq!(ids("https://www.bilibili.tv/en/play/34613/341736"), Some((Some("341736".into()), None)));
         assert_eq!(ids("https://www.biliintl.com/en/play/34613/341736"), Some((Some("341736".into()), None)));
         assert_eq!(ids("https://www.bilibili.tv/en/anime"), None);
+        assert_eq!(series("https://www.bilibili.tv/en/play/34613").as_deref(), Some("34613"));
+        assert_eq!(series("https://www.bilibili.tv/en/media/1048837").as_deref(), Some("1048837"));
+        assert_eq!(series("https://www.biliintl.com/EN/play/34613").as_deref(), Some("34613"));
+        assert_eq!(series("https://www.bilibili.tv/en/play/34613/341736"), None);
+        assert_eq!(ids("https://www.bilibili.tv/en/play/34613"), None);
         assert_eq!(gateway_data(&serde_json::json!({"code": 10015001, "message": "x"})).unwrap_err().code, "GEO_BLOCKED");
         assert_eq!(gateway_data(&serde_json::json!({"code": 10004004})).unwrap_err().code, "LOGIN_REQUIRED");
         let p = serde_json::json!({"video": [{"video_resource": {"url": "https://up/v.m4s", "width": 1920, "height": 1080, "codecs": "avc1.640032", "bandwidth": 1500000},
