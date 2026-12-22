@@ -1040,7 +1040,10 @@ fn media_job(ctx: &mut Ctx, engine: &Arc<MaglevEngine>, mut media: Media, input:
     if let Some(r) = skip_reason(ctx, &media, origin) {
         return skipped(&media, r);
     }
-    site::expand_streams(engine, &ctx.http, o, &mut media);
+    if site::expand_streams(engine, &ctx.http, o, &mut media) {
+        let e = dx_core::extract::ExtractError::drm(&media.extractor);
+        return Produced::Done(json!({"ok": false, "code": e.code, "message": e.message, "input": input, "title": media.title}));
+    }
     if o.list_formats {
         ctx.printed.push(json!({"id": media.id, "title": media.title, "formats": media.formats}));
         eprintln!("{}", format_table(&media));

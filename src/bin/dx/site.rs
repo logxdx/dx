@@ -32,8 +32,10 @@ pub fn headers_for(http: &Http, o: &Opts, media: &Media, f: &Format) -> BTreeMap
 }
 
 /// Replaces each HLS/DASH manifest format with one format per variant the engine finds in it.
-pub fn expand_streams(engine: &Arc<MaglevEngine>, http: &Http, o: &Opts, media: &mut Media) {
+/// Returns true when every format was a DRM-protected manifest (all dropped): the media can't be downloaded.
+pub fn expand_streams(engine: &Arc<MaglevEngine>, http: &Http, o: &Opts, media: &mut Media) -> bool {
     let mut out = Vec::with_capacity(media.formats.len());
+    let mut drm = 0usize;
     for f in std::mem::take(&mut media.formats) {
         if f.protocol == Protocol::Https || f.variant_id.is_some() {
             out.push(f);
@@ -45,9 +47,17 @@ pub fn expand_streams(engine: &Arc<MaglevEngine>, http: &Http, o: &Opts, media: 
             h.insert(k.clone(), json!(v));
         }
         let probe = engine.probe_stream(&f.url, &json!({ "headers": h }).to_string(), 30_000);
-        let Ok(probe) = probe else {
-            out.push(f);
-            continue;
+        let probe = match probe {
+            Ok(p) => p,
+            // FairPlay/Widevine/PlayReady (`SAMPLE-AES`, an `skd://` key): nothing here dx can save.
+            Err(e) if e.code == dx_core::error::ErrorCode::StreamProtected => {
+                drm += 1;
+                continue;
+            }
+            Err(_) => {
+                out.push(f);
+                continue;
+            }
         };
         let p = serde_json::to_value(&probe).unwrap_or(Value::Null);
         if media.duration.is_none() {
@@ -129,7 +139,9 @@ pub fn expand_streams(engine: &Arc<MaglevEngine>, http: &Http, o: &Opts, media: 
             out.extend(extra);
         }
     }
+    let drm_only = drm > 0 && out.is_empty();
     media.formats = out;
+    drm_only
 }
 
 /// The prefix of `variant_id` that marks an audio track of a manifest (not a variant the engine can save alone).
