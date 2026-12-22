@@ -1,4 +1,5 @@
-//! Kick: live channels (`kick.com/<channel>`), past broadcasts (`kick.com/<channel>/videos/<uuid>`) and clips
+//! Kick: live channels (`kick.com/<channel>`), past broadcasts (`kick.com/<channel>/videos/<uuid>`), clips, and a
+//! channel's broadcast and clip lists (`kick.com/<channel>/videos`, `/clips`); clips
 //! (`kick.com/<channel>/clips/clip_...`, `kick.com/<channel>?clip=clip_...`), through the web app's public API.
 //! Subscriber-only broadcasts answer LOGIN_REQUIRED; a Cloudflare check answers BLOCKED.
 
@@ -13,6 +14,87 @@ enum Target {
     Live(String),
     Vod(String),
     Clip(String),
+    /// A channel's past broadcasts (`kick.com/<channel>/videos`, `?sort=views`).
+    Videos(String),
+    /// A channel's clips (`kick.com/<channel>/clips`, `?sort=view|date&range=day|week|month|all`).
+    Clips(String),
+}
+
+/// The channel's id and display name.
+async fn creator(http: &Http, slug: &str) -> Result<(String, Option<String>)> {
+    let d = http.get_json(&format!("https://kick.com/api/v2/channels/{slug}"), &accept()).await?;
+    let id = jstr(&d, &["id"]).ok_or_else(|| ExtractError::unavailable(format!("Kick: channel {slug} not found")))?;
+    Ok((id, jstr(&d, &["user", "username"])))
+}
+
+async fn channel_list(http: &Http, url: &str, slug: &str, clips: bool) -> Result<Extracted> {
+    let (cid, name) = creator(http, slug).await?;
+    let who = name.clone().unwrap_or_else(|| slug.to_string());
+    let mut entries = Vec::new();
+    let title;
+    if clips {
+        let sort = query_param(url, "sort").filter(|s| s == "view" || s == "date").unwrap_or_else(|| "view".into());
+        let range = query_param(url, "range").filter(|r| matches!(r.as_str(), "day" | "week" | "month" | "all")).unwrap_or_else(|| "week".into());
+        let range_label = match range.as_str() {
+            "day" => "Last Day",
+            "month" => "Last Month",
+            "all" => "All Time",
+            _ => "Last Week",
+        };
+        title = format!("{who} - Clips sorted by {} ({range_label})", if sort == "view" { "Views" } else { "Date" });
+        let api_sort = if sort == "view" { "views" } else { "date" };
+        let mut cursor: Option<String> = None;
+        for _ in 0..100 {
+            let mut api = format!("https://web.kick.com/api/v1/channels/{cid}/clips?sort={api_sort}&time={range}");
+            if let Some(c) = &cursor {
+                api.push_str(&format!("&cursor={}", crate::extract::util::enc(c)));
+            }
+            let d = http.get_json(&api, &accept()).await?;
+            for c in d["data"]["clips"].as_array().into_iter().flatten() {
+                let Some(id) = jstr(c, &["id"]) else { continue };
+                entries.push(crate::extract::Entry {
+                    url: format!("https://kick.com/{slug}/clips/{id}"),
+                    id: Some(id),
+                    title: jstr(c, &["title"]),
+                    duration: jnum(c, &["duration"]),
+                    uploader: jstr(c, &["channel", "username"]),
+                });
+            }
+            cursor = jstr(&d, &["data", "cursor"]);
+            if cursor.is_none() {
+                break;
+            }
+        }
+    } else {
+        let by_views = query_param(url, "sort").as_deref() == Some("views");
+        title = format!("{who} - Videos sorted by {}", if by_views { "Views" } else { "Date" });
+        let d = http.get_json(&format!("https://web.kick.com/api/v1/channels/{cid}/videos"), &accept()).await?;
+        let mut list = d["data"].as_array().cloned().unwrap_or_default();
+        if by_views {
+            list.sort_by_key(|v| std::cmp::Reverse(ju64(v, &["viewer_count"]).unwrap_or(0)));
+        }
+        entries = list
+            .iter()
+            .filter_map(|v| {
+                let id = jstr(v, &["id"])?;
+                Some(crate::extract::Entry {
+                    url: format!("https://kick.com/{slug}/videos/{id}"),
+                    id: Some(id),
+                    title: jstr(v, &["title"]),
+                    duration: jnum(v, &["duration"]).map(|d| if d > 1_000_000.0 { d / 1000.0 } else { d }),
+                    uploader: jstr(v, &["channel", "username"]),
+                })
+            })
+            .collect();
+    }
+    Ok(Extracted::Playlist(crate::extract::Playlist {
+        id: slug.to_string(),
+        title,
+        extractor: if clips { "kick:clips" } else { "kick:videos" }.into(),
+        webpage_url: url.to_string(),
+        uploader: name,
+        entries,
+    }))
 }
 
 pub fn matches(url: &str) -> bool {
@@ -32,6 +114,8 @@ fn target(url: &str) -> Option<Target> {
         [ch, "videos", id] if slug_ok(ch) && id.len() == 36 => Some(Target::Vod(id.to_string())),
         [ch, "clips", id] if slug_ok(ch) && id.starts_with("clip_") => Some(Target::Clip(id.to_string())),
         ["video", id] if id.len() == 36 => Some(Target::Vod(id.to_string())),
+        [ch, "videos"] if slug_ok(ch) => Some(Target::Videos(ch.to_ascii_lowercase())),
+        [ch, "clips"] if slug_ok(ch) => Some(Target::Clips(ch.to_ascii_lowercase())),
         [ch] if slug_ok(ch) => Some(Target::Live(ch.to_ascii_lowercase())),
         _ => None,
     }
@@ -43,13 +127,24 @@ fn accept() -> [(&'static str, &'static str); 1] {
 
 pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
     match target(url).ok_or_else(|| ExtractError::unsupported(url))? {
+        Target::Videos(slug) => channel_list(http, url, &slug, false).await,
+        Target::Clips(slug) => channel_list(http, url, &slug, true).await,
         Target::Clip(id) => {
             let (status, d) = http.get_json_status(&format!("https://kick.com/api/v2/clips/{id}"), &accept()).await?;
-            let c = &d["clip"];
+            let mut c = d["clip"].clone();
             if status >= 400 || !c.is_object() {
-                return Err(ExtractError::unavailable(format!("Kick: {}", jstr(&d, &["message"]).unwrap_or_else(|| "clip not found".into()))));
+                // The web app's v1 API knows clips the v2 one answers "Clip not found" for.
+                let (s1, d1) = http.get_json_status(&format!("https://web.kick.com/api/v1/clips/{id}"), &accept()).await?;
+                if s1 >= 400 || !d1["data"].is_object() {
+                    return Err(ExtractError::unavailable(format!("Kick: {}", jstr(&d, &["message"]).unwrap_or_else(|| "clip not found".into()))));
+                }
+                c = d1["data"].clone();
             }
-            let src = jstr(c, &["clip_url"]).or_else(|| jstr(c, &["video_url"])).ok_or_else(|| ExtractError::unavailable("Kick: clip without a video"))?;
+            let c = &c;
+            let src = jstr(c, &["playback_url"])
+                .or_else(|| jstr(c, &["clip_url"]))
+                .or_else(|| jstr(c, &["video_url"]))
+                .ok_or_else(|| ExtractError::unavailable("Kick: clip without a video"))?;
             let f = if src.contains(".m3u8") { Format::hls("hls", &src) } else { Format::http("http", &src, "mp4") };
             let ts = jstr(c, &["created_at"]).and_then(|t| unix_from_iso(&t));
             Ok(Extracted::Video(Media {
@@ -64,7 +159,7 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
                 duration: jnum(c, &["duration"]),
                 timestamp: ts,
                 upload_date: ts.map(date_from_unix),
-                view_count: ju64(c, &["views"]).or_else(|| ju64(c, &["view_count"])),
+                view_count: ju64(c, &["views"]).or_else(|| ju64(c, &["view_count"])).or_else(|| ju64(c, &["views_count"])),
                 like_count: ju64(c, &["likes"]).or_else(|| ju64(c, &["likes_count"])),
                 age_limit: c.get("is_mature").and_then(Value::as_bool).map(|m| if m { 18 } else { 0 }),
                 thumbnail: jstr(c, &["thumbnail_url"]),
@@ -154,6 +249,9 @@ mod tests {
         assert_eq!(target("https://kick.com/mxddy?clip=clip_01GYXVB5Y8PWAPWCWMSBCFB05X"), Some(Target::Clip("clip_01GYXVB5Y8PWAPWCWMSBCFB05X".into())));
         assert_eq!(target("https://kick.com/Coringa"), Some(Target::Live("coringa".into())));
         assert_eq!(target("https://kick.com/categories"), None);
-        assert_eq!(target("https://kick.com/xqc/videos"), None);
+        assert_eq!(target("https://kick.com/xqc/videos"), Some(Target::Videos("xqc".into())));
+        assert_eq!(target("https://kick.com/xqc/videos?sort=views"), Some(Target::Videos("xqc".into())));
+        assert_eq!(target("https://kick.com/xqc/clips?sort=date&range=day"), Some(Target::Clips("xqc".into())));
+        assert_eq!(target("https://kick.com/categories/videos"), None);
     }
 }

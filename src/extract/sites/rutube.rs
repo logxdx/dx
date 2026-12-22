@@ -1,13 +1,15 @@
 //! Rutube videos (`rutube.ru/video/<id>`, `/video/private/<id>?p=...`, `/play/embed/<id>`, `/live/video/<id>`): the
-//! video API gives the details, the play-options API the HLS ladder and subtitles.
+//! video API gives the details, the play-options API the HLS ladder and subtitles. Lists: tags (`/tags/video/<n>`),
+//! a person's videos (`/video/person/<n>`), playlists (`/plst/<n>`), channels (`/channel/<n>[/videos|/shorts]`, `/u/<slug>`).
 
 use crate::extract::util::{date_from_unix, host, jnum, jstr, path_parts, unix_from_iso};
 use crate::extract::{ExtractError, Extracted, Format, Http, Media, Result, Subtitle};
+use regex::Regex;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
 pub fn matches(url: &str) -> bool {
-    video_id(url).is_some()
+    video_id(url).is_some() || list_kind(url).is_some()
 }
 
 /// The 32-hex-digit id, or the numeric id of an old embed link (`/play/embed/6722881`).
@@ -108,7 +110,109 @@ fn subtitles_from(options: &Value) -> BTreeMap<String, Vec<Subtitle>> {
     subs
 }
 
+/// A Rutube video list: tags (`/tags/video/<n>`), a person's videos (`/video/person/<n>`), playlists (`/plst/<n>`),
+/// channels (`/channel/<n>[/videos|/shorts]`, `/u/<slug>[/...]`).
+enum List {
+    Tags(String),
+    Person(String),
+    Playlist(String),
+    /// (channel id or slug, is slug, section)
+    Channel(String, bool, Option<String>),
+}
+
+fn list_kind(url: &str) -> Option<List> {
+    if host(url) != "rutube.ru" {
+        return None;
+    }
+    let p = path_parts(url);
+    let rest: Vec<&str> = p.iter().map(String::as_str).collect();
+    let num = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
+    let section = |s: Option<&&str>| s.filter(|s| matches!(**s, "videos" | "shorts" | "playlists")).map(|s| s.to_string());
+    Some(match rest.as_slice() {
+        ["tags", "video", id, ..] if num(id) => List::Tags(id.to_string()),
+        ["video", "person", id, ..] if num(id) => List::Person(id.to_string()),
+        ["plst", id, ..] if num(id) => List::Playlist(id.to_string()),
+        ["channel", id, more @ ..] if num(id) => List::Channel(id.to_string(), false, section(more.first())),
+        ["u", slug, more @ ..] if slug.chars().all(|c| c.is_alphanumeric() || c == '_') => List::Channel(slug.to_string(), true, section(more.first())),
+        _ => return None,
+    })
+}
+
+async fn list(http: &Http, url: &str, kind: List) -> Result<Extracted> {
+    let (id, first, title, extractor) = match kind {
+        List::Tags(id) => (id.clone(), format!("https://rutube.ru/api/tags/video/{id}/?page=1&format=json"), None, "rutube:tags"),
+        List::Person(id) => (id.clone(), format!("https://rutube.ru/api/video/person/{id}/?page=1&format=json"), None, "rutube:person"),
+        List::Playlist(id) => {
+            let meta = http.get_json(&format!("https://rutube.ru/api/playlist/custom/{id}/?format=json"), &[]).await.unwrap_or_default();
+            (id.clone(), format!("https://rutube.ru/api/playlist/custom/{id}/videos?page=1&format=json"), jstr(&meta, &["title"]), "rutube:playlist")
+        }
+        List::Channel(key, is_slug, section) => {
+            if section.as_deref() == Some("playlists") {
+                return Err(ExtractError::unsupported(url));
+            }
+            let cid = if is_slug {
+                // `/u/<slug>`: the channel id is in the page's redux state.
+                let (_, page) = http.get_text(url, &[]).await?;
+                Regex::new(r#"channelIdBySlug[^{]*\{[^}]*?"channel_id"\s*:\s*(\d+)"#)
+                    .ok()
+                    .and_then(|r| r.captures(&page).map(|c| c[1].to_string()))
+                    .or_else(|| Regex::new(r#""channel_id"\s*:\s*(\d+)"#).ok().and_then(|r| r.captures(&page).map(|c| c[1].to_string())))
+                    .ok_or_else(|| ExtractError::unavailable("Rutube: channel not found"))?
+            } else {
+                key
+            };
+            let origin = match section.as_deref() {
+                Some("videos") => "rtb,rst,ifrm,rspa",
+                Some("shorts") => "rshorts",
+                _ => "",
+            };
+            let id = match &section {
+                Some(s) => format!("{cid}_{s}"),
+                None => cid.clone(),
+            };
+            (id, format!("https://rutube.ru/api/video/person/{cid}/?page=1&format=json&origin__type={}", crate::extract::util::enc(origin)), None, "rutube:channel")
+        }
+    };
+    let mut entries = Vec::new();
+    let mut next = Some(first);
+    let mut uploader = None;
+    // The API is slow (seconds a page) and tags hold thousands of videos: the first 20 pages.
+    for _ in 0..20 {
+        let Some(u) = next.take() else { break };
+        let page = http.get_json(&u, &[]).await?;
+        let results = page["results"].as_array().cloned().unwrap_or_default();
+        if results.is_empty() {
+            break;
+        }
+        for r in &results {
+            let Some(v) = jstr(r, &["video_url"]) else { continue };
+            uploader = uploader.or_else(|| jstr(r, &["author", "name"]));
+            entries.push(crate::extract::Entry {
+                url: v,
+                id: jstr(r, &["id"]),
+                title: jstr(r, &["title"]),
+                duration: jnum(r, &["duration"]),
+                uploader: jstr(r, &["author", "name"]),
+            });
+        }
+        if page["has_next"] == true {
+            next = jstr(&page, &["next"]);
+        }
+    }
+    Ok(Extracted::Playlist(crate::extract::Playlist {
+        title: title.or_else(|| uploader.clone()).unwrap_or_else(|| id.clone()),
+        id,
+        extractor: extractor.into(),
+        webpage_url: url.to_string(),
+        uploader,
+        entries,
+    }))
+}
+
 pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
+    if let Some(kind) = list_kind(url) {
+        return list(http, url, kind).await;
+    }
     let id = video_id(url).ok_or_else(|| ExtractError::unsupported(url))?;
     let key = private_key(url).map(|p| format!("&p={}", crate::extract::util::enc(&p))).unwrap_or_default();
     let (status, video) = http.get_json_status(&format!("https://rutube.ru/api/video/{id}/?format=json{key}"), &[]).await?;
@@ -183,6 +287,13 @@ mod tests {
         assert_eq!(video_id("https://rutube.ru/play/embed/6722881").as_deref(), Some("6722881"));
         assert_eq!(video_id("https://rutube.ru/video/person/123/"), None);
         assert_eq!(video_id("https://rutube.ru/channel/23491359/"), None);
+        assert!(matches!(list_kind("https://rutube.ru/tags/video/1800/"), Some(List::Tags(i)) if i == "1800"));
+        assert!(matches!(list_kind("https://rutube.ru/video/person/313878/"), Some(List::Person(i)) if i == "313878"));
+        assert!(matches!(list_kind("https://rutube.ru/plst/308547/"), Some(List::Playlist(i)) if i == "308547"));
+        assert!(matches!(list_kind("https://rutube.ru/channel/639184/videos/"), Some(List::Channel(i, false, Some(s))) if i == "639184" && s == "videos"));
+        assert!(matches!(list_kind("https://rutube.ru/channel/25902603/"), Some(List::Channel(_, false, None))));
+        assert!(matches!(list_kind("https://rutube.ru/u/rutube/videos/"), Some(List::Channel(s, true, _)) if s == "rutube"));
+        assert!(list_kind("https://rutube.ru/video/3eac3b4561676c17df9132a9a1e62e3e/").is_none());
         let o = serde_json::json!({
             "video_balancer": {"default": "https://bl.rutube.ru/route/x.m3u8?a=1", "m3u8": "https://bl.rutube.ru/route/x.m3u8?a=1"},
             "captions": [{"code": "ru", "file": "https://pic.rtbcdn.ru/subtitle/a.srt", "langTitle": "Русский"}]
