@@ -194,14 +194,15 @@ pub const NAMES: &[&str] = &[
     "linkedin:learning", "linkedin:learning:course", "loc", "mailru", "mailru:music", "mailru:music:search",
     "media.ccc.de", "media.ccc.de:lists", "mirrorcouk", "msn", "n-tv.de", "nationalgeographic:tv", "nbcolympics",
     "nest", "netease:mv", "netease:program", "netease:song", "nhkworld:program", "npr", "ocw.mit.edu", "onet",
-    "onet.tv:channel", "patreon:campaign", "pbs:kids", "pinterest:collection", "qqmusic", "qqmusic:mv", "rcs", "sapo",
-    "senate.gov:isvp", "sina", "slideshare", "soundcloud:set", "soundcloud:user", "steam:community:broadcast",
-    "tbsjp:playlist", "tbsjp:program", "techtv.mit.edu", "ted:playlist", "ted:series", "thesun", "theweatherchannel",
-    "tiktok:collection", "tiktok:live", "tiktok:user", "twitch:clips", "twitch:stream", "twitch:vod",
-    "twitter:amplify", "twitter:broadcast", "twitter:event", "twitter:spaces", "udemy", "udemy:course", "uol.com.br",
-    "usatoday", "vk:uservideos", "vk:wallpost", "vkplay", "voxmedia", "voxmedia:volume", "web.archive:youtube",
-    "weibo", "weibo:user", "wikimedia.org", "wppilot", "wppilot:channels", "xhamster", "xhamster:user", "xiaohongshu",
-    "yahoo:japannews", "yandexmusic:track", "youku", "youku:show", "zhihu", "zoom", "zoom:clips",
+    "onet.tv:channel", "patreon:campaign", "pbs:kids", "photobucket", "pinterest:collection", "pornhub", "qqmusic",
+    "qqmusic:mv", "rcs", "sapo", "senate.gov:isvp", "sina", "slideshare", "soundcloud:set", "soundcloud:user",
+    "spankbang", "steam:community:broadcast", "tbsjp:playlist", "tbsjp:program", "techtv.mit.edu", "ted:playlist",
+    "ted:series", "thesun", "theweatherchannel", "thisvid", "tiktok:collection", "tiktok:live", "tiktok:user",
+    "twitch:clips", "twitch:stream", "twitch:vod", "twitter:amplify", "twitter:broadcast", "twitter:event",
+    "twitter:spaces", "udemy", "udemy:course", "uol.com.br", "usatoday", "vk:uservideos", "vk:wallpost", "vkplay",
+    "voxmedia", "voxmedia:volume", "web.archive:youtube", "weibo", "weibo:user", "wikimedia.org", "wppilot",
+    "wppilot:channels", "xhamster", "xhamster:user", "xiaohongshu", "yahoo:japannews", "yandexmusic:track", "youku",
+    "youku:show", "youporn", "zhihu", "zoom", "zoom:clips",
     // -- end of generated names --
 ];
 
