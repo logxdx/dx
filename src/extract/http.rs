@@ -298,6 +298,20 @@ impl Http {
         r.text().await.map_err(|e| ExtractError::new("NETWORK", short_err(&e)))
     }
 
+    /// POST a form; the final URL (after redirects) and the raw body, for answers not in UTF-8.
+    pub async fn post_form_bytes(&self, url: &str, form: &[(&str, &str)], headers: &[(&str, &str)]) -> Result<(String, Vec<u8>)> {
+        let mut h = self.headers_for(url, headers);
+        h.insert(
+            reqwest::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/x-www-form-urlencoded"),
+        );
+        let body = url::form_urlencoded::Serializer::new(String::new()).extend_pairs(form).finish();
+        let r = self.send(self.client.post(url).headers(h).body(body), url).await?;
+        let final_url = r.url().to_string();
+        let bytes = r.bytes().await.map_err(|e| ExtractError::new("NETWORK", short_err(&e)))?;
+        Ok((final_url, bytes.to_vec()))
+    }
+
     /// The final URL and Content-Type of `url`, without reading the body (a HEAD, or a GET cut short).
     pub async fn probe(&self, url: &str, headers: &[(&str, &str)]) -> Result<(String, Option<String>, Option<u64>)> {
         let r = self.send(self.client.get(url).headers(self.headers_for(url, headers)), url).await?;

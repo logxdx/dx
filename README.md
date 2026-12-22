@@ -53,7 +53,8 @@ Twitch (VODs, clips, live), Kick (VODs, clips, live), Streamable, X/Twitter, Red
 Facebook (public videos and reels), Tumblr, Pinterest, 9GAG, Telegram (public channel posts), SoundCloud, Bandcamp,
 Mixcloud, archive.org, Bilibili, Niconico, Imgur, Coub, TED, Odysee/LBRY, BitChute, PeerTube (any instance),
 Mastodon (any instance), Threads, LinkedIn (public posts), Patreon (public posts), Substack (video and podcast posts),
-Medal.tv, GIPHY, Tenor, and the player platforms sites embed: JW Player, Brightcove, Wistia, Kaltura, Vidyard and Loom.
+Medal.tv, GIPHY, Tenor, VK Video (vk.com, vkvideo.ru), OK.ru, Rutube, Dzen, Naver TV, SOOP (AfreecaTV) VODs,
+Vidio, and the player platforms sites embed: JW Player, Brightcove, Wistia, Kaltura, Vidyard and Loom.
 The generic extractor reads any other page: a player of any site above embedded in it is handed to that site's
 extractor (several make a playlist), then JSON-LD `VideoObject`/`AudioObject`, `og:video`/`og:audio`,
 `<video>`/`<audio>` tags, HLS/DASH links in its scripts, and its oEmbed document. `dx extractors` lists them. Reddit

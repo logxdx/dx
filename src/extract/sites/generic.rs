@@ -188,7 +188,7 @@ pub fn find_embeds(page_url: &str, html: &str) -> Vec<String> {
 /// Two embeds of the same media compare equal (`?autoplay=1` and the like ignored).
 fn dedupe_key(u: &str) -> String {
     let Ok(p) = url::Url::parse(u) else { return u.to_string() };
-    let keep = ["v", "list", "h", "video", "channel", "clip", "videoId", "playlistId", "entry_id", "url", "id", "embed"];
+    let keep = ["v", "list", "h", "video", "channel", "clip", "videoId", "playlistId", "entry_id", "url", "id", "oid", "embed"];
     let q: Vec<String> = p.query_pairs().filter(|(k, _)| keep.contains(&k.as_ref())).map(|(k, v)| format!("{k}={v}")).collect();
     format!("{}{}?{}", util::host(u), p.path().trim_end_matches('/'), q.join("&"))
 }
