@@ -178,7 +178,11 @@ Real servers, 8 connections, median of 4 runs each (the internet link, not eithe
 
 GitHub's asset host answers on four addresses, one of which is black-holed from this network. aria2c waited 61 s on it
 in two of four runs; dx races a host's addresses once and keeps the one that answers. A tiny file costs dx about
-0.15 s in all against aria2c's 0.06 s (dx starts its engine and probes the link first).
+0.1 s in all against aria2c's 0.06 s (dx starts its engine and probes the link first; from a local server, 50 ms
+against 20 ms).
+
+BitTorrent, the Debian 13.8 netinst ISO (795 MB, from `.torrent`), whole file to a verified SHA-256: dx 41 s, 48 s,
+42 s and 57 s; aria2c 122 s, and in two other runs it got no data within 240–300 s (same machine, same hour).
 
 ## Output contract
 
