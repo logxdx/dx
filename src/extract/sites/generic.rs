@@ -174,12 +174,14 @@ pub fn find_embeds(page_url: &str, html: &str) -> Vec<String> {
     raw.extend(meta(html, &["twitter:player"]));
     let mut out: Vec<String> = raw.iter().filter_map(|r| embed_target(page_url, r)).collect();
     marker_embeds(html, &mut out);
+    player_marker_embeds(html, &mut out);
     let mut seen = HashSet::new();
     out.retain(|u| seen.insert(dedupe_key(u)));
     // Players that may only play on the site that embeds them get that page as their Referer.
     out.into_iter()
         .map(|u| match util::host(&u).as_str() {
             "player.vimeo.com" | "players.brightcove.net" | "fast.wistia.net" => util::smuggle_referer(&u, page_url),
+            h if player_embed_wants_referer(h) => util::smuggle_referer(&u, page_url),
             _ => u,
         })
         .collect()
@@ -468,6 +470,104 @@ pub fn from_html(page_url: &str, html: &str) -> Result<Extracted> {
         ..Default::default()
     }))
 }
+
+// ---- Player platforms and hosts (Mux, Cloudflare Stream, Bunny Stream, Dacast, SproutVideo, Vimeo OTT, ...) ----
+
+/// Script and custom-element embeds of the player platforms (their iframes are found by `find_embeds` already).
+fn player_marker_embeds(html: &str, out: &mut Vec<String>) {
+    static MUX: OnceLock<Regex> = OnceLock::new();
+    static CF_SCRIPT: OnceLock<Regex> = OnceLock::new();
+    static CF_TAG: OnceLock<Regex> = OnceLock::new();
+    static DACAST: OnceLock<Regex> = OnceLock::new();
+    static ATTR: OnceLock<Regex> = OnceLock::new();
+    let attr_re = re(&ATTR, r#"(?is)\b([a-z][a-z0-9-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')"#);
+    let attrs = |tag: &str| -> BTreeMap<String, String> {
+        attr_re
+            .captures_iter(tag)
+            .map(|c| (c[1].to_ascii_lowercase(), html_unescape(c.get(2).or(c.get(3)).map(|m| m.as_str()).unwrap_or(""))))
+            .collect()
+    };
+    // `<mux-player playback-id=... playback-token=... metadata-video-title=...>` (also `<mux-video>`).
+    for m in re(&MUX, r#"(?is)<mux-(?:player|video)\b[^>]*\bplayback-id\s*=[^>]*>"#).find_iter(html) {
+        let a = attrs(m.as_str());
+        let Some(id) = a.get("playback-id").filter(|i| !i.is_empty()) else { continue };
+        let title = a.get("metadata-video-title").or(a.get("title"));
+        out.push(super::mux::embed_link(id, a.get("playback-token").map(String::as_str), title.map(String::as_str)));
+    }
+    // Cloudflare Stream: the SDK script with `?video=<id>`, or its `<stream src="<id>">` element.
+    for c in re(
+        &CF_SCRIPT,
+        r#"(?:https?:)?//(?:embed\.|(?:watch|iframe|customer-\w+)\.)?(?:cloudflarestream\.com|videodelivery\.net|bytehighway\.net)/embed/[^"'?#\s]+\.js\?(?:[^"'#\s]*&)?video=([0-9a-f]{32}|eyJ[\w-]+\.[\w-]+\.[\w-]+)"#,
+    )
+    .captures_iter(html)
+    {
+        out.push(format!("https://watch.cloudflarestream.com/{}", &c[1]));
+    }
+    if html.contains("cloudflarestream.com") || html.contains("videodelivery.net") {
+        for m in re(&CF_TAG, r#"(?is)<stream\b[^>]*>"#).find_iter(html) {
+            if let Some(src) = attrs(m.as_str()).get("src").filter(|s| s.len() == 32 && s.chars().all(|c| c.is_ascii_hexdigit())) {
+                out.push(format!("https://watch.cloudflarestream.com/{src}"));
+            }
+        }
+    }
+    // Dacast's script embed: `player.dacast.com/js/player.js?contentId=<owner>-vod-<id>`.
+    for c in re(&DACAST, r#"player\.dacast\.com/js/player\.js\?contentId=([\w-]+-(?:vod|playlist)-[\w-]+)"#).captures_iter(html) {
+        out.extend(super::dacast::link_from_content_id(&c[1]));
+    }
+}
+
+/// Player hosts that may only play on the page that embeds them, so they get that page as Referer.
+fn player_embed_wants_referer(host: &str) -> bool {
+    matches!(
+        host,
+        "iframe.mediadelivery.net" | "player.mediadelivery.net" | "video.bunnycdn.com" | "videos.sproutvideo.com" | "embed.vhx.tv"
+    )
+}
+
+#[cfg(test)]
+mod player_tests {
+    use super::*;
+
+    #[test]
+    fn hands_player_platform_embeds_on() {
+        let html = r#"<title>Players</title>
+            <mux-player playback-id="KX01ZSZ8CXv5SVfVwMZKJTcuBcUQmo1ReS9U5JjoHm4k" metadata-video-title="TodoMVC with Datastar"></mux-player>
+            <iframe src="https://player.mux.com/KX01ZSZ8CXv5SVfVwMZKJTcuBcUQmo1ReS9U5JjoHm4k?autoplay=1"></iframe>
+            <script src="https://embed.cloudflarestream.com/embed/sdk.latest.js"></script><stream src="5d5bc37ffcf54c9b82e996823bffbb81" controls></stream>
+            <iframe src="https://customer-aw5py76sw8wyqzmh.cloudflarestream.com/2463f6d3e06fa29710a337f5f5389fd8/iframe"></iframe>
+            <iframe src="https://iframe.mediadelivery.net/embed/113933/e73edec1-e381-4c8b-ae73-717a140e0924?autoplay=false"></iframe>
+            <iframe src="https://embed.api.video/vod/vi4blUQJFrYWbaG44NChkH27"></iframe>
+            <iframe src="https://videopress.com/embed/kUJmAcSf?hd=1&amp;cover=1"></iframe>
+            <iframe src="https://demo.hosted.panopto.com/Panopto/Pages/Embed.aspx?id=26b3ae9e-4a48-4dcc-96ba-0befba08a0fb&autoplay=false"></iframe>
+            <script src="https://player.dacast.com/js/player.js?contentId=acae82153ef4d7a7344ae4eaa86af534-vod-1c6143e3-5a06-371d-8695-19b96ea49090"></script>
+            <iframe src="https://embed.vhx.tv/videos/2251259?api=1"></iframe>"#;
+        let Extracted::Playlist(pl) = from_html("https://blog.example/p", html).unwrap() else { panic!() };
+        let urls: Vec<_> = pl.entries.iter().map(|e| e.url.as_str()).collect();
+        let r = "#dx-referer=https%3A%2F%2Fblog.example%2Fp";
+        assert_eq!(
+            urls,
+            vec![
+                "https://player.mux.com/KX01ZSZ8CXv5SVfVwMZKJTcuBcUQmo1ReS9U5JjoHm4k?autoplay=1".to_string(),
+                "https://customer-aw5py76sw8wyqzmh.cloudflarestream.com/2463f6d3e06fa29710a337f5f5389fd8/iframe".into(),
+                format!("https://iframe.mediadelivery.net/embed/113933/e73edec1-e381-4c8b-ae73-717a140e0924?autoplay=false{r}"),
+                "https://embed.api.video/vod/vi4blUQJFrYWbaG44NChkH27".into(),
+                "https://videopress.com/embed/kUJmAcSf?hd=1&cover=1".into(),
+                "https://demo.hosted.panopto.com/Panopto/Pages/Embed.aspx?id=26b3ae9e-4a48-4dcc-96ba-0befba08a0fb&autoplay=false".into(),
+                format!("https://embed.vhx.tv/videos/2251259?api=1{r}"),
+                "https://watch.cloudflarestream.com/5d5bc37ffcf54c9b82e996823bffbb81".into(),
+                "https://iframe.dacast.com/vod/acae82153ef4d7a7344ae4eaa86af534/1c6143e3-5a06-371d-8695-19b96ea49090".into(),
+            ]
+        );
+        // A lone `<mux-player>` keeps its title in the link.
+        let html = r#"<mux-player playback-id="JBuasdg35Hw7tYmTe9k68QLPQKixL300YsWHDz5Flit8" metadata-video-title="Demo"></mux-player>"#;
+        match from_html("https://muxvideo.example/", html).unwrap() {
+            Extracted::Url { url } => assert_eq!(url, "https://player.mux.com/JBuasdg35Hw7tYmTe9k68QLPQKixL300YsWHDz5Flit8?metadata-video-title=Demo"),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+// ---- end of player platforms ----
 
 #[cfg(test)]
 mod tests {

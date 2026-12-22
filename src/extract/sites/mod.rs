@@ -4,6 +4,7 @@
 //! Every site module has the same two functions: `matches(url) -> bool` and
 //! `async extract(http, url) -> Result<Extracted>`.
 
+pub mod apivideo;
 pub mod applepodcasts;
 pub mod archive_org;
 pub mod ard;
@@ -17,13 +18,16 @@ pub mod bilibili_intl;
 pub mod bitchute;
 pub mod bluesky;
 pub mod brightcove;
+pub mod bunnycdn;
 pub mod buzzsprout;
 pub mod castbox;
 pub mod catbox;
 pub mod cbc;
+pub mod cloudflarestream;
 pub mod cnn;
 pub mod coub;
 pub mod cspan;
+pub mod dacast;
 pub mod dailymotion;
 pub mod dropbox;
 pub mod drtv;
@@ -53,6 +57,7 @@ pub mod medaltv;
 pub mod mega;
 pub mod mediafire;
 pub mod mixcloud;
+pub mod mux;
 pub mod naver;
 pub mod nhk;
 pub mod niconico;
@@ -61,6 +66,7 @@ pub mod nrk;
 pub mod odysee;
 pub mod okru;
 pub mod onedrive;
+pub mod panopto;
 pub mod patreon;
 pub mod pbs;
 pub mod peertube;
@@ -75,6 +81,7 @@ pub mod soop;
 pub mod soundcloud;
 pub mod spotify;
 pub mod spreaker;
+pub mod sproutvideo;
 pub mod streamable;
 pub mod substack;
 pub mod svt;
@@ -87,6 +94,9 @@ pub mod tumblr;
 pub mod tunein;
 pub mod twitch;
 pub mod twitter;
+pub mod uplynk;
+pub mod vhx;
+pub mod videopress;
 pub mod vidio;
 pub mod vidyard;
 pub mod vimeo;
@@ -117,6 +127,8 @@ pub const NAMES: &[&str] = &[
     "hearthis.at:artist", "audioboom", "audioboom:channel", "iheartradio", "iheartradio:podcast", "tunein:station",
     "tunein:podcast", "tunein:podcast:program", "freesound", "jamendo", "jamendo:album", "castbox", "castbox:channel",
     "pocketcasts", "pocketcasts:podcast", "spreaker", "spreaker:show", "buzzsprout", "libsyn", "spotify",
+    // Player platforms.
+    "cloudflarestream", "mux", "bunnycdn", "apivideo", "videopress", "panopto", "panopto:playlist", "vhx:embed", "dacast:vod", "dacast:playlist", "uplynk", "sproutvideo",
     "generic",
 ];
 
@@ -139,6 +151,7 @@ pub fn claims(url: &str) -> bool {
         linkedin, giphy, tenor, flickr, medaltv, patreon, substack, googledrive, dropbox, onedrive, mediafire,
         pixeldrain, catbox, wetransfer, mega, rutube, vk, okru, dzen, naver, soop, vidio, ard, zdf, arte, francetv, rai, rtve, svt, nrk, drtv, yle, cbc, pbs, cspan, nhk, cnn, bbc
     ) || audio_claims(url)
+        || player_claims(url)
 }
 
 /// Podcast and audio sites.
@@ -147,6 +160,11 @@ fn audio_claims(url: &str) -> bool {
         url, feed, applepodcasts, audius, hearthis, audioboom, iheart, tunein, freesound, jamendo, castbox,
         pocketcasts, spreaker, buzzsprout, libsyn, spotify
     )
+}
+
+/// Video player platforms and hosts that other sites embed.
+fn player_claims(url: &str) -> bool {
+    any_matches!(url, cloudflarestream, mux, bunnycdn, apivideo, videopress, panopto, vhx, dacast, uplynk, sproutvideo)
 }
 
 pub async fn extract_once(http: &Http, url: &str) -> Result<Extracted> {
@@ -161,6 +179,7 @@ pub async fn extract_once(http: &Http, url: &str) -> Result<Extracted> {
         url, http, feed, applepodcasts, audius, hearthis, audioboom, iheart, tunein, freesound, jamendo, castbox,
         pocketcasts, spreaker, buzzsprout, libsyn, spotify
     );
+    route!(url, http, cloudflarestream, mux, bunnycdn, apivideo, videopress, panopto, vhx, dacast, uplynk, sproutvideo);
     // PeerTube runs on any host, so its links are recognised by shape; a look-alike elsewhere goes on to `generic`.
     if peertube::matches(url) {
         match peertube::extract(http, url).await {
