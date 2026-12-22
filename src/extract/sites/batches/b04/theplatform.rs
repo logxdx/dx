@@ -77,8 +77,22 @@ pub fn exception_error(site: &str, exc: &str, text: &str) -> ExtractError {
 pub async fn smil(http: &Http, path: &str, query: &str) -> Result<Smil> {
     let sep = if query.is_empty() { "" } else { "&" };
     let url = format!("https://link.theplatform.com/s/{path}?{query}{sep}format=SMIL");
-    let (_, xml) = http.get_text(&url, &[]).await?;
-    parse_smil(&xml)
+    // An error answer (geo block, expired release) may come with a 4xx status and still explain itself in SMIL.
+    let r = http
+        .client()
+        .get(&url)
+        .header("User-Agent", &http.user_agent)
+        .send()
+        .await
+        .map_err(|e| ExtractError::new("NETWORK", format!("ThePlatform: {e}")))?;
+    let status = r.status().as_u16();
+    let xml = r.text().await.map_err(|e| ExtractError::new("NETWORK", e.to_string()))?;
+    match parse_smil(&xml) {
+        Ok(s) => Ok(s),
+        Err(_) if status == 404 || status == 410 => Err(ExtractError::unavailable("ThePlatform: this video is no longer available")),
+        Err(_) if status >= 400 => Err(ExtractError::new("HTTP_STATUS", format!("ThePlatform answered {status}"))),
+        Err(e) => Err(e),
+    }
 }
 
 /// The `format=preview` metadata of a release (empty when it can't be read).
@@ -173,6 +187,12 @@ pub async fn nbcu_hls(http: &Http, site: &str, path: &str, query: &str) -> Resul
     }
     if url.contains("/mpeg_cenc") || url.contains("/mpeg_cbcs") {
         return Err(ExtractError::drm(site));
+    }
+    // NBCUniversal's CDNs refuse the playlist (403) outside the US even when mpx itself didn't.
+    if let Ok(r) = http.client().get(&url).header("User-Agent", &http.user_agent).send().await {
+        if r.status().as_u16() == 403 {
+            return Err(ExtractError::new("GEO_BLOCKED", format!("{site}: this video plays only in the US")));
+        }
     }
     Ok((url, first))
 }

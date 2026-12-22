@@ -240,7 +240,22 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
         Kind::Watch(id) => watch(http, &id, url).await,
         Kind::Cricinfo(id) => cricinfo(http, &id, url).await,
         Kind::Article => {
-            let (_, html) = http.get_text(url, &[]).await?;
+            // ESPN's CDN may answer an AWS WAF challenge (202, empty body) instead of the page.
+            let mut rb = http.client().get(url).header("User-Agent", &http.user_agent).header("Accept-Language", "en-US,en;q=0.9");
+            if let Some(c) = http.cookie_header(url) {
+                rb = rb.header("Cookie", c);
+            }
+            let r = rb
+                .send()
+                .await
+                .map_err(|e| ExtractError::new("NETWORK", format!("{url}: {e}")))?;
+            if r.headers().contains_key("x-amzn-waf-action") {
+                return Err(ExtractError::blocked("ESPN"));
+            }
+            if !r.status().is_success() {
+                return Err(ExtractError::new(if r.status().as_u16() == 404 { "NOT_FOUND" } else { "HTTP_STATUS" }, format!("{url} answered {}", r.status())));
+            }
+            let html = r.text().await.map_err(|e| ExtractError::new("NETWORK", e.to_string()))?;
             let id = article_clip(&html).ok_or_else(|| ExtractError::unavailable("ESPN: no video on this page"))?;
             clip(http, &id).await
         }

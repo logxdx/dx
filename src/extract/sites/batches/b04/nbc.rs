@@ -272,10 +272,10 @@ fn station_video_data(html: &str) -> Value {
     Value::Object(out)
 }
 
-/// A key of the station's video data, or of its `video` / `meta` objects.
+/// A key of the station's video data, or of its `video.meta` object.
 fn station_field(v: &Value, keys: &[&str]) -> Option<String> {
     for k in keys {
-        for base in [v, &v["video"], &v["meta"]] {
+        for base in [v, &v["video"]["meta"], &v["video"], &v["meta"]] {
             if let Some(s) = base.get(*k).and_then(|x| x.as_str().map(str::to_string).or_else(|| x.as_u64().map(|n| n.to_string()))).filter(|s| !s.is_empty()) {
                 return Some(s);
             }
@@ -450,6 +450,7 @@ mod tests {
         let d = station_video_data(st);
         assert_eq!(station_field(&d, &["title"]).as_deref(), Some("Highs"));
         assert_eq!(station_field(&d, &["mp4_url"]).as_deref(), Some("https://a/x-1080p.mp4"));
+        assert_eq!(station_field(&d, &["pid_streaming_web_high", "mpx_pid"]).as_deref(), Some("abc"));
         assert_eq!(station_field(&d, &["mpx_is_livestream"]).as_deref(), Some("0"));
         assert_eq!(strip_tags("<p>Today &amp; tomorrow</p>"), "Today & tomorrow");
     }
