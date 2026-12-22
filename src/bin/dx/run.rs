@@ -722,6 +722,26 @@ impl Runner {
                         finished.push((i, v));
                     }
                 }
+                "error" if item["error"]["code"].as_str() == Some("STREAM_LIVE") && matches!(t.spec, JobSpec::Link { .. }) => {
+                    // A live stream: recorded on a thread of its own until it ends, --timeout or Ctrl-C.
+                    let JobSpec::Link { url, folder, name, headers, stream, parts, .. } = &t.spec else { continue };
+                    let opts = link_options(&self.o, url, folder, name, headers, stream, parts).to_string();
+                    let fname = name.clone().or_else(|| item["name"].as_str().map(String::from)).unwrap_or_else(|| "live.mp4".into());
+                    let out = folder.join(&fname);
+                    let _ = engine.remove_download(&t.id, false);
+                    // Stop a little before the call's deadline (5% of it, 1 to 10 s) to join the tracks in time.
+                    let deadline = self.o.timeout.filter(|s| *s > 0).map(|s| {
+                        let t = Duration::from_secs(s);
+                        self.started + t.saturating_sub((t / 20).clamp(Duration::from_secs(1), Duration::from_secs(10)))
+                    });
+                    let mut v = json!({"ok": true, "kind": t.kind().as_str(), "id": t.id, "input": t.input, "name": fname, "folder": folder.to_string_lossy()});
+                    for (k, x) in &t.extra {
+                        v.as_object_mut().unwrap().entry(k.clone()).or_insert(x.clone());
+                    }
+                    let (e2, u2, show) = (engine.clone(), url.clone(), !self.every.is_zero());
+                    spawned.push((t.id.clone(), std::thread::spawn(move || live_job(e2, u2, opts, out, deadline, show, v))));
+                    finished.push((i, Value::Null));
+                }
                 "error" | "needs_link" => {
                     // Another mirror of the same file first, then one fresh try, then the error.
                     let JobSpec::Link { mirrors, folder, name, headers, stream, parts, .. } = &t.spec else { continue };
@@ -926,6 +946,94 @@ impl Runner {
     }
 }
 
+/// Ctrl-C during a live recording: stop recording and keep what was recorded. A second Ctrl-C quits at once.
+static LIVE_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(unix)]
+fn stop_live_on_ctrl_c() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    extern "C" fn on_int(_: libc::c_int) {
+        if LIVE_STOP.swap(true, Ordering::SeqCst) {
+            unsafe { libc::_exit(130) };
+        }
+    }
+    ONCE.call_once(|| unsafe {
+        libc::signal(libc::SIGINT, on_int as extern "C" fn(libc::c_int) as libc::sighandler_t);
+    });
+}
+
+#[cfg(not(unix))]
+fn stop_live_on_ctrl_c() {}
+
+/// Records a live stream, joins its tracks into `out` and post-processes it like any download.
+fn live_job(engine: Arc<MaglevEngine>, url: String, opts: String, out: PathBuf, deadline: Option<Instant>, show: bool, mut v: Value) -> Value {
+    stop_live_on_ctrl_c();
+    let bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let rec = {
+        let (b2, done) = (bytes.clone(), Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let d2 = done.clone();
+        let ticker = show.then(|| {
+            std::thread::spawn(move || {
+                let t0 = Instant::now();
+                while !d2.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(500));
+                    if t0.elapsed().as_millis() % 5000 < 500 {
+                        eprintln!("{}", json!({"live": true, "recorded_bytes": b2.load(Ordering::Relaxed), "secs": t0.elapsed().as_secs()}));
+                    }
+                }
+            })
+        });
+        let r = engine.record_live(&url, &opts, &out, &LIVE_STOP, deadline, &bytes);
+        done.store(true, Ordering::Relaxed);
+        if let Some(t) = ticker {
+            let _ = t.join();
+        }
+        r
+    };
+    let rec = match rec {
+        Ok(r) => r,
+        Err(e) => {
+            v["ok"] = json!(false);
+            v["code"] = json!("STREAM_LIVE");
+            v["message"] = json!(e.message);
+            crate::post::discard(&v);
+            if let Some(o) = v.as_object_mut() {
+                o.remove(crate::post::KEY);
+            }
+            return v;
+        }
+    };
+    let paths: Vec<&Path> = rec.tracks.iter().map(|t| t.path.as_path()).collect();
+    let joined = if paths.len() == 1 { dx_core::mux::remux_single(paths[0], &out) } else { dx_core::mux::remux_files(&paths, &out) };
+    let live = json!({
+        "ended": rec.ended,
+        "stopped": if rec.ended { None } else if LIVE_STOP.load(Ordering::Relaxed) { Some("ctrl-c") } else { Some("timeout") },
+        "seconds": (rec.seconds * 10.0).round() / 10.0,
+        "segments": rec.tracks.iter().map(|t| t.segments).max().unwrap_or(0),
+        "skipped_segments": rec.tracks.iter().map(|t| t.skipped).sum::<u64>(),
+    });
+    v["live"] = live;
+    if let Err(e) = joined {
+        v["ok"] = json!(false);
+        v["code"] = json!("MUX_FAILED");
+        v["message"] = json!(format!("the recording is kept as its tracks: {e}"));
+        v["files"] = json!(paths.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>());
+        if let Some(o) = v.as_object_mut() {
+            o.remove(crate::post::KEY);
+        }
+        return v;
+    }
+    for p in &paths {
+        let _ = std::fs::remove_file(p);
+    }
+    v["files"] = json!([out.to_string_lossy()]);
+    v["bytes"] = json!(std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0));
+    if v.get(crate::post::KEY).is_some() {
+        return crate::post::run(v);
+    }
+    v
+}
+
 /// Runs everything `next` produces, at most `jobs` at once, until all are done or the deadline passes. Returns the
 /// results in the order the jobs finished, and whether the deadline passed.
 /// `on_done` sees each result as it comes (to record it in the archive, run hooks, ...), before it is kept.
@@ -967,10 +1075,21 @@ pub fn run_all(engine: &Arc<MaglevEngine>, o: &Opts, mut next: impl FnMut() -> O
             }
         }
         if deadline.is_some_and(|d| Instant::now() >= d) {
-            for v in runner.time_out() {
+            let timed_out = runner.time_out();
+            let any = !timed_out.is_empty();
+            for v in timed_out {
                 keep(v, &mut results);
             }
-            return (results, true);
+            // Post-processing and live recordings (which stop at the deadline themselves) finish what they hold.
+            while runner.post_busy() {
+                std::thread::sleep(POLL);
+                if let Ok(done) = runner.step() {
+                    for (_, v) in done {
+                        keep(v, &mut results);
+                    }
+                }
+            }
+            return (results, any || !exhausted);
         }
         // Done now: no last sleep before saying so.
         if exhausted && runner.active.is_empty() && !runner.post_busy() {

@@ -1270,6 +1270,21 @@ impl MaglevEngine {
         self.run(limit, self.downloads.probe_stream(url, options_json))?
     }
 
+    /// Records a live HLS stream into `<out_base>.live<N>.<ts|mp4>` (one file per track) until it ends, `deadline`
+    /// or `stop` is set. Blocks; call it from a thread of its own.
+    pub fn record_live(
+        &self,
+        url: &str,
+        options_json: &str,
+        out_base: &std::path::Path,
+        stop: &std::sync::atomic::AtomicBool,
+        deadline: Option<std::time::Instant>,
+        bytes: &std::sync::atomic::AtomicU64,
+    ) -> Result<crate::http_dl::stream::live::LiveOut, EngineError> {
+        let s = crate::http_dl::stream::live::LiveStop { flag: stop, deadline };
+        self.run(Duration::from_secs(30 * 24 * 3600), self.downloads.record_live(url, options_json, out_base, &s, bytes))?
+    }
+
     /// The connection test of pull request builds: one request for a found file over each protocol of the downloader
     /// (`http_dl::driver::conn_test`). Nothing is stored. Kotlin calls it only when the build has debug hooks.
     pub fn test_connection(

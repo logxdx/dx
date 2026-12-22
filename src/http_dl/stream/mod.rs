@@ -13,6 +13,7 @@
 pub mod dash;
 pub mod fetch;
 pub mod hls;
+pub mod live;
 pub mod plan;
 
 pub use plan::StreamProbe;
@@ -488,15 +489,31 @@ fn track_of(role: TrackRole, plan: &MediaPlan) -> TrackPlan {
 pub async fn probe(ctx: &fetch::ReqCtx, url: &str, playlist_query: &str) -> Result<plan::StreamProbe, ResolveFail> {
     let (text, final_url) = fetch::fetch_text(ctx, url).await?;
     match detect(&text)? {
-        Detected::Hls => match hls::parse(&text, &final_url)? {
+        Detected::Hls if !matches!(hls::parse(&text, &final_url), Err(StreamError::Live)) => match hls::parse(&text, &final_url)? {
             hls::Doc::Master(m) => {
                 // One media playlist is read for the length (and to refuse a live or encrypted stream early).
                 let best = plan::best_hls_variant(&m).ok_or(StreamError::Unsupported)?;
-                let media = fetch_media(ctx, &with_query(&best.uri, playlist_query)).await?;
-                Ok(plan::probe_hls_master(&m, media.duration_sec))
+                match fetch_media(ctx, &with_query(&best.uri, playlist_query)).await {
+                    Ok(media) => Ok(plan::probe_hls_master(&m, media.duration_sec)),
+                    // A live stream: its variants are listed (no length) so one can be picked and recorded.
+                    Err(ResolveFail::Stream(StreamError::Live)) => {
+                        let mut p = plan::probe_hls_master(&m, 0.0);
+                        p.live = true;
+                        Ok(p)
+                    }
+                    Err(e) => Err(e),
+                }
             }
             hls::Doc::Media(p) => Ok(plan::probe_hls_media(&p)),
         },
+        Detected::Hls => {
+            // A live media playlist given directly: one variant, no length.
+            let w = hls::parse_live(&text, &final_url)?;
+            let mut p = plan::probe_hls_media(&w.plan);
+            p.duration_sec = 0.0;
+            p.live = true;
+            Ok(p)
+        }
         Detected::Dash => {
             let d = dash::parse(&text, &final_url)?;
             Ok(plan::probe_dash(&d))

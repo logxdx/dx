@@ -236,6 +236,36 @@ fn parse_master(lines: &[&str], base: &str) -> Result<Master, StreamError> {
 }
 
 fn parse_media(lines: &[&str], base: &str) -> Result<MediaPlan, StreamError> {
+    let w = parse_window(lines, base)?;
+    if !w.ended {
+        return Err(StreamError::Live);
+    }
+    Ok(w.plan)
+}
+
+/// What a media playlist lists right now: a live one (no `#EXT-X-ENDLIST`) is read again and again for new segments.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Window {
+    pub plan: MediaPlan,
+    /// The media sequence number of `plan.segments[0]`.
+    pub first_seq: u64,
+    /// `#EXT-X-ENDLIST` is there: no segment will be added.
+    pub ended: bool,
+    /// `#EXT-X-TARGETDURATION` (seconds), else 0.
+    pub target_sec: f64,
+}
+
+/// A media playlist, live or not.
+pub fn parse_live(text: &str, base: &str) -> Result<Window, StreamError> {
+    let lines = data_lines(text);
+    if lines.first().map(|l| l.starts_with("#EXTM3U")) != Some(true) || lines.iter().any(|l| l.starts_with("#EXT-X-STREAM-INF")) {
+        return Err(StreamError::Unsupported);
+    }
+    parse_window(&lines, base)
+}
+
+fn parse_window(lines: &[&str], base: &str) -> Result<Window, StreamError> {
+    let mut target_sec = 0.0_f64;
     let mut media_seq: u64 = 0;
     let mut key: Option<KeyState> = None;
     let mut map: Option<(String, Option<(u64, u64)>, Option<KeyState>)> = None;
@@ -273,6 +303,8 @@ fn parse_media(lines: &[&str], base: &str) -> Result<MediaPlan, StreamError> {
             pending_range = Some(parse_byterange(rest).ok_or(StreamError::Unsupported)?);
         } else if l.starts_with("#EXT-X-ENDLIST") {
             endlist = true;
+        } else if let Some(rest) = l.strip_prefix("#EXT-X-TARGETDURATION:") {
+            target_sec = rest.trim().parse().unwrap_or(0.0);
         } else if l.starts_with("#EXT-X-I-FRAMES-ONLY") {
             return Err(StreamError::Unsupported);
         } else if l.starts_with('#') {
@@ -304,9 +336,6 @@ fn parse_media(lines: &[&str], base: &str) -> Result<MediaPlan, StreamError> {
     if segments.is_empty() {
         return Err(StreamError::Unsupported);
     }
-    if !endlist {
-        return Err(StreamError::Live);
-    }
     let init = match map {
         Some((url, range, k)) => {
             // The init segment uses the key in effect where the map tag stood; with no IV, the sequence number of
@@ -318,7 +347,7 @@ fn parse_media(lines: &[&str], base: &str) -> Result<MediaPlan, StreamError> {
         None => None,
     };
     let fmp4 = init.is_some() || segments.first().map(|s| is_fmp4_name(&s.url)).unwrap_or(false);
-    Ok(MediaPlan { init, segments, duration_sec: duration, fmp4 })
+    Ok(Window { plan: MediaPlan { init, segments, duration_sec: duration, fmp4 }, first_seq: media_seq, ended: endlist, target_sec })
 }
 
 #[cfg(test)]
@@ -409,6 +438,14 @@ https://other.test/360.m3u8\n";
     fn byterange_without_offset_and_no_previous_is_unsupported() {
         let text = "#EXTM3U\n#EXTINF:2,\n#EXT-X-BYTERANGE:500\nf.ts\n#EXT-X-ENDLIST";
         assert_eq!(media(text), Err(StreamError::Unsupported));
+    }
+
+    #[test]
+    fn a_live_window_reads_its_sequence_and_target() {
+        let text = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:120\n#EXTINF:6,\na.ts\n#EXTINF:6,\nb.ts";
+        let w = parse_live(text, BASE).unwrap();
+        assert_eq!((w.first_seq, w.ended, w.target_sec, w.plan.segments.len()), (120, false, 6.0, 2));
+        assert!(parse_live(&format!("{text}\n#EXT-X-ENDLIST"), BASE).unwrap().ended);
     }
 
     #[test]

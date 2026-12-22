@@ -38,7 +38,7 @@ cp target/release/dx ~/.local/bin/
 | --- | --- |
 | A page on a supported site, or any page with a `<video>`/player/manifest in it | Site extraction, then the chosen format(s) |
 | `ytsearchN:query` | The first N YouTube results |
-| `http(s)://….m3u8` / `….mpd` | HLS / DASH stream: picks a quality, decrypts AES-128 HLS, saves one MP4 |
+| `http(s)://….m3u8` / `….mpd` | HLS / DASH stream: picks a quality, decrypts AES-128 HLS, saves one MP4; a live HLS stream is recorded |
 | `magnet:?…`, a 40-hex info hash, a `.torrent` path or URL | Torrent (librqbit): DHT, trackers, web seeds, `--files` |
 | `….meta4` / `….metalink` (file or URL) | Metalink 3/4: every file, mirrors by priority, strongest hash checked |
 | `ftp://[user[:pass]@]host/path` | FTP: passive, split over several connections, resumable |
@@ -87,9 +87,8 @@ checks it. SharePoint/OneDrive-for-Business video links (`/:v:/`) download throu
 **Live, social and education:** Picarto (live channels and recordings), Bilibili live rooms, AcFun, Huya videos,
 Steam store trailers (a game page is a playlist of its trailers), Snapchat Spotlight, RedGifs, iFunny, Imgflip GIFs,
 CapCut template previews, the NASA Image and Video Library and NASA+, Nebula (videos offered as free samples without
-an account; the rest with `--cookies` from a signed-in browser, else `LOGIN_REQUIRED`) and Big Think. Live channels
-(Picarto, Bilibili) are recorded from their progressive MP4/FLV stream until stopped or `--timeout`, since the stream
-downloader refuses HLS playlists that have no end. MIT OpenCourseWare and Smithsonian Magazine pages go to YouTube
+an account; the rest with `--cookies` from a signed-in browser, else `LOGIN_REQUIRED`) and Big Think. Picarto and
+Bilibili live channels list their progressive MP4/FLV stream first; their HLS can be recorded too (`-f hls...`). MIT OpenCourseWare and Smithsonian Magazine pages go to YouTube
 through the generic extractor. Huya live rooms answer `BLOCKED` (their stream links need a signature the web player
 computes).
 
@@ -108,6 +107,12 @@ Independent and CNBC (also as MP3). Vice's videos are YouTube embeds, which the 
   `--format-sort-force` and `--prefer-free-formats`. `--check-formats` tries each picked file with a one-byte request
   and picks again without a dead one. The audio half of a `+` join is always an audio-only format, and a video
   variant and an audio track of the same HLS/DASH manifest are joined in one stream download.
+- **Live streams:** a live HLS stream (a YouTube, Twitch or Kick live, a `.m3u8` with no end) is recorded from a few
+  segments behind the live edge, as ffmpeg starts, until the stream ends, `--timeout` (it stops a little before, to
+  join the tracks in time) or Ctrl-C (a second Ctrl-C quits at once). The quality is picked like any stream's, a
+  separate audio rendition is recorded alongside, AES-128 segments are decrypted, and the tracks are joined into one
+  MP4/MKV that goes through the post-processors. The result has `live: {ended, stopped, seconds, segments,
+  skipped_segments}`. Like yt-dlp without `--live-from-start`, nothing before the live edge is fetched.
 - **Output templates:** `-o '%(title)s [%(id)s].%(ext)s'` with yt-dlp's field names, `%(field)05d`-style formats,
   `-P/--paths` (also `-P subtitle:`, `thumbnail:`, `description:`, `infojson:`, `link:`, `chapter:`),
   `-o chapter:TEMPLATE`, `--restrict-filenames`, `--windows-filenames` and `--trim-filenames`.

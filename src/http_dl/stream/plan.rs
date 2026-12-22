@@ -39,6 +39,9 @@ pub struct StreamProbe {
     pub duration_sec: f64,
     pub variants: Vec<VariantOut>,
     pub audio_tracks: Vec<AudioOut>,
+    /// A live stream (its playlists have no end): it can only be recorded (`stream::live`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub live: bool,
 }
 
 /// Longest duration a size is estimated for: 24 hours. A video-on-demand playlist that adds up to more has a wrong
@@ -136,7 +139,7 @@ pub fn probe_hls_master(m: &Master, duration_sec: f64) -> StreamProbe {
         seen.push(key);
         audio_tracks.push(AudioOut { id: format!("a{}", a.index), lang: a.lang.clone(), name: a.name.clone(), bandwidth: None });
     }
-    StreamProbe { kind: StreamKind::Hls, title: None, duration_sec, variants, audio_tracks }
+    StreamProbe { kind: StreamKind::Hls, title: None, duration_sec, variants, audio_tracks, live: false }
 }
 
 /// A media playlist opened on its own: one variant.
@@ -155,6 +158,7 @@ pub fn probe_hls_media(p: &MediaPlan) -> StreamProbe {
             audio: "muxed",
         }],
         audio_tracks: vec![],
+        live: false,
     }
 }
 
@@ -242,7 +246,7 @@ pub fn probe_dash(d: &Dash) -> StreamProbe {
             })
             .collect()
     };
-    StreamProbe { kind: StreamKind::Dash, title: d.title.clone(), duration_sec: d.duration_sec, variants, audio_tracks }
+    StreamProbe { kind: StreamKind::Dash, title: d.title.clone(), duration_sec: d.duration_sec, variants, audio_tracks, live: false }
 }
 
 /// The video representation for `spec.variant_id` and the audio one (the best of the set `spec.audio_id` names,

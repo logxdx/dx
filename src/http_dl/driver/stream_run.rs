@@ -328,6 +328,55 @@ impl Downloads {
     }
 
     /// The probe of the add sheet. Nothing is stored.
+    /// Records a live HLS stream (`stream::live`) until it ends, `deadline` or `stop`.
+    pub async fn record_live(
+        &self,
+        url: &str,
+        options_json: &str,
+        out_base: &std::path::Path,
+        stop: &stream::live::LiveStop<'_>,
+        bytes: &std::sync::atomic::AtomicU64,
+    ) -> Result<stream::live::LiveOut, EngineError> {
+        let (ctx, clean, _) = self.stream_ctx(url, options_json).await?;
+        let spec: StreamSpec = serde_json::from_str::<serde_json::Value>(options_json)
+            .ok()
+            .and_then(|v| serde_json::from_value(v["stream"].clone()).ok())
+            .unwrap_or(StreamSpec {
+                kind: stream::StreamKind::Hls,
+                variant_id: stream::plan::SINGLE_VARIANT_ID.into(),
+                audio_id: None,
+                segment_query: None,
+                key_query: None,
+                playlist_query: None,
+            });
+        stream::live::record(&ctx, &clean, &spec, out_base, stop, bytes)
+            .await
+            .map_err(|m| EngineError::new(ErrorCode::StreamLive, m))
+    }
+
+    async fn stream_ctx(&self, url: &str, options_json: &str) -> Result<(ReqCtx, String, String), EngineError> {
+        let opts = parse_options(options_json)?;
+        let (clean, auth) = parse_http_url(url)?;
+        if self.network_blocked() {
+            return Err(EngineError::new(ErrorCode::Blocked, BLOCKED_MSG));
+        }
+        let (client, _) = self.scoped_client(clean.as_str(), opts.allow_lan).await?;
+        let h = opts.headers.unwrap_or_default();
+        let host_cookies = h.host_cookies();
+        let host = host_of(clean.as_str());
+        let ctx = ReqCtx {
+            client,
+            user_agent: h.user_agent,
+            referer: h.referer,
+            origin: h.origin,
+            cookie: h.cookie,
+            host_cookies,
+            auth,
+            origin_host: host.clone(),
+        };
+        Ok((ctx, clean.to_string(), host))
+    }
+
     pub async fn probe_stream(&self, url: &str, options_json: &str) -> Result<StreamProbe, EngineError> {
         let opts = parse_options(options_json)?;
         let (clean, auth) = parse_http_url(url)?;
