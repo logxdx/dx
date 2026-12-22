@@ -5,7 +5,7 @@
 //! left out.
 
 use super::common::youtube_watch;
-use crate::extract::util::{date_from_unix, html_unescape, jnum, jstr, json_after, meta, path_parts, unix_from_iso};
+use crate::extract::util::{date_from_unix, html_unescape, jnum, jstr, json_at, meta, path_parts, unix_from_iso};
 use crate::extract::{Entry, ExtractError, Extracted, Format, Http, Media, Playlist, Result};
 use regex::Regex;
 use std::sync::OnceLock;
@@ -50,6 +50,8 @@ const HEADERS: [(&str, &str); 1] = [("Accept", "text/html,application/xhtml+xml,
 
 fn formats(hls: Option<String>, http: Option<String>, song: bool, w: Option<u32>, h: Option<u32>) -> Vec<Format> {
     let mut out = Vec::new();
+    // A video's HLS link answers 403 (Access Denied) when its MP4 exists; the MP4 alone is the video then.
+    let hls = hls.filter(|_| song || http.as_deref().is_none_or(|h| !h.starts_with("http")));
     if let Some(u) = hls.filter(|u| u.starts_with("http")) {
         let mut f = Format::hls("hls", &u);
         if song {
@@ -127,7 +129,11 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
             }))
         }
         Kind::Video(id) => {
-            let ctx = json_after(&html, "context = ").ok_or_else(|| ExtractError::parse("Myspace: video page without its context data"))?;
+            // The first `context = ` on the page is script code; the data is the one that is an object.
+            let ctx = html
+                .match_indices("context = {")
+                .find_map(|(i, _)| json_at(&html, i + "context = ".len()).filter(|c| c.get("video").is_some()))
+                .ok_or_else(|| ExtractError::parse("Myspace: video page without its context data"))?;
             let v = &ctx["video"];
             let dim = |k: &str| jnum(v, &[k]).map(|x| x as u32).filter(|x| *x > 0);
             let fmts = formats(jstr(v, &["hlsStreamUrl"]), jstr(v, &["mp4StreamUrl"]), false, dim("width"), dim("height"));

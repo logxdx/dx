@@ -157,8 +157,18 @@ fn embed_media(video: &Value, id: &str) -> Result<Media> {
     })
 }
 
+/// Rumble's Cloudflare check: a 403 challenge (already BLOCKED in `Http`), or, through a client that follows
+/// redirects, a redirect loop back to the challenge.
+fn challenge(e: ExtractError) -> ExtractError {
+    if e.code == "NETWORK" && e.message.contains("too many redirects") {
+        ExtractError::blocked("rumble.com")
+    } else {
+        e
+    }
+}
+
 async fn embed(http: &Http, id: &str) -> Result<Media> {
-    let v = http.get_json(&format!("https://rumble.com/embedJS/u3/?request=video&ver=2&v={id}"), &[]).await?;
+    let v = http.get_json(&format!("https://rumble.com/embedJS/u3/?request=video&ver=2&v={id}"), &[]).await.map_err(challenge)?;
     embed_media(&v, id)
 }
 
@@ -173,8 +183,27 @@ fn count(s: &str) -> Option<u64> {
     num.parse::<f64>().ok().map(|n| (n * mul).round() as u64)
 }
 
-/// The video links a channel or listing page shows.
-fn page_links(html: &str) -> Vec<String> {
+/// The video links a channel or listing page shows: its `videostream__link` anchors, and the video records today's
+/// channel pages carry as JSON (`"relative_url":"/v....html","by":{...,"url":"<channel>"}`), those of `owner` only.
+fn page_links(html: &str, owner: Option<&str>) -> Vec<String> {
+    static JSON: OnceLock<Regex> = OnceLock::new();
+    let json = JSON.get_or_init(|| Regex::new(r#""relative_url":"(/v[\w.-]+\.html)"(?:,"by":\{"type":"\w+","url":"([^"]+)")?"#).unwrap());
+    let mut out = anchor_links(html);
+    if let Some(owner) = owner {
+        let want = format!("/{}", owner.to_lowercase());
+        for c in json.captures_iter(html) {
+            if c.get(2).is_some_and(|by| by.as_str().to_lowercase().trim_end_matches('/').ends_with(&want)) {
+                let u = url_join("https://rumble.com/", &c[1]);
+                if !out.contains(&u) {
+                    out.push(u);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn anchor_links(html: &str) -> Vec<String> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| Regex::new(r"<a\b[^>]*>").unwrap());
     static HREF: OnceLock<Regex> = OnceLock::new();
@@ -201,7 +230,7 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
     match kind(url).ok_or_else(|| ExtractError::unsupported(url))? {
         Kind::Embed(id) => Ok(Extracted::Video(embed(http, &id).await?)),
         Kind::Page(slug) => {
-            let (final_url, html) = http.get_text(url, &[]).await?;
+            let (final_url, html) = http.get_text(url, &[]).await.map_err(challenge)?;
             let id = embed_id(&html).ok_or_else(|| ExtractError::unavailable(format!("Rumble: no video on {slug}")))?;
             let mut m = embed(http, &id).await?;
             static VIEWS: OnceLock<Regex> = OnceLock::new();
@@ -235,12 +264,12 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
             let mut entries = Vec::new();
             let mut seen = std::collections::HashSet::new();
             for n in 1..=1000 {
-                let html = match http.get_text(&page_number(&base, n), &[]).await {
+                let html = match http.get_text(&page_number(&base, n), &[]).await.map_err(challenge) {
                     Ok((_, h)) => h,
                     Err(e) if e.code == "NOT_FOUND" && n > 1 => break,
                     Err(e) => return Err(e),
                 };
-                let links = page_links(&html);
+                let links = page_links(&html, Some(&name));
                 let before = entries.len();
                 entries.extend(links.into_iter().filter(|l| seen.insert(l.clone())).map(|u| Entry { url: u, ..Default::default() }));
                 if entries.len() == before {
@@ -250,8 +279,8 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
             Ok(Extracted::Playlist(Playlist { id: name.clone(), title: name, extractor: "RumbleChannel".into(), webpage_url: base, uploader: None, entries }))
         }
         Kind::Listing => {
-            let (final_url, html) = http.get_text(url, &[]).await?;
-            let entries = page_links(&html).into_iter().map(|u| Entry { url: u, ..Default::default() }).collect();
+            let (final_url, html) = http.get_text(url, &[]).await.map_err(challenge)?;
+            let entries = page_links(&html, None).into_iter().map(|u| Entry { url: u, ..Default::default() }).collect();
             let title = crate::extract::util::html_title(&html).unwrap_or_else(|| "Rumble".into());
             let id = final_url.trim_start_matches("https://rumble.com/").to_string();
             Ok(Extracted::Playlist(Playlist { id, title, extractor: "Rumble".into(), webpage_url: final_url, uploader: None, entries }))
@@ -283,7 +312,10 @@ mod tests {
             <a class="videostream__link link" draggable="false" href="/v4abc-x.html"></a><a class=video-item--a href=/v5def-y.html>"#;
         assert_eq!(embed_id(html).as_deref(), Some("vb0ofn"));
         assert_eq!(embed_id(r#"<script>Rumble("play", {"video":"v26pcdc","div":"x"});</script>"#).as_deref(), Some("v26pcdc"));
-        assert_eq!(page_links(html), vec!["https://rumble.com/v4abc-x.html".to_string(), "https://rumble.com/v5def-y.html".to_string()]);
+        assert_eq!(page_links(html, None), vec!["https://rumble.com/v4abc-x.html".to_string(), "https://rumble.com/v5def-y.html".to_string()]);
+        let channel = r#"{"url":"https://rumble.com/v14yg9l-a.html","relative_url":"/v14yg9l-a.html","by":{"type":"user","url":"https://rumble.com/user/Poodle"}},
+            {"relative_url":"/v9other-b.html","by":{"type":"channel","url":"https://rumble.com/c/Other"}}"#;
+        assert_eq!(page_links(channel, Some("poodle")), vec!["https://rumble.com/v14yg9l-a.html".to_string()]);
         assert_eq!(count("1.2K"), Some(1200));
         let v = json!({"title": "Winter-loving dog &amp; girls", "live": 0, "fps": 30, "duration": 103, "pubDate": "2021-02-07T01:49:38+00:00",
             "author": {"name": "LovingMontana", "url": "https://rumble.com/c/c-546523"},

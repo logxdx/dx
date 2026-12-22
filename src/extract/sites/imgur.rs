@@ -80,8 +80,10 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
         0 => Err(ExtractError::unavailable("this Imgur post has no video")),
         1 => {
             let m = videos[0];
+            // A gallery holding one video is that video (yt-dlp names it by the media's own id).
+            let vid = if d["is_album"].as_bool() == Some(true) { jstr(m, &["id"]).unwrap_or_else(|| id.clone()) } else { id.clone() };
             Ok(Extracted::Video(Media {
-                id: id.clone(),
+                id: vid,
                 title,
                 extractor: "imgur".into(),
                 webpage_url: jstr(&d, &["url"]).unwrap_or_else(|| format!("https://imgur.com/{id}")),
