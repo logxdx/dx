@@ -251,7 +251,7 @@ impl Downloads {
         let client = match self.client_for_id(&id) {
             Ok(c) => c,
             Err(_) => {
-                self.dispatch(&id, Event::Transient { attempts: MAX_ATTEMPTS });
+                self.dispatch(&id, Event::Transient { attempts: u32::MAX });
                 return;
             }
         };
@@ -704,7 +704,7 @@ impl Downloads {
             .update(id, |r, _| {
                 (PathBuf::from(&r.folder), r.name.clone(), r.size, r.validator.clone(), r.resumable, sidecar_url(r), sidecar_origin(r))
             })
-            .ok_or(Event::Transient { attempts: MAX_ATTEMPTS })?;
+            .ok_or(Event::Transient { attempts: u32::MAX })?;
         std::fs::create_dir_all(&folder).map_err(|e| io_event(&e, 0))?;
         let part = part_path(&folder, &name);
         let side_path = sidecar_path(&folder, &name);

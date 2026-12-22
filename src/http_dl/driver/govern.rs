@@ -62,7 +62,7 @@ impl Downloads {
                 State::Downloading => {
                     if f.dead {
                         // The task ended without a state change (a panic). Do not leave the download spinning.
-                        self.dispatch(&f.id, Event::Transient { attempts: MAX_ATTEMPTS });
+                        self.dispatch(&f.id, Event::Transient { attempts: u32::MAX });
                     }
                 }
                 State::Paused(r) if r != PauseReason::User && r != PauseReason::Storage => {

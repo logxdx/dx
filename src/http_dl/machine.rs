@@ -10,8 +10,21 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Max retries of one transfer before it gives up.
+/// Max retries of one transfer before it gives up (the default of [`max_attempts`]).
 pub const MAX_ATTEMPTS: u32 = 10;
+
+static MAX_TRIES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(MAX_ATTEMPTS);
+
+/// aria2's `--max-tries`: tries of one transfer before it gives up, for every download in this process. 0 means no
+/// limit, as in aria2.
+pub fn set_max_attempts(n: u32) {
+    MAX_TRIES.store(if n == 0 { u32::MAX - 1 } else { n }, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The retry budget in force ([`MAX_ATTEMPTS`] unless [`set_max_attempts`] changed it).
+pub fn max_attempts() -> u32 {
+    MAX_TRIES.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Max stall retries (too slow, or silent) before the download gives up. Smaller than `MAX_ATTEMPTS`: every
 /// stall already cost a full minute.
@@ -330,7 +343,7 @@ pub fn step(state: State, event: Event) -> (State, Vec<Effect>) {
         (S::Paused(_), E::UserResumeBlocked(r)) => (S::Paused(r), vec![]),
 
         (S::Downloading, E::Transient { attempts }) => {
-            if attempts < MAX_ATTEMPTS {
+            if attempts < max_attempts() {
                 (S::Downloading, vec![Effect::Backoff, Effect::RetrySegment])
             } else {
                 (S::Error(DlError::Network), vec![Effect::KeepPart])

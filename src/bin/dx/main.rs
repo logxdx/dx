@@ -139,6 +139,15 @@ pub fn start_engine(o: &Opts, key: &str, default_dir: &Path) -> Result<Engine, O
     if let Some(p) = &o.proxy {
         cfg["proxy_url"] = json!(p);
     }
+    if let Some(n) = o.max_tries {
+        dx_core::http_dl::machine::set_max_attempts(n);
+    }
+    if let Some(w) = o.retry_wait {
+        dx_core::http_dl::rules::set_retry_wait(std::time::Duration::from_secs(w as u64));
+    }
+    if let Some(c) = o.connect_timeout.filter(|c| *c > 0) {
+        dx_core::http_dl::driver::set_connect_timeout(std::time::Duration::from_secs(c as u64));
+    }
     let engine = MaglevEngine::new(&cfg.to_string(), &session.to_string_lossy(), &default_dir.to_string_lossy())
         .map_err(|e| Outcome { code: 1, value: serde_json::from_str(&e.to_json()).unwrap_or(json!({"ok":false})) })?;
     // The two hand-shakes the Android host makes once it is up: lift the startup hold, and say finished files are
@@ -305,10 +314,15 @@ fn get(o: &Opts) -> Outcome {
         base.display(),
         o.format.clone().unwrap_or_default()
     );
+    let t0 = std::time::Instant::now();
+    let timing = std::env::var_os("DX_TIMING").is_some();
     let eng = match start_engine(o, &key, &base) {
         Ok(e) => e,
         Err(e) => return e,
     };
+    if timing {
+        eprintln!("timing: engine up {:?}", t0.elapsed());
+    }
     let title_filter = match o.match_title.as_deref().map(regex::Regex::new) {
         Some(Ok(r)) => Some(r),
         Some(Err(e)) => return Outcome::fail(2, "USAGE", format!("--match-title: {e}")),
@@ -337,7 +351,13 @@ fn get(o: &Opts) -> Outcome {
         }
     });
     let ok = results.iter().all(|r| r["ok"].as_bool() == Some(true)) && !timed_out;
+    if timing {
+        eprintln!("timing: jobs done {:?}", t0.elapsed());
+    }
     stop_engine(eng, ok, o.keep_state);
+    if timing {
+        eprintln!("timing: engine stopped {:?}", t0.elapsed());
+    }
 
     if printing(o) {
         // The printing modes write their own lines; the JSON summary is only for failures.

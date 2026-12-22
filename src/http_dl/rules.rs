@@ -613,9 +613,25 @@ pub fn parse_retry_after(v: Option<&str>) -> Option<Duration> {
     Some(Duration::from_secs(secs.min(600)))
 }
 
+static RETRY_WAIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// aria2's `--retry-wait`: a fixed wait between tries instead of the exponential backoff, for every download in this
+/// process. A server's longer `Retry-After` still wins.
+pub fn set_retry_wait(wait: Duration) {
+    RETRY_WAIT_MS.store(wait.as_millis().min(u64::MAX as u128 - 1) as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Exponential backoff: 1 s, 2 s, 4 s ... capped at 60 s, plus up to 25 % jitter (`jitter` is 0.0 to 1.0).
-/// A longer `Retry-After` replaces the computed wait.
+/// A longer `Retry-After` replaces the computed wait. [`set_retry_wait`] replaces the backoff with a fixed wait.
 pub fn backoff_delay(attempt: u32, retry_after: Option<Duration>, jitter: f64) -> Duration {
+    let fixed = RETRY_WAIT_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if fixed != u64::MAX {
+        let w = Duration::from_millis(fixed);
+        return match retry_after {
+            Some(r) if r > w => r,
+            _ => w,
+        };
+    }
     let base_ms = 1000u64.saturating_mul(1u64 << attempt.min(6)).min(60_000);
     let jitter = jitter.clamp(0.0, 1.0);
     let with_jitter = base_ms + (base_ms as f64 * 0.25 * jitter) as u64;

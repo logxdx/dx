@@ -58,6 +58,9 @@ pub struct Opts {
     pub keep_video: bool,
     pub embed_metadata: bool,
     pub embed_thumbnail: bool,
+    pub max_tries: Option<u32>,
+    pub retry_wait: Option<u32>,
+    pub connect_timeout: Option<u32>,
     pub merge_format: Option<String>,
     pub segments: Option<u32>,
     pub stream_chunks: Option<u32>,
@@ -168,6 +171,9 @@ NETWORK
   --cookies FILE               Netscape cookies.txt
   -U, --user-agent UA          --referer URL     --header 'Name: value' (repeatable)
   -r, --limit-rate, --max-download-limit RATE   e.g. 500K, 4M (bytes/s)
+  -m, --max-tries N            Tries per connection before giving up (default 10, 0 = no limit; --retries too)
+  --retry-wait SECS            Fixed wait between tries (default: backoff 1 s, 2 s, 4 s ... 60 s)
+  --connect-timeout SECS       Per connection attempt (default 15)
   --ca-certificate FILE        FTPS: also trust the CA certificates in FILE (PEM)
   --check-certificate=false    FTPS: don't check the server's certificate (also --no-check-certificate)
 
@@ -297,6 +303,13 @@ pub fn parse_args(args: &[String]) -> Result<Opts, String> {
                 o.audio_quality = Some(q);
             }
             "-k" | "--keep-video" => o.keep_video = true,
+            "-m" | "--max-tries" | "--retries" => {
+                let v = val(&mut it)?;
+                // yt-dlp's --retries takes "infinite" too.
+                o.max_tries = Some(if v == "infinite" { 0 } else { num(&v, &flag)? });
+            }
+            "--retry-wait" => o.retry_wait = Some(num(&val(&mut it)?, &flag)?),
+            "--connect-timeout" | "--socket-timeout" => o.connect_timeout = Some(num(&val(&mut it)?, &flag)?),
             "--no-keep-video" => o.keep_video = false,
             "--embed-metadata" | "--add-metadata" => o.embed_metadata = true,
             "--no-embed-metadata" | "--no-add-metadata" => o.embed_metadata = false,

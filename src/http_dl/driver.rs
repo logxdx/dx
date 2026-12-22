@@ -932,7 +932,79 @@ async fn guarded_lookup(
         // The error chain carries the host, so `refusal` can tell the typed host (LAN_ADDRESS) from a redirect.
         return Err(format!("{LOCAL_REDIRECT_MSG} (host: {host})").into());
     }
-    Ok(found.into_iter().filter(|a| keep.contains(&a.ip())).collect())
+    let addrs: Vec<SocketAddr> = found.into_iter().filter(|a| keep.contains(&a.ip())).collect();
+    Ok(reachable_first(&host, addrs).await)
+}
+
+static CONNECT_TIMEOUT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(15_000);
+
+/// aria2's `--connect-timeout`, for every download in this process (default 15 s).
+pub fn set_connect_timeout(d: Duration) {
+    CONNECT_TIMEOUT_MS.store(d.as_millis().clamp(1, u64::MAX as u128) as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn connect_timeout() -> Duration {
+    Duration::from_millis(CONNECT_TIMEOUT_MS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The address that answered a quick connect race, per host, and when (kept a few minutes).
+fn reachable_memo() -> &'static parking_lot::Mutex<std::collections::HashMap<String, (std::time::Instant, IpAddr)>> {
+    static M: std::sync::OnceLock<parking_lot::Mutex<std::collections::HashMap<String, (std::time::Instant, IpAddr)>>> =
+        std::sync::OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+/// Puts an address that actually connects first. A host with several addresses may have one that is black-holed
+/// from this network (seen: one of GitHub's four asset servers): the connector tries them in order and gives each a
+/// share of the connect timeout, so every connection of a split download lost seconds on it. Browsers race the
+/// addresses instead; so does this, once per host every few minutes (TCP connects to 443, 150 ms apart, the first
+/// to answer wins), and every connection after that starts on the winner. With no winner the order stays.
+async fn reachable_first(host: &str, mut addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    const KEEP: Duration = Duration::from_secs(300);
+    if addrs.len() < 2 {
+        return addrs;
+    }
+    let cached = reachable_memo().lock().get(host).filter(|(t, _)| t.elapsed() < KEEP).map(|(_, ip)| *ip);
+    let winner = match cached {
+        Some(ip) => Some(ip),
+        None => {
+            let mut set = tokio::task::JoinSet::new();
+            for (i, a) in addrs.iter().take(6).enumerate() {
+                let ip = a.ip();
+                set.spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(150 * i as u64)).await;
+                    match tokio::time::timeout(Duration::from_secs(3), tokio::net::TcpStream::connect((ip, 443))).await {
+                        Ok(Ok(_)) => Some(ip),
+                        _ => None,
+                    }
+                });
+            }
+            let mut won = None;
+            let deadline = tokio::time::sleep(Duration::from_secs(4));
+            tokio::pin!(deadline);
+            loop {
+                tokio::select! {
+                    r = set.join_next() => match r {
+                        Some(Ok(Some(ip))) => { won = Some(ip); break; }
+                        Some(_) => continue,
+                        None => break,
+                    },
+                    _ = &mut deadline => break,
+                }
+            }
+            if let Some(ip) = won {
+                reachable_memo().lock().insert(host.to_string(), (std::time::Instant::now(), ip));
+            }
+            won
+        }
+    };
+    if let Some(ip) = winner {
+        if let Some(i) = addrs.iter().position(|a| a.ip() == ip) {
+            let a = addrs.remove(i);
+            addrs.insert(0, a);
+        }
+    }
+    addrs
 }
 
 /// Why a request was refused by the local-network rules.
@@ -1585,7 +1657,7 @@ fn build_one(proxy: Option<&str>, scope: LanScope, loopback_direct: bool, proto:
     });
     let mut b = reqwest::Client::builder()
         .redirect(policy)
-        .connect_timeout(Duration::from_secs(15))
+        .connect_timeout(connect_timeout())
         .read_timeout(Duration::from_secs(45))
         // Every connection, redirects included, goes through the address check. A proxy resolves names itself.
         .dns_resolver(Arc::new(GuardedResolver { scope }))
