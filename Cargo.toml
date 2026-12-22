@@ -26,6 +26,7 @@ serde_json = "1"
 parking_lot = "0.12"
 bytes = "1"
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "std"] }
 # File links and streams. `http2` is for hosts that serve only HTTP/2; the client starts on HTTP/1.1 and retries.
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "socks", "http2", "gzip"] }
 # Site extraction (src/extract): page parsing and URL handling.

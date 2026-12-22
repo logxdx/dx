@@ -44,6 +44,14 @@ impl Outcome {
 }
 
 fn main() -> ExitCode {
+    // `DX_LOG=info` (or `dx_core=debug`, any tracing filter): the engine's log on stderr, with times.
+    if let Ok(filter) = std::env::var("DX_LOG") {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
+            .with_writer(std::io::stderr)
+            .with_timer(tracing_subscriber::fmt::time::uptime())
+            .try_init();
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let outcome = match args::parse_args(&args) {
         Err(msg) if msg.is_empty() => {

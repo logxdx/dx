@@ -614,6 +614,9 @@ impl Runner {
             if show {
                 eprintln!("{}", progress_line(t, &item, started));
             }
+            if std::env::var_os("DX_TIMING").is_some() && t.last.as_ref().map(|l| &l["state"]) != Some(&item["state"]) {
+                eprintln!("timing: {} {} at {:?}", t.id, item["state"], t.added.elapsed());
+            }
             t.last = Some(item.clone());
             if t.is_torrent() {
                 let state = item["state"].as_str().unwrap_or("");
@@ -854,7 +857,12 @@ pub fn run_all(engine: &Arc<MaglevEngine>, o: &Opts, mut next: impl FnMut() -> O
             results.extend(runner.time_out());
             return (results, true);
         }
-        std::thread::sleep(POLL);
+        // Done now: no last sleep before saying so.
+        if exhausted && runner.active.is_empty() && !runner.post_busy() {
+            return (results, false);
+        }
+        // A small file is done in milliseconds: poll quickly at first, then at the usual pace.
+        std::thread::sleep(if runner.started.elapsed() < Duration::from_millis(150) { Duration::from_millis(2) } else { POLL });
     }
 }
 
