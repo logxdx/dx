@@ -1,8 +1,8 @@
 //! Box shared links to a video (`<company>.app.box.com/s/<shared name>`, `.../s/<shared name>/file/<id>`, also
 //! `ent.box.com`): the shared page's `Box.postStreamData` names the file, its size and whether the owner allows
 //! downloading; the original file then comes from Box's shared-file download link. A file the owner only lets people
-//! preview is streamed by Box as DASH with an access token on every segment, which dx's DASH downloader doesn't add,
-//! so it answers UNSUPPORTED_URL with that reason. Password-protected links answer LOGIN_REQUIRED.
+//! preview is streamed by Box as DASH with an access token on every segment: the token comes from the shared page's
+//! request token (as yt-dlp does it) and rides on the format as `segment_query`. Password-protected links answer LOGIN_REQUIRED.
 
 use crate::extract::util::{enc, host, json_after, jnum, jstr, path_parts};
 use crate::extract::{ExtractError, Extracted, Format, Http, Media, Result};
@@ -70,10 +70,17 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
     let can_download = item["grantedPermissions"]["itemDownload"].as_bool() == Some(true)
         && item["isDownloadBlockedByShieldAccessPolicy"].as_bool() != Some(true);
     if !can_download {
-        return Err(ExtractError::new(
-            "UNSUPPORTED_URL",
-            "Box: the owner allows only previewing this file; Box streams previews as DASH with an access token on every segment, which dx doesn't add",
-        ));
+        let formats = preview_formats(http, &url, &h, &name, &id).await?;
+        let title = fname.rsplit_once('.').map(|(t, _)| t.trim().to_string()).unwrap_or_else(|| fname.clone());
+        return Ok(Extracted::Video(Media {
+            id: id.clone(),
+            title,
+            extractor: "box".into(),
+            webpage_url: page_url,
+            description: jstr(item, &["description"]).filter(|d| !d.is_empty()),
+            formats,
+            ..Default::default()
+        }));
     }
     let dl = format!("https://{h}/index.php?rm=box_download_shared_file&shared_name={}&file_id=f_{id}", enc(&name));
     let ext = jstr(item, &["extension"]).unwrap_or_else(|| "mp4".into());
@@ -93,6 +100,51 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
         formats: vec![f],
         ..Default::default()
     }))
+}
+
+/// A preview-only file: Box's DASH preview, read with a token for this one file. Every segment carries the token too.
+async fn preview_formats(http: &Http, page: &str, host: &str, name: &str, id: &str) -> Result<Vec<Format>> {
+    let no_preview = || ExtractError::new("UNSUPPORTED_URL", "Box: the owner allows only previewing this file, and Box offered no video preview for it");
+    // The request token belongs to the session the page's cookies start.
+    let (_, html, cookies) = http.get_with_cookies(page, &[]).await?;
+    let cookie = cookies.join("; ");
+    let config = json_after(&html, "Box.config =").or_else(|| json_after(&html, "Box.config=")).ok_or_else(no_preview)?;
+    let request_token = jstr(&config, &["requestToken"]).ok_or_else(no_preview)?;
+    let shared_hdr = format!("sharedName={name}");
+    let tokens = http
+        .post_json(
+            &format!("https://{host}/app-api/enduserapp/elements/tokens"),
+            &serde_json::json!({ "fileIDs": [id] }),
+            &[("X-Request-Token", &request_token), ("X-Box-EndUser-API", &shared_hdr), ("Cookie", &cookie)],
+        )
+        .await?;
+    let token = jstr(&tokens[id], &["read"]).ok_or_else(no_preview)?;
+    let shared_link = format!("https://{host}/s/{name}");
+    let bearer = format!("Bearer {token}");
+    let box_api = format!("shared_link={shared_link}");
+    let f = http
+        .get_json(
+            &format!("https://api.box.com/2.0/files/{id}?fields=name,representations,size"),
+            &[("Authorization", &bearer), ("BoxApi", &box_api), ("X-Rep-Hints", "[dash]")],
+        )
+        .await?;
+    let query = format!("access_token={}&shared_link={}", enc(&token), enc(&shared_link));
+    let mut out = Vec::new();
+    for e in f["representations"]["entries"].as_array().into_iter().flatten() {
+        if e["representation"].as_str() != Some("dash") {
+            continue;
+        }
+        let Some(t) = jstr(e, &["content", "url_template"]) else { continue };
+        let manifest = t.replace("{+asset_path}", "manifest.mpd");
+        let sep = if manifest.contains('?') { '&' } else { '?' };
+        let mut fmt = Format::dash("dash", &format!("{manifest}{sep}{query}"));
+        fmt.segment_query = Some(query.clone());
+        out.push(fmt);
+    }
+    if out.is_empty() {
+        return Err(no_preview());
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

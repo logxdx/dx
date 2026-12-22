@@ -674,13 +674,22 @@ pub fn relink(o: &Opts, page: &str, format_id: &str, folder: PathBuf, name: Stri
     Some(job_for(&http, o, &media, &pick, folder, name))
 }
 
+/// The engine's stream spec for a variant of `f`'s manifest, with the queries a signing site adds to its requests.
+fn stream_json(f: &Format, variant: &str, audio_id: Option<String>) -> Value {
+    let mut s = json!({"kind": if f.protocol == Protocol::Dash { "dash" } else { "hls" }, "variant_id": variant, "audio_id": audio_id});
+    for (k, q) in [("segment_query", &f.segment_query), ("key_query", &f.key_query), ("playlist_query", &f.playlist_query)] {
+        if let Some(q) = q {
+            s[k] = json!(q);
+        }
+    }
+    s
+}
+
 pub fn job_for(http: &Http, o: &Opts, media: &Media, pick: &Pick, folder: PathBuf, name: String) -> JobSpec {
     let (url, headers, stream, parts) = match pick {
         Pick::One(i) => {
             let f = &media.formats[*i];
-            let stream = f.variant_id.as_ref().map(|v| {
-                json!({"kind": if f.protocol == Protocol::Dash { "dash" } else { "hls" }, "variant_id": v, "audio_id": f.audio_id, "segment_query": f.segment_query, "key_query": f.key_query, "playlist_query": f.playlist_query})
-            });
+            let stream = f.variant_id.as_ref().map(|v| stream_json(f, v, f.audio_id.clone()));
             (f.url.clone(), headers_for(http, o, media, f), stream, None)
         }
         Pick::Merge { video, audio } if same_manifest(&media.formats[*video], &media.formats[*audio]) => {
@@ -688,7 +697,7 @@ pub fn job_for(http: &Http, o: &Opts, media: &Media, pick: &Pick, folder: PathBu
             let (v, a) = (&media.formats[*video], &media.formats[*audio]);
             let audio_id = audio_track(a).map(str::to_string).or_else(|| a.audio_id.clone());
             let variant = v.variant_id.clone().unwrap_or_default();
-            let stream = json!({"kind": if v.protocol == Protocol::Dash { "dash" } else { "hls" }, "variant_id": variant, "audio_id": audio_id});
+            let stream = stream_json(v, &variant, audio_id);
             (v.url.clone(), headers_for(http, o, media, v), Some(stream), None)
         }
         Pick::Merge { video, audio } => {
