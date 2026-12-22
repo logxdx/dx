@@ -58,17 +58,6 @@ Vidio, public broadcasters and news (ARD Mediathek, ZDF with zdfheute, Arte, Fra
 Play, SVT Play, NRK TV, DR TV, Yle Areena, CBC player, PBS, NHK World, CNN, BBC News clips), and the player platforms
 sites embed: JW Player, Brightcove, Wistia, Kaltura, Vidyard and Loom.
 
-**Every other yt-dlp site (about 1,750 extractors):** a link no Rust extractor here takes goes to yt-dlp's own
-extractor for it. yt-dlp's Python code (`vendor/yt-dlp`, unchanged) is packed into the binary and runs in an embedded
-[RustPython](https://github.com/RustPython/RustPython) interpreter, so dx is still one Rust binary and needs no Python
-on the machine. On first use it is unpacked to `~/.cache/dx/yt-dlp-<build>/` (about 0.5 s to start, once per run).
-dx's own rules hold there too: no geo-bypass, no crawler User-Agent, DRM-protected formats are dropped; `--cookies`,
-`--cookies-from-browser`, `--proxy`, `--user-agent`/`--add-header` and `--playlist-end`/`-I` (it pages only that far)
-pass through. Downloading, format selection and post-processing are dx's own, as for any site. `dx extractors URL`
-says whether a Rust extractor takes a link; `DX_NO_YTDLP=1` turns the yt-dlp ones off. When a Rust extractor fails
-the way a broken extractor does (not sign-in, location, DRM or a bot check), yt-dlp's extractor for the link is asked
-too. Site ids and pseudo-links yt-dlp takes (`wyborcza:video:26207634`, a bare playlist id) work as inputs. In a
-random sample of 150 yt-dlp extractor test links, every one yt-dlp itself still extracts (45) extracts in dx too.
 The generic extractor reads any other page: a player of any site above embedded in it is handed to that site's
 extractor (several make a playlist), then JSON-LD `VideoObject`/`AudioObject`, `og:video`/`og:audio`,
 `<video>`/`<audio>` tags, HLS/DASH links in its scripts, and its oEmbed document. `dx extractors` lists them. Reddit

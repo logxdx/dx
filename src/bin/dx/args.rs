@@ -1035,7 +1035,7 @@ pub fn guess_kind(link: &str) -> Kind {
     if l.starts_with("magnet:") || (l.len() == 40 && l.chars().all(|c| c.is_ascii_hexdigit())) {
         return Kind::Torrent;
     }
-    if l.starts_with("ytsearch") || l.starts_with("lbry://") || l.starts_with("ytdlp-entry:") {
+    if l.starts_with("ytsearch") || l.starts_with("lbry://") {
         return Kind::Site;
     }
     if path.ends_with(".torrent") {
@@ -1063,7 +1063,7 @@ pub fn guess_kind(link: &str) -> Kind {
         let ext = last.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
         // A path that names a downloadable file (zip, iso, mp4, ...) is a file; anything else (no extension, .html,
         // .php, a site's own suffix such as `.chn` or `.cfm`) is a page that may hold a video, for the site
-        // extractors (dx's, then yt-dlp's) and the page scan. Feeds (.rss, .xml) may be a podcast.
+        // extractors and the page scan. Feeds (.rss, .xml) may be a podcast.
         if is_file_ext(&ext.to_ascii_lowercase()) {
             return Kind::File;
         }

@@ -194,31 +194,6 @@ fn apply_globals(o: &Opts) {
     if let Some(s) = o.sleep_requests.filter(|s| *s > 0.0) {
         dx_core::extract::http::set_request_pause(std::time::Duration::from_secs_f64(s));
     }
-    // yt-dlp's playlist extractors page only as far as the entries asked for.
-    if let Some(n) = playlist_reach(o) {
-        dx_core::extract::ytdlp::set_playlist_limit(n);
-    }
-}
-
-/// The last playlist entry `--playlist-end` / `-I` can ask for, or `None` when it is open-ended (or counts from the
-/// end).
-fn playlist_reach(o: &args::Opts) -> Option<usize> {
-    let from_items = o.playlist_items.as_deref().and_then(|spec| {
-        let mut max = 0usize;
-        for part in spec.split(',').map(str::trim).filter(|p| !p.is_empty()) {
-            if part.starts_with('-') || part.ends_with([':', '-']) || part.contains("::") {
-                return None;
-            }
-            for n in part.split([':', '-']) {
-                max = max.max(n.trim().parse::<usize>().ok()?);
-            }
-        }
-        (max > 0).then_some(max)
-    });
-    match (from_items, o.playlist_end) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    }
 }
 
 pub fn stop_engine(e: Engine, clean: bool, keep: bool) {

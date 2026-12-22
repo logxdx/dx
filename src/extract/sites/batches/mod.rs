@@ -1,6 +1,6 @@
 //! Sites ported from yt-dlp in batches. Each batch (`bNN/`) is one port's own directory: its `mod.rs` lists its sites in
 //! `claims` and `extract`, so ports made side by side never edit the same lines. A batch's `extract` answers `None` for
-//! a link it turns down after a look (the next batch, yt-dlp's extractor and then the page scan get it).
+//! a link it turns down after a look (the next batch and then the page scan get it).
 
 use super::super::{Extracted, Http, Result};
 

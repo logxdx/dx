@@ -67,10 +67,6 @@ ferrite-aac = "2.0.2"
 vorbis-enc = "0.1.2"
 flacenc = "0.5.1"
 alac-encoder = "0.3.0"
-# yt-dlp's extractors (vendor/yt-dlp, its Python unchanged) run in an embedded RustPython for every site dx has no Rust
-# extractor for. TLS through rustls on aws-lc-rs, as the rest of dx.
-rustpython = { version = "0.6.0", default-features = false, features = ["stdlib", "threading", "importlib", "ssl-rustls-aws-lc", "host_env", "stdio", "freeze-stdlib"] }
-rustpython-vm = "0.6.0"
 # `--convert-thumbnails` and WebP covers for `--embed-thumbnail`: pure-Rust JPEG, PNG and WebP codecs only.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 
@@ -82,10 +78,6 @@ secret-service = { version = "6", default-features = false, features = ["rt-toki
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
 aes-gcm = "0.10"
-
-[build-dependencies]
-# build.rs packs vendor/yt-dlp into the binary.
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 [dev-dependencies]
 librqbit-dualstack-sockets = "0.7"
