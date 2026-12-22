@@ -721,6 +721,10 @@ fn opus_tags(tags: Option<&Tags>) -> Vec<u8> {
 enum Dec {
     Sym(Box<dyn symphonia::core::codecs::audio::AudioDecoder>),
     Opus(rusty_opus::OpusDecoder, usize),
+    /// AAC of every kind sites use: LC, HE-AAC v1 (SBR) and v2 (PS), by rusty_aac.
+    Aac(rusty_aac::AacDecoder),
+    /// AC-3 and E-AC-3 (Dolby Digital, Dolby Digital Plus), by filmcraft-ac3.
+    Ac3(filmcraft_ac3::Decoder),
 }
 
 fn sym_decoder(t: &TrackInfo) -> Res<Dec> {
@@ -728,7 +732,12 @@ fn sym_decoder(t: &TrackInfo) -> Res<Dec> {
     use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoderOptions};
     let mut p = AudioCodecParameters::new();
     let (codec, extra): (_, Option<Vec<u8>>) = match t.codec {
-        Codec::Aac => (CODEC_ID_AAC, Some(t.config.clone())),
+        Codec::Aac => match rusty_aac::AacDecoder::with_config_bytes(&t.config) {
+            Ok(d) => return Ok(Dec::Aac(d)),
+            // A configuration it refuses: symphonia's LC decoder.
+            Err(_) => (CODEC_ID_AAC, Some(t.config.clone())),
+        },
+        Codec::Ac3 | Codec::Eac3 => return Ok(Dec::Ac3(filmcraft_ac3::Decoder::new())),
         Codec::Mp3 => (CODEC_ID_MP3, None),
         Codec::Vorbis => (CODEC_ID_VORBIS, Some(t.config.clone())),
         // symphonia wants the STREAMINFO body alone.
@@ -794,6 +803,44 @@ fn decode(dec: &mut Dec, data: &[u8], out: &mut Vec<f32>) -> Res<(usize, usize, 
             let n = d.decode(data, 5760, out).unwrap_or(0);
             out.truncate(n * *ch);
             Ok((n, *ch, 48_000))
+        }
+        Dec::Aac(d) => {
+            out.clear();
+            match d.decode(data, None) {
+                Ok(a) => {
+                    out.extend_from_slice(&a.samples);
+                    Ok((a.frames(), a.channels as usize, a.sample_rate))
+                }
+                // An empty or damaged frame: skipped, as players do.
+                Err(_) => Ok((0, 0, 0)),
+            }
+        }
+        Dec::Ac3(d) => {
+            // One sample can hold several syncframes (E-AC-3: the independent frame and its dependent ones); only
+            // the primary program comes out, interleaved.
+            out.clear();
+            let (mut frames, mut ch, mut rate) = (0usize, 0usize, 0u32);
+            let mut i = 0;
+            while i + 7 <= data.len() {
+                let Ok(h) = filmcraft_ac3::parse_header(&data[i..]) else { break };
+                if h.frame_bytes == 0 || i + h.frame_bytes > data.len() {
+                    break;
+                }
+                if let Ok(dec) = d.decode(&data[i..i + h.frame_bytes]) {
+                    if let Some(n) = dec.channels.first().map(Vec::len) {
+                        for k in 0..n {
+                            for c in &dec.channels {
+                                out.push(c[k]);
+                            }
+                        }
+                        frames += n;
+                        ch = dec.channels.len();
+                        rate = h.sample_rate;
+                    }
+                }
+                i += h.frame_bytes;
+            }
+            Ok((frames, ch, rate))
         }
     }
 }

@@ -100,7 +100,8 @@ gives it unless `-o` names it, and `dx -j` shows that name, the size and the add
   download). `--audio-format` takes yt-dlp's values: `best` (the default) copies the stream into its own file
   (`.m4a`, `.opus`, `.ogg`, `.mp3`, `.flac`), and `mp3`, `aac`/`m4a`, `opus`, `vorbis`, `flac`, `alac` or `wav`
   convert, as do rules like `webm>opus/mp3`. A source already in the wanted codec is copied, not re-encoded.
-  - Decoding is done by symphonia and rusty-opus.
+  - Decoding: AAC of every kind sites use (LC, HE-AAC v1/v2, by rusty_aac; matches ffmpeg's decode at 90 dB SNR),
+    AC-3 and E-AC-3 (filmcraft-ac3), Opus (rusty-opus), MP3, Vorbis, FLAC and ALAC (symphonia).
   - Encoding: MP3 (sori-mp3, with a gapless LAME/Info tag), AAC (ferrite-aac), Opus (rusty-opus), Vorbis
     (vorbis-enc), FLAC (flacenc), ALAC (alac-encoder).
   - `--audio-quality` works as in yt-dlp: 0–10 VBR (default 5) or a bit rate like `128K`.
@@ -212,8 +213,8 @@ in two of four runs; dx races a host's addresses once and keeps the one that ans
 - **Video re-encoding:** `--recode-video` and `--sponsorblock-remove` with `--force-keyframes-at-cuts` would need
   H.264/VP9/AV1 decoders and encoders; Rust has no mature pure-Rust H.264 or VP9 ones, so dx only stream-copies video
   (`--remux-video`) and cuts at keyframes. `--convert-subs`, `--split-chapters` and `--embed-info-json` aren't there.
-- **Decoding limits:** AC-3/E-AC-3 and HE-AAC can be copied (`best`) but not converted, since symphonia has no
-  decoder for them. Multichannel sources are folded to stereo for MP3, AAC and Opus.
+- **Decoding limits:** multichannel sources are folded to stereo for MP3, AAC and Opus. E-AC-3 frames using the
+  adaptive hybrid transform or enhanced coupling (rare) are skipped as silence; Opus beyond stereo isn't converted.
 - **Sites:** only the ones above, plus the players they embed. yt-dlp has well over a thousand extractors; dx
   covers the popular sites and player platforms plus a generic page scan. Not done: Rumble and Newgrounds (bot
   checks), Audiomack (signed API), Gofile (its API wants a token made by an obfuscated page script), Radio Garden
@@ -233,7 +234,7 @@ dx's download engine comes from [Maglev](https://github.com/Kaos599/Maglev), the
 command line, the extractors (`src/extract/`), the muxers (`src/mux/`), FTP/FTPS (`src/ftp.rs`), SFTP (`src/sftp.rs`,
 on [russh](https://github.com/warp-tech/russh)) and the RPC server with its WebSocket were written for dx, with
 yt-dlp's and aria2's behaviour as the reference. Audio goes through
-[symphonia](https://github.com/pdeljanov/Symphonia), rusty-opus, sori-mp3, ferrite-aac, vorbis-enc, flacenc and
+[symphonia](https://github.com/pdeljanov/Symphonia), rusty_aac, filmcraft-ac3, rusty-opus, sori-mp3, ferrite-aac, vorbis-enc, flacenc and
 alac-encoder, all pure Rust.
 
 - Maglev: GPL-3.0

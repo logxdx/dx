@@ -1116,6 +1116,7 @@ dependencies = [
  "bytes",
  "cbc 0.1.2",
  "ferrite-aac",
+ "filmcraft-ac3",
  "flacenc",
  "futures",
  "libc",
@@ -1133,6 +1134,7 @@ dependencies = [
  "russh-sftp",
  "rustls",
  "rusty-opus",
+ "rusty_aac",
  "serde",
  "serde_json",
  "sha1 0.10.7",
@@ -1286,6 +1288,15 @@ name = "fiat-crypto"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
+
+[[package]]
+name = "filmcraft-ac3"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6d17e68e57e0039be2264551c24f22b622079e43c4ec6d736626348220e98b79"
+dependencies = [
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "find-msvc-tools"
@@ -3797,6 +3808,12 @@ name = "rusty-opus"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3255d1fe9772031f725ddb6207044332972ce62ec16f838fc41eeace8983fba8"
+
+[[package]]
+name = "rusty_aac"
+version = "2.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ad17919c00d7ccf33302170fb417709c4090fd76d4c9e842a94043ca371aa33e"
 
 [[package]]
 name = "ryu"
