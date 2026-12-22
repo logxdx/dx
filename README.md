@@ -54,13 +54,16 @@ Facebook (public videos and reels), Tumblr, Pinterest, 9GAG, Telegram (public ch
 Mixcloud, archive.org, Bilibili, Niconico, Imgur, Coub, TED, Odysee/LBRY, BitChute, PeerTube (any instance),
 Mastodon (any instance), Threads, LinkedIn (public posts), Patreon (public posts), Substack (video and podcast posts),
 Medal.tv, GIPHY, Tenor, VK Video (vk.com, vkvideo.ru), OK.ru, Rutube, Dzen, Naver TV, SOOP (AfreecaTV) VODs,
-Vidio, and the player platforms sites embed: JW Player, Brightcove, Wistia, Kaltura, Vidyard and Loom.
+Vidio, public broadcasters and news (ARD Mediathek, ZDF with zdfheute, Arte, France TV, RaiPlay/RaiNews, RTVE
+Play, SVT Play, NRK TV, DR TV, Yle Areena, CBC player, PBS, NHK World, CNN, BBC News clips), and the player platforms
+sites embed: JW Player, Brightcove, Wistia, Kaltura, Vidyard and Loom.
 The generic extractor reads any other page: a player of any site above embedded in it is handed to that site's
 extractor (several make a playlist), then JSON-LD `VideoObject`/`AudioObject`, `og:video`/`og:audio`,
 `<video>`/`<audio>` tags, HLS/DASH links in its scripts, and its oEmbed document. `dx extractors` lists them. Reddit
 and Instagram need `--cookies cookies.txt`; TikTok answers `GEO_BLOCKED` in some countries (use `--proxy`). A site
 behind a bot check (Cloudflare and the like, e.g. Rumble from some networks) answers `BLOCKED`; DRM-protected media
-answers `DRM_PROTECTED`.
+answers `DRM_PROTECTED`. Many broadcasters' programmes play only in their own country: those answer `GEO_BLOCKED`
+from elsewhere (dx doesn't fake a location; use `--proxy`).
 
 **Podcasts and audio:** any RSS/Atom podcast feed (a playlist of its episodes with title, date, duration, description
 and artwork; a podcast's own web page that names its feed works too, e.g. Podbean, Libsyn and Anchor-hosted shows),
@@ -214,7 +217,8 @@ in two of four runs; dx races a host's addresses once and keeps the one that ans
 - **Sites:** only the ones above, plus the players they embed. yt-dlp has well over a thousand extractors; dx
   covers the popular sites and player platforms plus a generic page scan. Not done: Rumble and Newgrounds (bot
   checks), Audiomack (signed API), Gofile (its API wants a token made by an obfuscated page script), Radio Garden
-  (its API is behind a Cloudflare block), Spotify (DRM; answers `DRM_PROTECTED`), Google Drive folders, and anything
+  (its API is behind a Cloudflare block), Spotify (DRM; answers `DRM_PROTECTED`), Google Drive folders, C-SPAN and
+  Euronews (bot checks in front of their media), ABC iview and SBS On Demand (Australia only, sign-in), and anything
   that needs a login form or a JavaScript challenge. Flickr's REST API answers 502 from some networks; its videos
   then can't be read. Podcast audio served through Triton Digital's ad stitching (iHeartRadio and other
   Omny-hosted shows) extracts, but its download stops with `FILE_CHANGED`: every request gets a differently stitched

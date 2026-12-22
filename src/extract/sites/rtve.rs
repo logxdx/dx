@@ -20,7 +20,7 @@ fn ids(url: &str) -> Option<(&'static str, String)> {
     match (s(0), s(1)) {
         (Some("alacarta" | "play"), Some("videos")) if s(2) != Some("directo") => Some(("videos", num(s(4))?)),
         (Some("alacarta" | "play"), Some("audios")) => Some(("audios", num(s(4))?)),
-        (Some("filmoteca"), _) => Some(("videos", num(s(2))?)),
+        (Some("filmoteca"), _) => Some(("videos", num(p.last().map(String::as_str))?)),
         (Some("infantil"), Some("serie")) if s(3) == Some("video") => Some(("videos", num(s(5))?)),
         _ => None,
     }
