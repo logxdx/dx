@@ -4,6 +4,7 @@
 //! Every site module has the same two functions: `matches(url) -> bool` and
 //! `async extract(http, url) -> Result<Extracted>`.
 
+pub mod batches;
 pub mod acfun;
 pub mod apivideo;
 pub mod applepodcasts;
@@ -196,6 +197,7 @@ pub fn claims(url: &str) -> bool {
         || player_claims(url)
         || social2_claims(url)
         || news_claims(url)
+        || batches::claims(url)
 }
 
 /// News and magazine sites.
@@ -264,6 +266,10 @@ async fn extract_native(http: &Http, url: &str) -> Result<Extracted> {
         url, http, nbcnews, cbsnews, anvato, abcnews, foxnews, yahoo, washingtonpost, nytimes, theguardian, aljazeera, dw, dailymail,
         independent, cnbc, bloomberg
     );
+    // Sites ported from yt-dlp in batches (`batches/bNN`).
+    if let Some(r) = batches::extract(http, url).await {
+        return r;
+    }
     // PeerTube runs on any host, so its links are recognised by shape; a look-alike elsewhere goes on to `generic`.
     if peertube::matches(url) {
         match peertube::extract(http, url).await {
