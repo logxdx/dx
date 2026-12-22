@@ -182,7 +182,7 @@ async fn vinfo(http: &Http, site: Site, url: &str, vid: &str, cid: &str, subs: &
         ("flowid", &flowid),
     ];
     let query = url::form_urlencoded::Serializer::new(String::new()).extend_pairs(q).finish();
-    let (_, text) = http.get_text(&format!("{}?{query}", site.api()), &[("Referer", url)]).await?;
+    let (_, text) = super::common::get_text_retry(http, &format!("{}?{query}", site.api()), &[("Referer", url)]).await?;
     let v = crate::extract::util::json_after(&text, "QZOutputJson=")
         .ok_or_else(|| ExtractError::parse(format!("{}: getvinfo answered no JSON", site.name())))?;
     check(&v)?;
@@ -282,7 +282,7 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
 }
 
 async fn episode(http: &Http, site: Site, url: &str, cid: &str, vid: &str) -> Result<Extracted> {
-    let page = http.get_text(url, &[]).await.map(|(_, p)| p).unwrap_or_default();
+    let page = super::common::get_text_retry(http, url, &[]).await.map(|(_, p)| p).unwrap_or_default();
     let md = if site == Site::Vqq { vqq_meta(&page) } else { wetv_meta(&page) };
     let first = vinfo(http, site, url, vid, cid, "srt", "hd").await?;
     let mut got = Got { formats: Vec::new(), subtitles: BTreeMap::new(), drm: false };
@@ -346,7 +346,12 @@ async fn episode(http: &Http, site: Site, url: &str, cid: &str, vid: &str) -> Re
 }
 
 async fn series(http: &Http, site: Site, url: &str, id: &str) -> Result<Extracted> {
-    let (_, page) = http.get_text(url, &[]).await?;
+    // v.qq.com pages are an app (the episode list comes from an API), so only WeTV/iflix need the page itself.
+    let page = match super::common::get_text_retry(http, url, &[]).await {
+        Ok((_, p)) => p,
+        Err(_) if site == Site::Vqq => String::new(),
+        Err(e) => return Err(e),
+    };
     let mut paths: Vec<String> = Vec::new();
     let mut titles: std::collections::HashMap<String, (Option<String>, Option<f64>)> = std::collections::HashMap::new();
     let md;
