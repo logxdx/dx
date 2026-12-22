@@ -1,7 +1,8 @@
 //! The New York Times: video links (`nytimes.com/video/<section>/<id>/<slug>.html`, the old
 //! `graphics8.nytimes.com/bcvideo/...?videoId=` player) through the GraphQL API NYT's own video player calls, which
 //! needs no page; articles (`nytimes.com/YYYY/MM/DD/...`), whose page lists the videos and audio they carry. Article
-//! pages are behind a bot check (DataDome) that dx doesn't solve, so those usually answer `BLOCKED`.
+//! pages are behind a bot check (DataDome) that dx doesn't solve, so those usually answer `BLOCKED`. NYT Cooking
+//! guides (their videos, by id) and recipes (the HLS link in the page data) sit behind the same check.
 
 use crate::extract::util::{date_from_unix, find_objects_with, host, html_title, jnum, json_at, jstr, path_parts, query_param, unix_from_iso, url_ext};
 use crate::extract::{Entry, ExtractError, Extracted, Format, Http, Media, Playlist, Result, Thumbnail};
@@ -61,7 +62,110 @@ fn is_article(url: &str) -> bool {
 }
 
 pub fn matches(url: &str) -> bool {
-    video_id(url).is_some() || is_article(url)
+    video_id(url).is_some() || is_article(url) || cooking(url).is_some()
+}
+
+/// NYT Cooking: a guide (`cooking.nytimes.com/guides/<slug>`) or a recipe (`/recipes/<number>[-slug]`), with its id.
+fn cooking(url: &str) -> Option<(bool, String)> {
+    let p = path_parts(url);
+    if host(url) != "cooking.nytimes.com" || p.len() < 2 {
+        return None;
+    }
+    match p[0].as_str() {
+        "guides" if p[1].chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') => Some((true, p[1].clone())),
+        "recipes" => {
+            let num: String = p[1].chars().take_while(char::is_ascii_digit).collect();
+            (!num.is_empty()).then_some((false, num))
+        }
+        _ => None,
+    }
+}
+
+/// A Cooking guide's videos: the lead player's id, then the ids of its `video-item` blocks.
+fn guide_videos(html: &str) -> (Option<String>, Vec<String>) {
+    use regex::Regex;
+    use std::sync::OnceLock;
+    static LEAD: OnceLock<Regex> = OnceLock::new();
+    static ITEM: OnceLock<Regex> = OnceLock::new();
+    let lead = LEAD.get_or_init(|| Regex::new(r#"data-video-player-id="(\d+)"></div>"#).unwrap());
+    let item = ITEM.get_or_init(|| Regex::new(r#"<[a-z]+[^>]*class="[^"]*\bvideo-item\b[^"]*"[^>]*>"#).unwrap());
+    let id_attr = |tag: &str| {
+        let at = tag.find("data-video-id=\"")? + 15;
+        let id: String = tag[at..].chars().take_while(char::is_ascii_digit).collect();
+        (!id.is_empty()).then_some(id)
+    };
+    let mut items: Vec<String> = Vec::new();
+    for t in item.find_iter(html) {
+        if let Some(id) = id_attr(t.as_str()) {
+            if !items.contains(&id) {
+                items.push(id);
+            }
+        }
+    }
+    (lead.captures(html).map(|c| c[1].to_string()), items)
+}
+
+async fn cooking_extract(http: &Http, url: &str, guide: bool, page_id: &str) -> Result<Extracted> {
+    use crate::extract::util::{json_after_re, meta};
+    let (page_url, html) = http.get_text(url, &[]).await?;
+    if guide {
+        let title = meta(&html, &["og:title", "twitter:title"]).unwrap_or_else(|| page_id.to_string());
+        let (lead, mut items) = guide_videos(&html);
+        if items.is_empty() {
+            let lead = lead.ok_or_else(|| ExtractError::unavailable("NYT Cooking: no video in this guide"))?;
+            let Extracted::Video(mut m) = video(http, &lead).await? else { unreachable!() };
+            m.title = title;
+            m.extractor = "NYTimesCookingGuide".into();
+            m.webpage_url = page_url;
+            return Ok(Extracted::Video(m));
+        }
+        if let Some(l) = lead.filter(|l| !items.contains(l)) {
+            items.push(l);
+        }
+        return Ok(Extracted::Playlist(Playlist {
+            id: page_id.to_string(),
+            title,
+            extractor: "NYTimesCookingGuide".into(),
+            webpage_url: page_url,
+            uploader: None,
+            entries: items
+                .into_iter()
+                .map(|id| Entry { url: format!("https://www.nytimes.com/video/{id}"), id: Some(id), ..Default::default() })
+                .collect(),
+        }));
+    }
+    let re = regex::Regex::new(r#"<script[^>]+id="__NEXT_DATA__"[^>]*>"#).unwrap();
+    let next = json_after_re(&html, &re).ok_or_else(|| ExtractError::parse("NYT Cooking: no page data"))?;
+    let recipe = next.pointer("/props/pageProps/recipe").ok_or_else(|| ExtractError::parse("NYT Cooking: no recipe in the page data"))?;
+    Ok(Extracted::Video(recipe_media(recipe, page_id, &page_url)?))
+}
+
+fn recipe_media(recipe: &Value, page_id: &str, page_url: &str) -> Result<Media> {
+    let src = jstr(recipe, &["videoSrc"]).filter(|u| u.starts_with("http")).ok_or_else(|| ExtractError::unavailable("NYT Cooking: this recipe has no video"))?;
+    let ts = jnum(recipe, &["publishedAt"]).map(|t| t as i64);
+    let thumbnails: Vec<Thumbnail> = recipe
+        .pointer("/image/crops/recipe")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|u| u.as_str().filter(|u| u.starts_with("http")))
+        .map(|u| Thumbnail { url: u.to_string(), width: None, height: None })
+        .collect();
+    let id = jnum(recipe, &["id"]).map(|n| (n as u64).to_string()).or_else(|| jstr(recipe, &["id"])).unwrap_or_else(|| page_id.to_string());
+    Ok(Media {
+        title: jstr(recipe, &["title"]).unwrap_or_else(|| id.clone()),
+        id,
+        extractor: "NYTimesCookingRecipe".into(),
+        webpage_url: page_url.to_string(),
+        description: jstr(recipe, &["topnote"]),
+        uploader: jstr(recipe, &["contentAttribution", "cardByline"]),
+        timestamp: ts,
+        upload_date: ts.map(date_from_unix),
+        thumbnail: thumbnails.last().map(|t| t.url.clone()),
+        thumbnails,
+        formats: vec![Format::hls("hls", &src)],
+        ..Default::default()
+    })
 }
 
 fn formats_from(v: &Value) -> Vec<Format> {
@@ -174,6 +278,9 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
     if let Some(id) = video_id(url) {
         return video(http, &id).await;
     }
+    if let Some((guide, id)) = cooking(url) {
+        return cooking_extract(http, url, guide, &id).await;
+    }
     let (page_url, html) = http.get_text(url, &[]).await?;
     let title = html_title(&html).map(|t| t.trim_end_matches(" - The New York Times").to_string()).unwrap_or_default();
     let media = article_media(&html);
@@ -238,5 +345,21 @@ mod tests {
             article_media(html),
             vec![("100000010145263".to_string(), None), ("a1".to_string(), Some("https://static01.nyt.com/a.mp3".to_string()))]
         );
+    }
+
+    #[test]
+    fn cooking_pages() {
+        assert_eq!(cooking("https://cooking.nytimes.com/guides/13-how-to-cook-a-turkey"), Some((true, "13-how-to-cook-a-turkey".into())));
+        assert_eq!(cooking("https://cooking.nytimes.com/recipes/1017817-cranberry-curd-tart"), Some((false, "1017817".into())));
+        assert!(matches("https://cooking.nytimes.com/recipes/1019516-overnight-oats"));
+        assert!(!matches("https://cooking.nytimes.com/"));
+        let html = r#"<div data-video-player-id="100000005835845"></div><li class="video-item card" data-video-id="111"></li>
+            <li data-video-id="222" class="video-item"></li><li class="video-item" data-video-id="111"></li>"#;
+        assert_eq!(guide_videos(html), (Some("100000005835845".into()), vec!["111".into(), "222".into()]));
+        let r = serde_json::json!({"id": 1017817, "title": "Cranberry Curd Tart", "publishedAt": 1447804800,
+            "videoSrc": "https://vp.nyt.com/a/hls.m3u8", "contentAttribution": {"cardByline": "David Tanis"},
+            "image": {"crops": {"recipe": ["https://static01.nyt.com/a.jpg"]}}});
+        let m = recipe_media(&r, "1017817", "https://cooking.nytimes.com/recipes/1017817").unwrap();
+        assert_eq!((m.id.as_str(), m.upload_date.as_deref(), m.uploader.as_deref()), ("1017817", Some("20151118"), Some("David Tanis")));
     }
 }

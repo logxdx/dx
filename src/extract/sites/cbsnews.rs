@@ -1,6 +1,7 @@
 //! CBS News: video pages (`cbsnews.com/video/<slug>`, the local stations' `cbsnews.com/<city>/video/<slug>`), read
 //! from the page's `CBSNEWS.defaultPayload`; articles (`/news/<slug>`), whose players are `cbsnews.com/embed/video/`
 //! links carrying their video's data packed (raw DEFLATE, base64) in the fragment; and those embed links themselves.
+//! The 24-hour streams (`cbsnews.com/live/`, `cbsnews.com/<city>/live/`) come from the live rundown feed.
 
 use crate::extract::sites::anvato;
 use crate::extract::util::{base64_decode, date_from_unix, html_unescape, host, jnum, json_after, jstr, meta, path_parts};
@@ -18,12 +19,72 @@ pub fn matches(url: &str) -> bool {
     if host(url) != "cbsnews.com" {
         return false;
     }
-    if is_embed(url) {
+    if is_embed(url) || live_edition(url).is_some() {
         return true;
     }
     let p = path_parts(url);
     // `/video/<slug>`, `/news/<slug>`, `/<city>/video/<slug>`, `/<city>/live/video/<slug>`, `/<city>/news/<slug>`.
     p.iter().position(|s| s == "video" || s == "news").is_some_and(|i| i + 1 < p.len() && i <= 2)
+}
+
+/// The local stations and the edition codes of their live streams (Atlanta has none).
+const LOCALES: &[(&str, &str)] = &[
+    ("atlanta", ""),
+    ("baltimore", "BAL"),
+    ("boston", "BOS"),
+    ("chicago", "CHI"),
+    ("colorado", "DEN"),
+    ("detroit", "DET"),
+    ("losangeles", "LA"),
+    ("miami", "MIA"),
+    ("minnesota", "MIN"),
+    ("newyork", "NY"),
+    ("philadelphia", "PHI"),
+    ("pittsburgh", "PIT"),
+    ("sacramento", "SAC"),
+    ("sanfrancisco", "SF"),
+    ("texas", "DAL"),
+];
+
+/// The live stream a `cbsnews.com/live/` or `cbsnews.com/<city>/live/` link names: `CBSN-US`, `CBSN-LA`, ... (empty
+/// for a station without one).
+fn live_edition(url: &str) -> Option<String> {
+    let p = path_parts(url);
+    match p.as_slice() {
+        [l] if l == "live" => Some("CBSN-US".into()),
+        [city, l] if l == "live" => LOCALES.iter().find(|(c, _)| c == city).map(|(_, e)| if e.is_empty() { String::new() } else { format!("CBSN-{e}") }),
+        _ => None,
+    }
+}
+
+/// CBS News's 24-hour streams (national and local): the current rundown names the HLS link.
+async fn live(http: &Http, url: &str, edition: &str) -> Result<Extracted> {
+    if edition.is_empty() {
+        return Err(ExtractError::unavailable("CBS News: this station has no livestream"));
+    }
+    let d = http.get_json(&format!("https://feeds-cbsn.cbsnews.com/2.0/rundown/?partner=cbsnsite&edition={edition}&type=live"), &[]).await?;
+    let data = d.pointer("/navigation/data/0").cloned().unwrap_or(Value::Null);
+    Ok(Extracted::Video(live_media(&data, edition, url)?))
+}
+
+fn live_media(data: &Value, edition: &str, url: &str) -> Result<Media> {
+    let src = jstr(data, &["videoUrlDAI"])
+        .or_else(|| jstr(data, &["videoUrl", "base"]))
+        .filter(|u| u.starts_with("http"))
+        .ok_or_else(|| ExtractError::unavailable(format!("CBS News: {edition} is not live right now")))?;
+    let thumb = jstr(data, &["images", "thumbnail_url_hd"]);
+    Ok(Media {
+        id: edition.to_string(),
+        title: jstr(data, &["headline"]).unwrap_or_else(|| edition.to_string()),
+        extractor: "cbsnews:live".into(),
+        webpage_url: url.to_string(),
+        description: jstr(data, &["rundown_slug"]),
+        is_live: Some(true),
+        thumbnails: thumb.iter().map(|u| Thumbnail { url: u.clone(), width: None, height: None }).collect(),
+        thumbnail: thumb,
+        formats: vec![Format::hls("hls", &src)],
+        ..Default::default()
+    })
 }
 
 fn is_embed(url: &str) -> bool {
@@ -131,6 +192,9 @@ fn anvato_players(html: &str) -> Vec<String> {
 }
 
 pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
+    if let Some(edition) = live_edition(url) {
+        return live(http, url, &edition).await;
+    }
     if is_embed(url) {
         let item = embed_item(url).ok_or_else(|| ExtractError::parse("CBS News: can't read the embed's video data"))?;
         return Ok(Extracted::Video(video(http, &item, url).await?));
@@ -177,6 +241,20 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn live_streams() {
+        assert_eq!(live_edition("https://www.cbsnews.com/live/").as_deref(), Some("CBSN-US"));
+        assert_eq!(live_edition("https://www.cbsnews.com/losangeles/live/").as_deref(), Some("CBSN-LA"));
+        assert_eq!(live_edition("https://www.cbsnews.com/atlanta/live").as_deref(), Some(""));
+        assert_eq!(live_edition("https://www.cbsnews.com/nowhere/live/"), None);
+        assert!(matches("https://www.cbsnews.com/live"));
+        let d = serde_json::json!({"headline": "Doctors convicted", "rundown_slug": "TUES", "videoUrlDAI": "https://dai.google.com/linear/hls/event/K/master.m3u8",
+            "images": {"thumbnail_url_hd": "https://a/t.jpg"}});
+        let m = live_media(&d, "CBSN-US", "https://www.cbsnews.com/live/").unwrap();
+        assert_eq!((m.id.as_str(), m.is_live, m.formats[0].format_id.as_str()), ("CBSN-US", Some(true), "hls"));
+        assert!(live_media(&Value::Null, "CBSN-LA", "u").is_err());
+    }
 
     #[test]
     fn links_payload_and_packed_embeds() {
