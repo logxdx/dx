@@ -1812,6 +1812,8 @@ struct ProbeReply {
     name: String,
     final_url: String,
     content_type: Option<String>,
+    /// The whole address the probe's redirects ended on (memory only, never stored).
+    landed: String,
 }
 
 enum Streamed {
@@ -1963,7 +1965,14 @@ async fn probe_request(
                 headers.content_type.as_deref(),
             );
             let ranges_ok = segments::parts_probe_ok(&info, &headers);
-            Ok(ProbeReply { info, ranges_ok, name, final_url: display_url(&final_url), content_type: headers.content_type })
+            Ok(ProbeReply {
+                info,
+                ranges_ok,
+                name,
+                final_url: display_url(&final_url),
+                content_type: headers.content_type,
+                landed: final_url,
+            })
         }
         ProbeVerdict::Auth => Err(ProbeFail::Auth(status)),
         ProbeVerdict::Refused => Err(with_link_login(ProbeFail::Refused(status), auth.is_some())),
@@ -2129,7 +2138,9 @@ async fn probe_any(
     hdrs: &LinkHeaders,
 ) -> Result<(ProbeReply, Option<Resolved>), ProbeFail> {
     let Some(link) = share_link::recognise(url) else {
-        return probe_request(client, url, auth, hdrs).await.map(|r| (r, None));
+        let reply = probe_request(client, url, auth, hdrs).await?;
+        let pinned = mirror_pin(url, &reply.landed, hdrs);
+        return Ok((reply, pinned));
     };
     let found = read_share(client, &link, url, hdrs).await?;
     let mut reply = probe_request(client, &found.url, None, &hdrs.for_direct(&found)).await?;
@@ -2137,8 +2148,48 @@ async fn probe_any(
     Ok((reply, Some(found)))
 }
 
+/// A link that redirects to a mirror on another host keeps that mirror for every request of the download. Mirror
+/// networks (media.ccc.de's CDN, SourceForge, distribution mirrors) send each request to a host picked anew, and each
+/// mirror has its own ETag: the parts of one download would read as different files. Only an unsigned address (no
+/// query) is kept, since a signed one runs out and a plain link has no share link to read it again from, and only
+/// when no cookie goes along (the mirror's host would get none of the link's).
+fn mirror_pin(url: &str, landed: &str, hdrs: &LinkHeaders) -> Option<Resolved> {
+    let (Ok(a), Ok(b)) = (reqwest::Url::parse(url), reqwest::Url::parse(landed)) else { return None };
+    let other_host = a.host_str().map(str::to_ascii_lowercase) != b.host_str().map(str::to_ascii_lowercase);
+    let unsigned = b.query().is_none_or(str::is_empty);
+    let no_cookie = hdrs.cookie.is_none() && hdrs.host_cookies.is_empty();
+    (other_host && unsigned && no_cookie && matches!(b.scheme(), "http" | "https"))
+        .then(|| Resolved { url: landed.to_string(), cookie: None })
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod mirror_pin_tests {
+    use super::*;
+
+    fn h() -> LinkHeaders {
+        LinkHeaders { user_agent: None, referer: None, retry_origin: None, cookie: None, host_cookies: Vec::new() }
+    }
+
+    #[test]
+    fn only_an_unsigned_mirror_on_another_host_is_kept() {
+        let cdn = "https://cdn.media.ccc.de/a/b.webm";
+        let pin = mirror_pin(cdn, "https://ftp.fau.de/cdn.media.ccc.de/a/b.webm", &h()).unwrap();
+        assert_eq!(pin.url, "https://ftp.fau.de/cdn.media.ccc.de/a/b.webm");
+        assert!(pin.cookie.is_none());
+        // No redirect, or one on the same host.
+        assert!(mirror_pin(cdn, cdn, &h()).is_none());
+        assert!(mirror_pin(cdn, "https://CDN.media.ccc.de/other.webm", &h()).is_none());
+        // A signed address runs out.
+        assert!(mirror_pin("https://github.com/o/r/releases/download/v1/x.zip", "https://objects.githubusercontent.com/x?X-Amz-Signature=1", &h()).is_none());
+        // A cookie for the link would not reach the mirror.
+        let mut c = h();
+        c.cookie = Some("a=b".into());
+        assert!(mirror_pin(cdn, "https://ftp.fau.de/x.webm", &c).is_none());
+    }
+}
 
 #[cfg(test)]
 mod allocation_tests {
