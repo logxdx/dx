@@ -218,7 +218,8 @@ BitTorrent, the Debian 13.8 netinst ISO (795 MB, from `.torrent`), whole file to
   H.264/VP9/AV1 decoders and encoders; Rust has no mature pure-Rust H.264 or VP9 ones, so dx only stream-copies video
   (`--remux-video`) and cuts at keyframes. `--convert-subs`, `--split-chapters` and `--embed-info-json` aren't there.
 - **Decoding limits:** multichannel sources are folded to stereo for MP3, AAC and Opus. E-AC-3 frames using the
-  adaptive hybrid transform or enhanced coupling (rare) are skipped as silence; Opus beyond stereo isn't converted.
+  adaptive hybrid transform or enhanced coupling (rare) are skipped as silence; surround Opus decodes with
+  rusty-opus's multistream decoder (front and surround channels match libopus; the centre channel less closely).
 - **Sites:** only the ones above, plus the players they embed. yt-dlp has well over a thousand extractors; dx
   covers the popular sites and player platforms plus a generic page scan. Not done: Rumble and Newgrounds (bot
   checks), Audiomack (signed API), Gofile (its API wants a token made by an obfuscated page script), Radio Garden

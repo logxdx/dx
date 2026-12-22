@@ -721,6 +721,8 @@ fn opus_tags(tags: Option<&Tags>) -> Vec<u8> {
 enum Dec {
     Sym(Box<dyn symphonia::core::codecs::audio::AudioDecoder>),
     Opus(rusty_opus::OpusDecoder, usize),
+    /// Surround Opus (several streams per packet, RFC 7845 channel mapping).
+    OpusMs(rusty_opus::multistream::OpusMSDecoder, usize),
     /// AAC of every kind sites use: LC, HE-AAC v1 (SBR) and v2 (PS), by rusty_aac.
     Aac(rusty_aac::AacDecoder),
     /// AC-3 and E-AC-3 (Dolby Digital, Dolby Digital Plus), by filmcraft-ac3.
@@ -746,10 +748,12 @@ fn sym_decoder(t: &TrackInfo) -> Res<Dec> {
         Codec::Opus => {
             let head = media::dops_to_opus_head(&t.config)?;
             let ch = head[9] as usize;
-            if !(1..=2).contains(&ch) || head.get(18).copied().unwrap_or(0) != 0 {
-                return Err(format!("only mono and stereo Opus can be converted (this one has {ch} channels)"));
+            if (1..=2).contains(&ch) && head.get(18).copied().unwrap_or(0) == 0 {
+                return Ok(Dec::Opus(rusty_opus::OpusDecoder::new(48_000, ch).map_err(|e| format!("opus: {e:?}"))?, ch));
             }
-            return Ok(Dec::Opus(rusty_opus::OpusDecoder::new(48_000, ch).map_err(|e| format!("opus: {e:?}"))?, ch));
+            let layout = rusty_opus::multistream::ChannelLayout::from_opus_head(&head).map_err(|e| format!("opus: {e:?}"))?;
+            let dec = rusty_opus::multistream::OpusMSDecoder::with_layout(48_000, layout).map_err(|e| format!("opus: {e:?}"))?;
+            return Ok(Dec::OpusMs(dec, ch));
         }
         c => return Err(format!("{} audio can't be decoded here; use --audio-format best to keep it as it is", c.name())),
     };
@@ -804,6 +808,21 @@ fn decode(dec: &mut Dec, data: &[u8], out: &mut Vec<f32>) -> Res<(usize, usize, 
             out.truncate(n * *ch);
             Ok((n, *ch, 48_000))
         }
+        Dec::OpusMs(d, ch) => {
+            let c = *ch;
+            let mut v = vec![0.0f32; 5760 * c];
+            let n = d.decode(data, 5760, &mut v).unwrap_or(0);
+            // Opus surround comes in Vorbis order (L C R Ls Rs LFE ...); everything after the decoder (the stereo fold,
+            // FLAC, WAV) wants WAV order (L R C LFE ...).
+            let order = vorbis_to_wav(c);
+            out.clear();
+            out.reserve(n * c);
+            for f in 0..n {
+                let frame = &v[f * c..f * c + c];
+                out.extend(order.iter().map(|&i| frame[i]));
+            }
+            Ok((n, c, 48_000))
+        }
         Dec::Aac(d) => {
             out.clear();
             match d.decode(data, None) {
@@ -842,6 +861,19 @@ fn decode(dec: &mut Dec, data: &[u8], out: &mut Vec<f32>) -> Res<(usize, usize, 
             }
             Ok((frames, ch, rate))
         }
+    }
+}
+
+/// For each WAV-order output channel, the Vorbis-order channel it comes from (Vorbis I spec §4.3.9 against
+/// WAVEFORMATEXTENSIBLE): 3 to 8 channels; other counts keep their order.
+fn vorbis_to_wav(ch: usize) -> Vec<usize> {
+    match ch {
+        3 => vec![0, 2, 1],
+        5 => vec![0, 2, 1, 3, 4],
+        6 => vec![0, 2, 1, 5, 3, 4],
+        7 => vec![0, 2, 1, 6, 5, 3, 4],
+        8 => vec![0, 2, 1, 7, 5, 6, 3, 4],
+        n => (0..n).collect(),
     }
 }
 
