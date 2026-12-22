@@ -58,6 +58,12 @@ pub struct Opts {
     pub keep_video: bool,
     pub embed_metadata: bool,
     pub embed_thumbnail: bool,
+    pub embed_subs: bool,
+    /// None: with --embed-metadata (yt-dlp's default).
+    pub embed_chapters: Option<bool>,
+    pub sponsorblock_mark: Option<String>,
+    pub sponsorblock_remove: Option<String>,
+    pub sponsorblock_api: Option<String>,
     pub max_tries: Option<u32>,
     pub retry_wait: Option<u32>,
     pub connect_timeout: Option<u32>,
@@ -151,8 +157,15 @@ WHAT
                                or rules such as webm>opus/mp3. Converted in Rust; no ffmpeg
   --audio-quality Q            0 (best) to 10 VBR, or a bit rate such as 128K (default 5)
   -k, --keep-video             Keep the downloaded file after -x
-  --embed-metadata             Title, artist, date, description and link into the audio/mp4 file
-  --embed-thumbnail            The thumbnail as cover art (JPEG/PNG; with -x)
+  --embed-metadata             Title, artist, date, description, link and chapters into the file (mp4/m4a,
+                               mkv/webm, mp3, opus/ogg)
+  --embed-thumbnail            The thumbnail as cover art (mp4/m4a, mkv, mp3, opus/ogg)
+  --embed-subs                 Subtitles as soft tracks (mp4, mkv, webm); --sub-langs picks them
+  --embed-chapters             Chapters (the site's, or timestamps in the description); --no-embed-chapters
+  --sponsorblock-mark CATS     YouTube: SponsorBlock segments as chapters (sponsor,intro,outro,selfpromo,
+                               preview,filler,interaction,music_offtopic,poi_highlight,chapter; all; -cat)
+  --sponsorblock-remove CATS   YouTube: cut those segments out (no re-encode; ends at the nearest keyframes)
+  --sponsorblock-api URL       Default https://sponsor.ajay.app    --no-sponsorblock
   --merge-output-format EXT    mp4 | mkv | webm for joined video+audio
   --files, --select-file 0,2   Torrent files to download (indexes from `dx info`)
   -I, --playlist-items 1,3-5   --playlist-start N  --playlist-end N  --yes-playlist  --flat-playlist
@@ -199,6 +212,49 @@ SERVER (dx serve)
 EXIT CODES
   0 done   1 failed   2 bad usage   3 timed out
 ";
+
+/// SponsorBlock's categories.
+pub const SPONSOR_CATS: &[&str] = &["sponsor", "intro", "outro", "selfpromo", "preview", "filler", "interaction", "music_offtopic", "poi_highlight", "chapter"];
+
+/// Checks a `--sponsorblock-*` list (`all`, `default`, names, `-name` to leave one out).
+fn sponsor_cats(s: &str, flag: &str) -> Result<String, String> {
+    for c in s.split(',').map(str::trim).filter(|c| !c.is_empty()) {
+        let name = c.strip_prefix('-').unwrap_or(c);
+        if !(name == "all" || name == "default" || SPONSOR_CATS.contains(&name)) {
+            return Err(format!("{flag}: unknown category `{name}` (all, default, {})", SPONSOR_CATS.join(", ")));
+        }
+    }
+    Ok(s.to_string())
+}
+
+/// The categories a `--sponsorblock-*` list names. `default` is yt-dlp's: everything for marking; for removing,
+/// everything but `filler`, and never `poi_highlight` or `chapter`, which are points and titles, not parts to cut.
+pub fn sponsor_list(spec: &str, remove: bool) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    for c in spec.split(',').map(str::trim).filter(|c| !c.is_empty()) {
+        let (neg, name) = match c.strip_prefix('-') {
+            Some(n) => (true, n),
+            None => (false, c),
+        };
+        let names: Vec<&'static str> = match name {
+            "all" => SPONSOR_CATS.to_vec(),
+            "default" if remove => SPONSOR_CATS.iter().copied().filter(|c| *c != "filler").collect(),
+            "default" => SPONSOR_CATS.to_vec(),
+            n => SPONSOR_CATS.iter().copied().filter(|c| *c == n).collect(),
+        };
+        for n in names {
+            if neg {
+                out.retain(|x| *x != n);
+            } else if !out.contains(&n) {
+                out.push(n);
+            }
+        }
+    }
+    if remove {
+        out.retain(|c| *c != "poi_highlight" && *c != "chapter");
+    }
+    out
+}
 
 fn num<T: std::str::FromStr>(s: &str, flag: &str) -> Result<T, String> {
     s.trim().parse::<T>().map_err(|_| format!("{flag} needs a number, got `{s}`"))
@@ -315,6 +371,17 @@ pub fn parse_args(args: &[String]) -> Result<Opts, String> {
             "--no-embed-metadata" | "--no-add-metadata" => o.embed_metadata = false,
             "--embed-thumbnail" => o.embed_thumbnail = true,
             "--no-embed-thumbnail" => o.embed_thumbnail = false,
+            "--embed-subs" => o.embed_subs = true,
+            "--no-embed-subs" => o.embed_subs = false,
+            "--embed-chapters" | "--add-chapters" => o.embed_chapters = Some(true),
+            "--no-embed-chapters" | "--no-add-chapters" => o.embed_chapters = Some(false),
+            "--sponsorblock-mark" => o.sponsorblock_mark = Some(sponsor_cats(&val(&mut it)?, &flag)?),
+            "--sponsorblock-remove" => o.sponsorblock_remove = Some(sponsor_cats(&val(&mut it)?, &flag)?),
+            "--sponsorblock-api" => o.sponsorblock_api = Some(val(&mut it)?),
+            "--no-sponsorblock" => {
+                o.sponsorblock_mark = None;
+                o.sponsorblock_remove = None;
+            }
             "--merge-output-format" | "--remux-video" => o.merge_format = Some(val(&mut it)?),
             "-N" | "--concurrent-fragments" => o.stream_chunks = Some(num(&val(&mut it)?, &flag)?),
             "--header" | "--add-header" => {

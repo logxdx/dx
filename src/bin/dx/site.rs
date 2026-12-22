@@ -377,6 +377,19 @@ pub fn fill_part_sizes(rt: &tokio::runtime::Runtime, http: &Http, o: &Opts, medi
     }
 }
 
+/// A fresh job for a site download whose link expired: the page read again and the formats `format_id` names
+/// (`243+251`) picked again. None when the page or the formats are gone.
+pub fn relink(o: &Opts, page: &str, format_id: &str, folder: PathBuf, name: String) -> Option<JobSpec> {
+    let http = crate::http_for(o).ok()?;
+    let rt = crate::runtime();
+    let media = match rt.block_on(dx_core::extract::extract(&http, page)).ok()? {
+        dx_core::extract::Extracted::Video(m) => m,
+        _ => return None,
+    };
+    let pick = select::select(&media.formats, format_id, true).ok()?;
+    Some(job_for(&http, o, &media, &pick, folder, name))
+}
+
 pub fn job_for(http: &Http, o: &Opts, media: &Media, pick: &Pick, folder: PathBuf, name: String) -> JobSpec {
     let (url, headers, stream, parts) = match pick {
         Pick::One(i) => {
@@ -427,10 +440,27 @@ fn fetch_cover(rt: &tokio::runtime::Runtime, http: &Http, media: &Media) -> Opti
 
 /// What runs after the download (`post::run`): the audio taken out, tags, cover art. None when nothing does.
 pub fn post_plan(rt: &tokio::runtime::Runtime, http: &Http, o: &Opts, media: &Media, folder: &Path, stem: &str) -> Option<Value> {
-    if !(o.extract_audio || o.embed_metadata || o.embed_thumbnail) {
+    let want_chapters = o.embed_chapters.unwrap_or(o.embed_metadata) || o.sponsorblock_mark.is_some();
+    let sponsor = media.extractor == "youtube" && (o.sponsorblock_mark.is_some() || o.sponsorblock_remove.is_some());
+    if !(o.extract_audio || o.embed_metadata || o.embed_thumbnail || o.embed_subs || want_chapters || sponsor) {
         return None;
     }
-    let mut plan = json!({"keep": o.keep_video});
+    let mut plan = json!({"keep": o.keep_video, "duration": media.duration});
+    if want_chapters && !media.chapters.is_empty() {
+        plan["chapters"] = json!(media.chapters.iter().map(|c| json!([c.start_time, c.end_time, c.title])).collect::<Vec<_>>());
+    }
+    if o.embed_subs && !o.extract_audio {
+        let subs = embed_subs(rt, http, o, media, folder, stem);
+        if !subs.is_empty() {
+            plan["subs"] = json!(subs);
+        }
+    }
+    if sponsor {
+        match sponsor_plan(rt, http, o, &media.id) {
+            Ok(p) => plan["sponsor"] = p,
+            Err(e) => plan["warnings"] = json!([format!("SponsorBlock: {e}")]),
+        }
+    }
     if o.extract_audio {
         plan["audio"] = json!({"format": o.audio_format.as_deref().unwrap_or("best"), "quality": o.audio_quality});
     }
@@ -455,6 +485,120 @@ pub fn post_plan(rt: &tokio::runtime::Runtime, http: &Http, o: &Opts, media: &Me
         }
     }
     Some(plan)
+}
+
+/// The subtitles `--embed-subs` puts in the video (`--sub-langs` picks them; `--write-auto-subs` adds automatic
+/// captions), each saved beside it as a hidden file that `post::run` reads and removes: `[{path, lang, name}]`.
+fn embed_subs(rt: &tokio::runtime::Runtime, http: &Http, o: &Opts, media: &Media, folder: &Path, stem: &str) -> Vec<Value> {
+    let mut pools = vec![&media.subtitles];
+    if o.write_auto_subs {
+        pools.push(&media.automatic_captions);
+    }
+    let mut out = Vec::new();
+    let mut done = std::collections::HashSet::new();
+    let _ = std::fs::create_dir_all(folder);
+    for pool in pools {
+        for (lang, list) in pool {
+            if !lang_wanted(&o.sub_langs, lang) || !done.insert(lang.clone()) {
+                continue;
+            }
+            // Text the cue reader takes: WebVTT or SRT.
+            let Some(sub) = ["vtt", "srt"].iter().find_map(|e| list.iter().find(|s| s.ext == *e)) else { continue };
+            // `--write-subs` saved it already (`write_extras` runs first): no second request, which caption servers
+            // often refuse.
+            let saved = folder.join(format!("{stem}.{lang}.{}", sub.ext));
+            let fetch = || {
+                rt.block_on(async {
+                    let mut req = http.client().get(&sub.url).header("User-Agent", http.user_agent.as_str());
+                    for (k, v) in &media.http_headers {
+                        req = req.header(k.as_str(), v.as_str());
+                    }
+                    let r = req.send().await.ok()?.error_for_status().ok()?;
+                    r.bytes().await.ok().map(|b| b.to_vec())
+                })
+            };
+            let body: Option<Vec<u8>> = std::fs::read(&saved).ok().or_else(fetch).or_else(|| {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                fetch()
+            });
+            let Some(body) = body else { continue };
+            let path = folder.join(format!(".{stem}.{lang}.dx-sub.{}", sub.ext));
+            if std::fs::write(&path, body).is_ok() {
+                out.push(json!({"path": path.to_string_lossy(), "lang": lang, "name": sub.name.clone().unwrap_or_else(|| lang.clone())}));
+            }
+        }
+    }
+    out
+}
+
+/// yt-dlp's names for SponsorBlock's categories (chapter titles are `[SponsorBlock]: <name>`).
+fn sponsor_name(cat: &str) -> &'static str {
+    match cat {
+        "sponsor" => "Sponsor",
+        "intro" => "Intermission/Intro Animation",
+        "outro" => "Endcards/Credits",
+        "selfpromo" => "Unpaid/Self Promotion",
+        "preview" => "Preview/Recap",
+        "filler" => "Filler Tangent",
+        "interaction" => "Interaction Reminder",
+        "music_offtopic" => "Non-Music Section",
+        "poi_highlight" => "Highlight",
+        _ => "Chapter",
+    }
+}
+
+/// The video's SponsorBlock segments, asked by the first four hex digits of the id's SHA-256 (the API's private
+/// lookup, as yt-dlp does): `{"mark": [[start, end, title]], "remove": [[start, end]]}`.
+fn sponsor_plan(rt: &tokio::runtime::Runtime, http: &Http, o: &Opts, id: &str) -> Result<Value, String> {
+    use sha2::Digest;
+    let mark = o.sponsorblock_mark.as_deref().map(|s| crate::args::sponsor_list(s, false)).unwrap_or_default();
+    let remove = o.sponsorblock_remove.as_deref().map(|s| crate::args::sponsor_list(s, true)).unwrap_or_default();
+    let mut cats: Vec<&str> = mark.clone();
+    for c in &remove {
+        if !cats.contains(c) {
+            cats.push(c);
+        }
+    }
+    if cats.is_empty() {
+        return Ok(json!({}));
+    }
+    let hash: String = sha2::Sha256::digest(id.as_bytes()).iter().take(2).map(|b| format!("{b:02x}")).collect();
+    let api = o.sponsorblock_api.as_deref().unwrap_or("https://sponsor.ajay.app").trim_end_matches('/');
+    let url = format!(
+        "{api}/api/skipSegments/{hash}?service=YouTube&categories={}&actionTypes={}",
+        dx_core::extract::util::enc(&serde_json::to_string(&cats).unwrap_or_default()),
+        dx_core::extract::util::enc(r#"["skip","poi","chapter"]"#)
+    );
+    let (status, body) = rt.block_on(async {
+        let r = http.client().get(&url).header("User-Agent", http.user_agent.as_str()).send().await.map_err(|e| e.to_string())?;
+        let st = r.status().as_u16();
+        Ok::<_, String>((st, r.text().await.unwrap_or_default()))
+    })?;
+    if status == 404 {
+        return Ok(json!({"mark": [], "remove": []}));
+    }
+    if status != 200 {
+        return Err(format!("{api} answered {status}"));
+    }
+    let all: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+    let mut marks = Vec::new();
+    let mut cuts = Vec::new();
+    for v in all.as_array().into_iter().flatten().filter(|v| v["videoID"].as_str() == Some(id)) {
+        for seg in v["segments"].as_array().into_iter().flatten() {
+            let cat = seg["category"].as_str().unwrap_or("");
+            let (Some(a), Some(b)) = (seg["segment"][0].as_f64(), seg["segment"][1].as_f64()) else { continue };
+            if remove.contains(&cat) && b > a {
+                cuts.push(json!([a, b]));
+            } else if mark.contains(&cat) {
+                let title = match seg["description"].as_str().filter(|d| cat == "chapter" && !d.is_empty()) {
+                    Some(d) => d.to_string(),
+                    None => format!("[SponsorBlock]: {}", sponsor_name(cat)),
+                };
+                marks.push(json!([a, b, title]));
+            }
+        }
+    }
+    Ok(json!({"mark": marks, "remove": cuts}))
 }
 
 /// What a site job's result carries besides files.

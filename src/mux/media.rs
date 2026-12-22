@@ -23,6 +23,9 @@ pub enum Codec {
     Ac3,
     Eac3,
     Alac,
+    /// Subtitle cues as plain UTF-8 text (one cue per sample, in milliseconds). Matroska and WebM only; an MP4 gets
+    /// its subtitles as tx3g through `mp4_tags`.
+    Text,
 }
 
 impl Codec {
@@ -34,10 +37,10 @@ impl Codec {
         matches!(self, Codec::H264 | Codec::Hevc)
     }
     pub fn in_mp4(self) -> bool {
-        !matches!(self, Codec::Vp8 | Codec::Vorbis)
+        !matches!(self, Codec::Vp8 | Codec::Vorbis | Codec::Text)
     }
     pub fn in_webm(self) -> bool {
-        matches!(self, Codec::Vp8 | Codec::Vp9 | Codec::Av1 | Codec::Opus | Codec::Vorbis)
+        matches!(self, Codec::Vp8 | Codec::Vp9 | Codec::Av1 | Codec::Opus | Codec::Vorbis | Codec::Text)
     }
     pub fn name(self) -> &'static str {
         match self {
@@ -54,6 +57,7 @@ impl Codec {
             Codec::Ac3 => "ac3",
             Codec::Eac3 => "eac3",
             Codec::Alac => "alac",
+            Codec::Text => "text",
         }
     }
 }
@@ -888,6 +892,7 @@ pub fn sample_entry(t: &TrackInfo) -> Res<Vec<u8>> {
         Codec::Eac3 => audio(b"ec-3", t.channels, t.rate, &[bx(b"dec3", &t.config)]),
         // The ALACSpecificConfig in an `alac` full box inside the `alac` sample entry.
         Codec::Alac => audio(b"alac", t.channels, t.rate, &[fullbox(b"alac", 0, 0, &t.config)]),
+        Codec::Text => return Err("subtitles go into an MP4 as tx3g tracks through the tagger, not as a track here".into()),
         Codec::Vp8 | Codec::Vorbis => return Err(format!("{} can't go in an MP4 (use .mkv or .webm)", t.codec.name())),
     })
 }

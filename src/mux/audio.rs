@@ -45,6 +45,10 @@ pub struct Tags {
     pub track_total: u32,
     /// JPEG or PNG bytes (anything else is left out).
     pub cover: Vec<u8>,
+    /// (start in milliseconds, title), sorted. MP4/M4A chapters, Matroska Chapters, `CHAPTERnnn` comments in Ogg.
+    pub chapters: Vec<(u64, String)>,
+    /// Subtitle tracks, for a video (MP4, Matroska, WebM); left out of audio files.
+    pub subs: Vec<remux::SubTrack>,
 }
 
 impl Tags {
@@ -76,11 +80,70 @@ impl Tags {
         if self.track_total > 0 && self.track > 0 {
             put("TRACKTOTAL", self.track_total.to_string());
         }
+        for (i, (start, title)) in self.chapters.iter().enumerate() {
+            let (h, m, sec, ms) = (start / 3_600_000, start / 60_000 % 60, start / 1000 % 60, start % 1000);
+            put(&format!("CHAPTER{:03}", i + 1), format!("{h:02}:{m:02}:{sec:02}.{ms:03}"));
+            put(&format!("CHAPTER{:03}NAME", i + 1), if title.is_empty() { format!("Chapter {}", i + 1) } else { title.clone() });
+        }
         if let Some(p) = picture_block(&self.cover) {
             put("METADATA_BLOCK_PICTURE", base64(&p));
         }
         v
     }
+    /// The same, as Matroska tags (ffmpeg's names for yt-dlp's metadata).
+    fn matroska(&self) -> Vec<(String, String)> {
+        let mut v: Vec<(String, String)> = Vec::new();
+        let mut put = |k: &str, x: String| {
+            if !x.trim().is_empty() {
+                v.push((k.to_string(), x));
+            }
+        };
+        put("ARTIST", self.artist.clone());
+        put("ALBUM", self.album.clone());
+        put("DATE", self.date_iso());
+        put("DESCRIPTION", self.description.clone());
+        put("PURL", self.url.clone());
+        put("COMMENT", self.url.clone());
+        if self.track > 0 {
+            put("TRACK", self.track.to_string());
+        }
+        v
+    }
+}
+
+/// Takes the time ranges `ranges` (seconds) out of the MP4, M4A, Matroska or WebM file at `path` without
+/// re-encoding (`remux::cut`: the ends move to the nearest keyframes). Returns the ranges taken out, in the file's
+/// old time; empty when nothing changed.
+pub fn cut_file(path: &Path, ranges: &[(f64, f64)]) -> Res<Vec<(f64, f64)>> {
+    let ext = ext_of(path);
+    if !matches!(ext.as_str(), "mp4" | "m4a" | "m4v" | "mov" | "mkv" | "mka" | "webm") {
+        return Err(format!("parts can't be cut out of .{ext} files"));
+    }
+    let mut tracks: Vec<(PathBuf, TrackInfo)> = demux::read(path)?.into_iter().map(|t| (path.to_path_buf(), t)).collect();
+    let removed = remux::cut(&mut tracks, ranges);
+    if removed.is_empty() {
+        return Ok(removed);
+    }
+    let tmp = path.with_extension(format!("dx-cut.{ext}"));
+    remux::write(&tracks, &tmp)?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(removed)
+}
+
+/// Tags, chapters, cover and subtitles into a Matroska or WebM file: its tracks written again with them.
+fn tag_mkv(path: &Path, tags: &Tags) -> Res<()> {
+    let ext = ext_of(path);
+    let tracks: Vec<(PathBuf, TrackInfo)> = demux::read(path)?.into_iter().map(|t| (path.to_path_buf(), t)).collect();
+    let extras = remux::Extras {
+        title: tags.title.clone(),
+        tags: tags.matroska(),
+        chapters: tags.chapters.clone(),
+        cover: tags.cover.clone(),
+        subs: tags.subs.clone(),
+    };
+    let tmp = path.with_extension(format!("dx-tags.{ext}"));
+    remux::write_with(&tracks, &tmp, &extras)?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// `--audio-quality`: VBR 0 (best) to 10 (smallest), or a bit rate (`128K`, or a number over 10).
@@ -253,6 +316,10 @@ pub fn embed(path: &Path, tags: &Tags) -> Res<bool> {
             w.write_all(&id3(tags)).and_then(|_| w.write_all(body)).and_then(|_| w.flush()).map_err(io)?;
             drop(w);
             std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))?;
+            Ok(true)
+        }
+        "mkv" | "mka" | "webm" => {
+            tag_mkv(path, tags)?;
             Ok(true)
         }
         "opus" | "ogg" | "oga" => {
@@ -1346,6 +1413,15 @@ fn tag_mp4(path: &Path, tags: &Tags, audio_only: bool) -> Res<()> {
         cover: tags.cover.clone(),
         date: tags.date_iso(),
         description: tags.description.clone(),
+        chapters: tags.chapters.iter().map(|(start_ms, title)| crate::mp4_tags::Chapter { start_ms: *start_ms, title: title.clone() }).collect(),
+        subtitles: if audio_only {
+            Vec::new()
+        } else {
+            tags.subs
+                .iter()
+                .map(|s| crate::mp4_tags::Subtitle { language: remux::lang_t(&s.lang), name: s.name.clone(), cues: s.cues.clone() })
+                .collect()
+        },
         ..Default::default()
     };
     let ext = ext_of(path);

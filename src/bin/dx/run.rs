@@ -69,6 +69,8 @@ pub struct Tracked {
     resumed: bool,
     retried: bool,
     mirror: usize,
+    /// Fresh links taken for a site download whose link expired (`site::relink`).
+    relinks: u8,
     muxing: bool,
     added: Instant,
     last: Option<Value>,
@@ -260,6 +262,11 @@ pub fn progress_line(t: &Tracked, item: &Value, started: Instant) -> Value {
 fn failure(t: &Tracked, code: &str, message: String) -> Value {
     let mut v = json!({"ok": false, "code": code, "message": message, "id": t.id, "input": t.input, "kind": t.kind().as_str()});
     for (k, x) in &t.extra {
+        if k == crate::post::KEY {
+            // The plan's files (cover, subtitles) were for a download that didn't finish.
+            crate::post::discard(x);
+            continue;
+        }
         v.as_object_mut().unwrap().entry(k.clone()).or_insert(x.clone());
     }
     v
@@ -415,6 +422,7 @@ impl Runner {
             resumed: true,
             retried: true,
             mirror: 0,
+            relinks: 0,
             muxing: false,
             added: Instant::now(),
             last: None,
@@ -524,6 +532,7 @@ impl Runner {
                     resumed: false,
                     retried: !picked_up,
                     mirror: 0,
+                    relinks: 0,
                     muxing: false,
                     added: Instant::now(),
                     last: None,
@@ -676,7 +685,41 @@ impl Runner {
                             finished.push((i, failure(t, e.code.as_str(), e.message)));
                         }
                     } else if state == "needs_link" {
-                        finished.push((i, failure(t, "NEEDS_LINK", "the link expired; run again with a fresh link".into())));
+                        // A site's signed links expire (YouTube's after hours, or sooner when the server decides):
+                        // the page is read again and the same formats picked, twice at most.
+                        let (folder, name) = (folder.clone(), name.clone().unwrap_or_default());
+                        let fresh = if t.relinks < 2 && matches!(t.kind(), Kind::Site | Kind::Stream) {
+                            t.relinks += 1;
+                            let page = t.extra.get("webpage_url").and_then(|v| v.as_str()).unwrap_or(&t.input).to_string();
+                            let fid = t.extra.get("format_id").and_then(|v| v.as_str()).map(String::from);
+                            fid.and_then(|f| crate::site::relink(&self.o, &page, &f, folder, name))
+                        } else {
+                            None
+                        };
+                        let moved = match &fresh {
+                            Some(JobSpec::Link { url, folder, name, headers, stream, parts, .. }) => {
+                                let opts = link_options(&self.o, folder, name, headers, stream, parts);
+                                let r = engine.refresh_download_url(&t.id, url, &opts.to_string());
+                                if std::env::var_os("DX_TIMING").is_some() {
+                                    eprintln!("relink {}: {:?}", t.id, r.as_ref().map_err(|e| e.message.clone()));
+                                }
+                                r.is_ok()
+                            }
+                            _ => {
+                                if std::env::var_os("DX_TIMING").is_some() {
+                                    eprintln!("relink {}: no fresh link (try {})", t.id, t.relinks);
+                                }
+                                false
+                            }
+                        };
+                        if moved {
+                            let _ = engine.retry_download(&t.id, false);
+                            if let Some(spec) = fresh {
+                                t.spec = spec;
+                            }
+                        } else {
+                            finished.push((i, failure(t, "NEEDS_LINK", "the link expired; run again with a fresh link".into())));
+                        }
                     } else {
                         finished.push((i, error_from(t, &item, "the download failed")));
                     }
@@ -746,6 +789,7 @@ impl Runner {
             resumed: true,
             retried: false,
             mirror: 0,
+            relinks: 0,
             muxing: false,
             added: Instant::now(),
             last: None,

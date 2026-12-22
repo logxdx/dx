@@ -180,6 +180,9 @@ pub struct Media {
     pub subtitles: BTreeMap<String, Vec<Subtitle>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
     pub automatic_captions: BTreeMap<String, Vec<Subtitle>>,
+    /// The site's chapters, or else the timestamps listed in the description (yt-dlp's fallback).
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub chapters: Vec<Chapter>,
     /// Headers every request for this media's files must carry (Referer, User-Agent, cookies).
     #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
     pub http_headers: BTreeMap<String, String>,
@@ -191,6 +194,14 @@ pub struct Media {
     pub playlist_index: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub playlist_count: Option<usize>,
+}
+
+/// One chapter: from `start_time` to `end_time` (seconds).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Chapter {
+    pub start_time: f64,
+    pub end_time: f64,
+    pub title: String,
 }
 
 /// A link inside a playlist, resolved later (lazily, so `--playlist-items` and `--flat-playlist` stay cheap).
@@ -281,6 +292,12 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
         match sites::extract_once(http, &url).await? {
             Extracted::Url { url: next } if next != url => url = next,
             Extracted::Url { .. } => return Err(ExtractError::unsupported(&url)),
+            Extracted::Video(mut m) => {
+                if m.chapters.is_empty() {
+                    m.chapters = util::chapters_from_description(m.description.as_deref().unwrap_or(""), m.duration);
+                }
+                return Ok(Extracted::Video(m));
+            }
             other => return Ok(other),
         }
     }

@@ -58,8 +58,17 @@ pub fn parse(bytes: &[u8]) -> Vec<Cue> {
             continue;
         };
         i += 1;
-        let mut body = Vec::new();
-        while i < lines.len() && !lines[i].trim().is_empty() && timing(lines[i]).is_none() {
+        let mut body: Vec<&str> = Vec::new();
+        while i < lines.len() && timing(lines[i]).is_none() {
+            if lines[i].trim().is_empty() {
+                // A blank line ends the cue, but only once it has text: YouTube's captions put a line of one space
+                // between the times and the words, which ended every cue there before its text.
+                if lines[i].is_empty() || !body.is_empty() {
+                    break;
+                }
+                i += 1;
+                continue;
+            }
             body.push(lines[i]);
             i += 1;
         }
@@ -294,6 +303,15 @@ mod tests {
 
     fn s(d: u64, t: &str) -> Sample {
         Sample { dur_ms: d, text: t.into() }
+    }
+
+    #[test]
+    fn reads_youtube_captions_with_a_space_line_before_the_words() {
+        let vtt = "WEBVTT\nKind: captions\n\n00:03:15.192 --> 00:03:59.722 align:start position:0%\n \n[music]\n\n00:03:59.722 --> 00:03:59.732 align:start position:0%\n \n \n\n00:04:14.959 --> 00:04:18.229 align:start position:0%\n \nHeat.<00:04:16.107><c> [music]</c>\n";
+        assert_eq!(parse(vtt.as_bytes()), vec![cue(195_192, 239_722, "[music]"), cue(254_959, 258_229, "Heat. [music]")]);
+        // A spaced separator line after text still ends the cue (loose SRT files).
+        let srt = "1\n00:00:01,000 --> 00:00:02,000\nOne\n  \n2\n00:00:03,000 --> 00:00:04,000\nTwo\n";
+        assert_eq!(parse(srt.as_bytes()), vec![cue(1000, 2000, "One"), cue(3000, 4000, "Two")]);
     }
 
     #[test]

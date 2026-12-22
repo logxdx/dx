@@ -251,6 +251,41 @@ pub fn parse_duration(s: &str) -> Option<f64> {
 }
 
 /// `YYYYMMDD` from an ISO-8601 date or date-time.
+/// Chapters from timestamps listed in a description, one per line (`0:00 Intro`, `1:02:03 - Part two`,
+/// `[12:30] Outro`), as YouTube and yt-dlp read them: at least two, the first at 0:00, each later than the one before
+/// and inside the duration. Anything else gives none.
+pub fn chapters_from_description(desc: &str, duration: Option<f64>) -> Vec<super::Chapter> {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"^\s*[\[(]?((?:\d{1,2}:)?\d{1,2}:\d{2})[\])]?\s*(?:[-–—:|.)]\s*)?(.+?)\s*$").expect("chapter pattern")
+    });
+    let mut found: Vec<(f64, String)> = Vec::new();
+    for line in desc.lines() {
+        let Some(c) = re.captures(line) else { continue };
+        let mut secs = 0f64;
+        for part in c[1].split(':') {
+            secs = secs * 60.0 + part.parse::<f64>().unwrap_or(0.0);
+        }
+        let title = c[2].trim_matches(|ch: char| ch == '-' || ch == '|' || ch.is_whitespace()).to_string();
+        if title.is_empty() {
+            continue;
+        }
+        found.push((secs, title));
+    }
+    if found.len() < 2 || found[0].0 != 0.0 || found.windows(2).any(|w| w[1].0 <= w[0].0) {
+        return Vec::new();
+    }
+    if let Some(d) = duration {
+        if found.iter().any(|(s, _)| *s >= d) {
+            return Vec::new();
+        }
+    }
+    let end = duration.unwrap_or(found.last().map(|f| f.0).unwrap_or(0.0));
+    (0..found.len())
+        .map(|i| super::Chapter { start_time: found[i].0, end_time: found.get(i + 1).map(|n| n.0).unwrap_or(end), title: found[i].1.clone() })
+        .collect()
+}
+
 pub fn date_from_iso(s: &str) -> Option<String> {
     let d: String = s.chars().take(10).filter(|c| c.is_ascii_digit()).collect();
     (d.len() == 8).then_some(d)
@@ -501,6 +536,20 @@ pub fn unix_from_iso(s: &str) -> Option<i64> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn chapters_in_descriptions() {
+        let d = "Intro text\n0:00 Intro\n1:30 - The middle part\n[12:05] Outro\nlinks: https://x.y/1:23";
+        let c = chapters_from_description(d, Some(800.0));
+        let got: Vec<(f64, f64, &str)> = c.iter().map(|c| (c.start_time, c.end_time, c.title.as_str())).collect();
+        assert_eq!(got, vec![(0.0, 90.0, "Intro"), (90.0, 725.0, "The middle part"), (725.0, 800.0, "Outro")]);
+        assert_eq!(chapters_from_description("1:00:00 Hour\n0:00 Start", Some(4000.0)).len(), 0, "out of order");
+        assert_eq!(chapters_from_description("0:30 Late start\n1:00 Next", None).len(), 0, "first not at 0:00");
+        assert_eq!(chapters_from_description("0:00 Only one", None).len(), 0);
+        assert_eq!(chapters_from_description("0:00 A\n9:00 Past the end", Some(300.0)).len(), 0);
+        let long = chapters_from_description("0:00 A\n1:02:03 B", Some(4000.0));
+        assert_eq!(long[1].start_time, 3723.0);
+    }
 
     #[test]
     fn iso_times_and_small_helpers() {
