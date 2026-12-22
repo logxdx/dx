@@ -154,6 +154,15 @@ pub fn choose(o: &Opts, media: &Media) -> Result<Pick, String> {
             }
         }
     }
+    // `ba` falls back to any format with sound when a manifest lists no audio-only one; when the video is a variant
+    // that brings its own audio track (an HLS audio group, a DASH audio set), that "audio" is only another video
+    // variant of the same manifest: the video's own track is the sound, so the video is taken alone.
+    if let Pick::Merge { video, audio } = pick {
+        let (v, a) = (&media.formats[video], &media.formats[audio]);
+        if v.audio_id.is_some() && !a.is_audio_only() && a.url == v.url && a.protocol == v.protocol {
+            return Ok(Pick::One(video));
+        }
+    }
     // A plain file and a manifest variant can't be joined (the engine joins two files, or two variants of one
     // manifest): join the file with a plain audio file instead, or take one format.
     if let Pick::Merge { video, audio } = pick {
@@ -688,6 +697,27 @@ mod tests {
         assert!(!lang_wanted(&None, "de"));
         assert!(lang_wanted(&Some("all,-live_chat".into()), "de"));
         assert!(lang_wanted(&Some("de,fr".into()), "fr"));
+    }
+
+    #[test]
+    fn variant_with_its_own_audio_track_is_taken_alone() {
+        // An HLS master whose variants share an audio group: no audio-only format, each variant joins the group's track.
+        let v = |id: &str, h: u32, tbr: f64| Format {
+            format_id: id.into(),
+            url: "https://x/master.m3u8".into(),
+            ext: "mp4".into(),
+            protocol: Protocol::M3u8,
+            vcodec: Some("avc1.64001f".into()),
+            height: Some(h),
+            tbr: Some(tbr),
+            variant_id: Some(format!("v{h}")),
+            audio_id: Some("a0".into()),
+            ..Default::default()
+        };
+        let media = Media { formats: vec![v("hls-360p", 360, 1000.0), v("hls-1080p", 1080, 6000.0)], ..Default::default() };
+        assert_eq!(choose(&Opts::default(), &media).unwrap(), Pick::One(1));
+        let o = Opts { quality: Some("360".into()), ..Default::default() };
+        assert_eq!(choose(&o, &media).unwrap(), Pick::One(0));
     }
 
     #[test]
