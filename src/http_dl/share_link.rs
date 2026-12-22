@@ -704,7 +704,7 @@ impl Jar {
 
 /// Seconds since 1970 for a cookie's `Expires` date (`Wed, 09 Dec 2026 10:00:00 GMT`, also with dashes or a two-digit
 /// year), or `None` when it can't be read: such a cookie is kept for the read, as it was before.
-fn http_date(s: &str) -> Option<i64> {
+pub(crate) fn http_date(s: &str) -> Option<i64> {
     const MONTHS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
     let (mut day, mut month, mut year, mut time) = (None, None, None, None);
     for tok in s.split(|c: char| c == ' ' || c == ',' || c == '-').filter(|t| !t.is_empty()) {

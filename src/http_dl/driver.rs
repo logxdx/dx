@@ -1692,9 +1692,17 @@ fn read_headers(h: &HeaderMap) -> Headers {
         content_range: text(CONTENT_RANGE),
         accept_ranges: text(ACCEPT_RANGES),
         etag: text(ETAG),
-        // A Last-Modified equal to the answer's own Date is the moment it was generated, sent fresh with every answer
-        // (Apple's iCloud CDN does this): no proof the bytes are the same, so it is not used as a validator.
-        last_modified: text(LAST_MODIFIED).filter(|l| text(reqwest::header::DATE).is_none_or(|d| d.trim() != l.trim())),
+        // A Last-Modified within seconds of the answer's own Date is the moment the answer was generated, sent fresh
+        // with every answer (Apple's iCloud CDN stamps it 0-1 s before Date): no proof the bytes are the same, so it
+        // is not used as a validator.
+        last_modified: text(LAST_MODIFIED).filter(|l| {
+            let date = text(reqwest::header::DATE);
+            let near = |d: &str| {
+                use crate::http_dl::share_link::http_date;
+                d.trim() == l.trim() || matches!((http_date(d), http_date(l)), (Some(a), Some(b)) if (a - b).abs() <= 5)
+            };
+            !date.as_deref().is_some_and(near)
+        }),
         content_disposition: text(CONTENT_DISPOSITION),
         retry_after: text(RETRY_AFTER),
     }
@@ -2204,6 +2212,8 @@ mod header_tests {
         h.insert(reqwest::header::DATE, HeaderValue::from_static("Tue, 22 Dec 2026 08:00:00 GMT"));
         h.insert(LAST_MODIFIED, HeaderValue::from_static("Tue, 22 Dec 2026 08:00:00 GMT"));
         assert_eq!(read_headers(&h).last_modified, None);
+        h.insert(LAST_MODIFIED, HeaderValue::from_static("Tue, 22 Dec 2026 07:59:59 GMT"));
+        assert_eq!(read_headers(&h).last_modified, None, "a second before Date is still the answer's own time");
         h.insert(LAST_MODIFIED, HeaderValue::from_static("Mon, 01 Jan 2024 00:00:00 GMT"));
         assert_eq!(read_headers(&h).last_modified.as_deref(), Some("Mon, 01 Jan 2024 00:00:00 GMT"));
         h.remove(reqwest::header::DATE);
