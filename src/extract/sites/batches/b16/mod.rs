@@ -6,14 +6,22 @@
 #![allow(unused_imports)]
 use crate::extract::{Extracted, Http, Result};
 
+mod agora;
+mod antenna;
+mod ceskatelevize;
 mod firsttv;
 mod matchtv;
 mod n1;
 mod nova;
+mod ntvru;
 mod rtvslo;
 mod seznamzpravy;
 mod smotrim;
+mod telewebion;
+mod tv24ua;
+mod tvp;
 mod videa;
+mod yandexdisk;
 
 macro_rules! sites {
     ($($m:ident),* $(,)?) => {
@@ -32,4 +40,9 @@ macro_rules! sites {
     };
 }
 
-sites!(firsttv, matchtv, rtvslo, smotrim, nova, seznamzpravy, videa, n1);
+sites!(
+    firsttv, matchtv, rtvslo, smotrim, nova, seznamzpravy, videa, n1, tvp, tv24ua, agora, ceskatelevize, yandexdisk, antenna,
+    telewebion,
+    // Last: claims almost any ntv.ru page.
+    ntvru,
+);
