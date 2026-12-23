@@ -76,6 +76,12 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
     if formats.is_empty() {
         return Err(ExtractError::unavailable("ON24: this event has no recording (it may not have taken place yet)"));
     }
+    // ON24's media host answers clients its security system distrusts with a 418 "Access Restricted" page.
+    if let Err(e) = http.peek(&formats[0].url, &[("Referer", "https://event.on24.com/")]).await {
+        if e.message.contains("answered 418") {
+            return Err(ExtractError::blocked("ON24"));
+        }
+    }
     let ts = jnum(&d, &["session", "startdate"]).map(|t| (t / 1000.0) as i64);
     Ok(Extracted::Video(Media {
         title: jstr(&d, &["description"]).map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).unwrap_or_else(|| id.clone()),
