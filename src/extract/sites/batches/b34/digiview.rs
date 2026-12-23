@@ -31,7 +31,7 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
     let got = youtube::extract(http, &format!("https://www.youtube.com/watch?v={yt}")).await?;
     let Extracted::Video(mut m) = got else { return Ok(got) };
     m.id = id.clone();
-    m.webpage_url = url.to_string();
+    // webpage_url stays the YouTube watch page: dx refreshes expired YouTube stream links from it.
     if let Some(t) = jstr(&d, &["titre"]) {
         m.title = t;
     }

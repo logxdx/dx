@@ -4,7 +4,7 @@
 //! through the program item-list service; and a search (`/search?key=...`, `/search?programId=<n>`,
 //! `/rechercher?...`) from the server-rendered result pages.
 
-use super::common::{media, rx, search};
+use super::common::{media, rx};
 use crate::extract::util::{date_from_unix, html_unescape, jstr, parse_duration, unix_from_iso, url_join};
 use crate::extract::{Entry, ExtractError, Extracted, Format, Http, Playlist, Result};
 use serde_json::Value;

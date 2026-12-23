@@ -8,23 +8,36 @@
 
 use crate::extract::{Extracted, Http, Result};
 
+mod agalega;
+mod asobistage;
 mod btvplus;
 mod cammodels;
 mod common;
 mod cpac;
 mod digiview;
 mod erocast;
+mod faulio;
+mod funk;
+mod gamedevtv;
+mod magellantv;
+mod magentamusik;
 mod murrtube;
 mod myvideoge;
 mod newsy;
+mod niconicochannelplus;
 mod nonktube;
 mod owncloud;
 mod pandatv;
 mod piapro;
+mod pokergo;
 mod screenrec;
+mod streamcz;
 mod thehighwire;
+mod tv2dk;
+mod tv5unis;
 mod webcamerapl;
 mod xxxymovies;
+mod zaiko;
 
 macro_rules! sites {
     ($($site:ident),+ $(,)?) => {
@@ -40,6 +53,9 @@ macro_rules! sites {
 }
 
 sites!(
-    btvplus, screenrec, pandatv, webcamerapl, piapro, thehighwire, cpac, myvideoge, owncloud, newsy, cammodels, digiview,
-    xxxymovies, murrtube, nonktube, erocast,
+    zaiko, btvplus, screenrec, tv2dk, pandatv, webcamerapl, piapro, thehighwire, asobistage, cpac, myvideoge, owncloud, newsy,
+    funk, faulio, cammodels, magellantv, digiview, gamedevtv, niconicochannelplus, xxxymovies, murrtube, nonktube, agalega,
+    erocast, tv5unis, pokergo, streamcz,
+    // Last: claims any magentamusik.de/<slug> page, as yt-dlp does.
+    magentamusik,
 );

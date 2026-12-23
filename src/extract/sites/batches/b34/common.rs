@@ -70,18 +70,6 @@ pub fn element_by_class(html: &str, class: &str) -> Option<String> {
     inner_from(html, &c[1], c.get(0)?.end())
 }
 
-/// The whole first element (start tag included) whose class list has `class`.
-pub fn element_html_by_class(html: &str, class: &str) -> Option<String> {
-    let re = rx(&format!(
-        r#"(?is)<([a-zA-Z][\w-]*)\b[^>]*\sclass\s*=\s*["'](?:[^"']*\s)?{}(?:\s[^"']*)?["'][^>]*>"#,
-        regex::escape(class)
-    ));
-    let c = re.captures(html)?;
-    let m = c.get(0)?;
-    let inner = inner_from(html, &c[1], m.end())?;
-    Some(format!("{}{}</{}>", m.as_str(), inner, &c[1]))
-}
-
 /// The start tag of the first element whose `id` is `id`.
 pub fn start_tag_by_id(html: &str, id: &str) -> Option<String> {
     search(html, &[&format!(r#"(?is)(<[a-zA-Z][\w-]*\b[^>]*\sid\s*=\s*["']{}["'][^>]*>)"#, regex::escape(id))])
@@ -458,7 +446,6 @@ mod tests {
         assert_eq!(clean_html(&element_by_class(h, "main-title").unwrap()), "Hi x & you");
         assert_eq!(element_by_class(h, "text").as_deref(), Some("t"));
         assert!(element_by_class(h, "main").is_none());
-        assert_eq!(element_html_by_class(h, "text").as_deref(), Some(r#"<p class="text">t</p>"#));
         let a = attrs(r#"<div id="p" data-x='{"a":1}' data-y="a &amp; b">"#);
         assert_eq!(a["data-x"], r#"{"a":1}"#);
         assert_eq!(a["data-y"], "a & b");

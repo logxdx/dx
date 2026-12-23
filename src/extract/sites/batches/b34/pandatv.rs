@@ -27,6 +27,8 @@ fn api_error(code: &str, id: &str, message: Option<String>) -> ExtractError {
         "needUnlimitItem" => ExtractError::login("PandaTV: a ticket purchase is required for this stream"),
         "needPw" => ExtractError::login("PandaTV: this stream is password-protected"),
         "wrongPw" => ExtractError::login("PandaTV: wrong password"),
+        // The API's "automatic connection prevention" check: a reCAPTCHA, which dx doesn't solve.
+        "recaptcha" => ExtractError::blocked("pandalive.co.kr"),
         _ => ExtractError::parse(format!(
             "PandaTV: API returned error code {code}{}",
             message.map(|m| format!(" with error message: {m}")).unwrap_or_default()
@@ -87,6 +89,7 @@ mod tests {
         assert!(channel("https://www.pandalive.co.kr/").is_none());
         assert_eq!(api_error("castEnd", "x", None).code, "NOT_LIVE");
         assert_eq!(api_error("needAdult", "x", None).code, "LOGIN_REQUIRED");
+        assert_eq!(api_error("recaptcha", "x", None).code, "BLOCKED");
         assert_eq!(start_time("2026-12-23 12:04:11"), Some(1797995051));
         let v = json!({"PlayList": {"hls": [{"url": "https://ivs/x.m3u8"}]}, "media": {"title": "T", "userNick": "N", "likeCnt": 5}});
         let m = media_of("u", "https://www.pandalive.co.kr/play/u", &v).unwrap();

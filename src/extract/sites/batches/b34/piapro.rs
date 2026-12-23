@@ -16,7 +16,9 @@ pub fn matches(url: &str) -> bool {
 
 /// `5.8MB`, `512KB`, `1,234 B` as bytes.
 fn parse_filesize(s: &str) -> Option<u64> {
-    let c = rx(r"(?i)([\d.]+)\s*([KMGT]?)i?B").captures(&s.replace(',', ""))?;
+    let s = s.replace(',', "");
+    let re = rx(r"(?i)([\d.]+)\s*([KMGT]?)i?B");
+    let c = re.captures(&s)?;
     let n: f64 = c[1].parse().ok()?;
     let mul = match c[2].to_ascii_uppercase().as_str() {
         "K" => 1e3,
