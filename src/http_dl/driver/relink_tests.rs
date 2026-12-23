@@ -391,7 +391,7 @@ async fn start_over_on_a_download_resumed_meanwhile_changes_nothing() {
     let opts = DownloadOptions::default();
     let bind = NewLinkBind { clean: &url, final_url: url.as_str(), auth: None, opts: &opts, allow_lan: false, pinned: vec![] };
     let info = ProbeInfo { size: Some((LEN + 7) as u64), validator: Some("\"v2\"".into()), resumable: true, probe_was_206: true };
-    let reply = ProbeReply { info, ranges_ok: true, name: "other.bin".into(), final_url: url.to_string(), content_type: None, landed: url.to_string() };
+    let reply = ProbeReply { info, ranges_ok: true, name: "other.bin".into(), final_url: url.to_string(), content_type: None, landed: url.to_string(), warm: false };
     let e = d.start_over("dl_a", &bind, &reply).unwrap_err();
     assert_eq!(e.code, ErrorCode::InvalidState);
     let r = rec(&d);

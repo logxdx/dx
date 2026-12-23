@@ -733,6 +733,12 @@ impl Downloads {
 
         // Free lanes, Wi-Fi then mobile: clients that ended parts gave back, each with its own connection pool.
         let mut lanes: [Vec<Client>; 2] = Default::default();
+        // A probe that just left its HTTP/1.1 connection idle in the download's client: the first part goes out on that
+        // client, so on that connection, and starts without a handshake of its own (`Live::warm_probe`).
+        let warm = self.update(id, |_, l| l.warm_probe.take()).flatten();
+        if fresh && warm.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) {
+            lanes[0].push(client.clone());
+        }
         loop {
             let mut set: JoinSet<(usize, SegEnd)> = JoinSet::new();
             let mut running: HashMap<Id, Running> = HashMap::new();

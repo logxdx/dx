@@ -161,6 +161,9 @@ impl Downloads {
             .filter(|r| r.id != id && !r.name.is_empty())
             .map(|r| format!("{}\u{0}{}", r.folder, r.name))
             .collect();
+        if let Some(l) = inner.live.get_mut(id) {
+            l.warm_probe = reply.warm.then(std::time::Instant::now);
+        }
         if let Some(rec) = inner.records.get_mut(id) {
             rec.size = reply.info.size;
             rec.validator = reply.info.validator.clone();

@@ -245,6 +245,9 @@ struct Live {
     /// snapshot: anything in between has written or deleted the sidecar itself, and an older snapshot landing after
     /// it would undo that. Bumped through `Live::sidecar_changed` only. `specs/sidecar-flush` models this.
     side_epoch: u64,
+    /// When the probe left its HTTP/1.1 connection idle in the download's client (its one-byte answer read to the
+    /// end): the first part of a split taken soon after goes out on that client and so on that connection.
+    warm_probe: Option<std::time::Instant>,
 }
 
 impl Live {
@@ -1838,6 +1841,8 @@ struct ProbeReply {
     content_type: Option<String>,
     /// The whole address the probe's redirects ended on (memory only, never stored).
     landed: String,
+    /// The probe's HTTP/1.1 connection went back to the client's pool (see `Live::warm_probe`).
+    warm: bool,
 }
 
 enum Streamed {
@@ -1962,7 +1967,9 @@ impl Downloads {
 
 // ---- probe request ------------------------------------------------------------------------------------------------
 
-/// `GET` with `Range: bytes=0-0`. The body is never read: dropping the response closes the connection.
+/// `GET` with `Range: bytes=0-0`. A one-byte 206 over HTTP/1.x is read to its end, so its connection goes back to the
+/// client's pool for the first part (aria2c's first request is its first part); any other body is never read, and
+/// dropping the response closes the connection.
 async fn probe_request(
     client: &Client,
     url: &str,
@@ -1981,7 +1988,8 @@ async fn probe_request(
     let status = resp.status().as_u16();
     let headers = read_headers(resp.headers());
     let final_url = resp.url().to_string();
-    drop(resp);
+    let small = status == 206 && resp.content_length().is_some_and(|n| n <= 64) && resp.version() <= reqwest::Version::HTTP_11;
+    let warm = small && matches!(tokio::time::timeout(Duration::from_secs(2), resp.bytes()).await, Ok(Ok(_)));
     match classify_probe(status, &headers, &final_url) {
         ProbeVerdict::Ok(info) => {
             let name = with_type_extension(
@@ -1996,6 +2004,7 @@ async fn probe_request(
                 final_url: display_url(&final_url),
                 content_type: headers.content_type,
                 landed: final_url,
+                warm,
             })
         }
         ProbeVerdict::Auth => Err(ProbeFail::Auth(status)),
@@ -2275,6 +2284,8 @@ mod relink_tests;
 
 #[cfg(test)]
 mod spread_tests;
+#[cfg(test)]
+mod probe_reuse_tests;
 
 #[cfg(test)]
 mod sort_tests;
