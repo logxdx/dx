@@ -1309,17 +1309,25 @@ fn info(o: &Opts) -> Outcome {
         Kind::File => as_value(engine.probe_url(&input.link, "{}", timeout.min(60_000)).map(|m| serde_json::to_value(m).unwrap_or(Value::Null))),
         Kind::Stream => {
             let mut m = stream_media(&input.link);
-            site::expand_streams(&engine, &http, o, &mut m);
-            Outcome::ok(json!({"kind": "stream", "info": m}))
+            let drm = site::expand_streams(&engine, &http, o, &mut m);
+            let mut v = json!(m);
+            if drm {
+                // Every rendition is DRM-protected: the metadata is still shown, and why there is nothing to save.
+                v["drm"] = json!(true);
+            }
+            Outcome::ok(json!({"kind": "stream", "info": v}))
         }
         Kind::Ftp | Kind::Sftp | Kind::Metalink => Outcome::fail(1, "UNSUPPORTED", format!("{} is not supported yet", kind.as_str())),
         Kind::Site => {
             let rt = runtime();
             match rt.block_on(extract::extract(&http, &input.link)) {
                 Ok(Extracted::Video(mut m)) => {
-                    site::expand_streams(&engine, &http, o, &mut m);
+                    let drm = site::expand_streams(&engine, &http, o, &mut m);
                     let pick = site::choose(o, &m).ok();
                     let mut v = json!(m);
+                    if drm {
+                        v["drm"] = json!(true);
+                    }
                     if let Some(p) = &pick {
                         let ext = site::pick_ext(o, &m, p);
                         v["selected"] = site::info_for(&m, Some(p), &ext)["format_id"].clone();
