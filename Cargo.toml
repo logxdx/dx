@@ -3,7 +3,6 @@ name = "dx"
 version = "0.1.0"
 edition = "2021"
 description = "dx (download anything): torrents, magnets, file links and HLS/DASH streams from one command, built for scripts and AI agents"
-license = "GPL-3.0-only"
 repository = "https://github.com/logxdx/dx"
 publish = false
 
