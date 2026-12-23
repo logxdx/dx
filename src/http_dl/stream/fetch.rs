@@ -37,6 +37,18 @@ pub struct ReqCtx {
     pub auth: Option<(String, String)>,
     /// Host of the link the user gave. The cookie and sign-in details go to this host only.
     pub origin_host: String,
+    /// The site's other headers (`HeaderOptions::extra`), sent on every request.
+    pub extra: Vec<(String, String)>,
+}
+
+/// `extra` headers added to a request (names or values that aren't valid header text are skipped).
+pub fn add_extra(mut b: reqwest::RequestBuilder, extra: &[(String, String)]) -> reqwest::RequestBuilder {
+    for (k, v) in extra {
+        if let (Ok(n), Ok(v)) = (reqwest::header::HeaderName::from_bytes(k.as_bytes()), reqwest::header::HeaderValue::from_str(v)) {
+            b = b.header(n, v);
+        }
+    }
+    b
 }
 
 #[derive(Debug)]
@@ -128,6 +140,7 @@ impl ReqCtx {
         if let Some(o) = self.origin.as_deref().and_then(|v| reqwest::header::HeaderValue::from_str(v).ok()) {
             b = b.header(ORIGIN, o);
         }
+        b = add_extra(b, &self.extra);
         let host = host_lower(url);
         if let Some(c) = self.cookie_for(&host).and_then(|v| reqwest::header::HeaderValue::from_str(v).ok()) {
             b = b.header(COOKIE, c);
@@ -362,6 +375,7 @@ mod tests {
             host_cookies: Vec::new(),
             auth: Some(("u".into(), "p".into())),
             origin_host: "cdn.test".into(),
+            extra: vec![],
         };
         let same = ctx.request("https://cdn.test/a.ts", None).build().unwrap();
         assert!(same.headers().get(COOKIE).is_some());
@@ -371,6 +385,20 @@ mod tests {
         assert!(other.headers().get(reqwest::header::AUTHORIZATION).is_none());
         assert!(other.headers().get(USER_AGENT).is_some());
         assert_eq!(other.headers().get(RANGE).unwrap(), "bytes=10-29");
+    }
+
+    #[test]
+    fn extra_headers_go_on_every_request() {
+        let h: crate::http_dl::driver::HeaderOptions = serde_json::from_str(
+            r#"{"Referer":"https://p.test/","Extra":{"x-playback-session-id":"abc","Range":"bytes=9-","Host":"evil"}}"#,
+        )
+        .unwrap();
+        let mut ctx = ctx_with(&[]);
+        ctx.extra = h.extra_pairs();
+        assert_eq!(ctx.extra, vec![("x-playback-session-id".to_string(), "abc".to_string())]);
+        let r = ctx.request("https://seg.other.test/1.ts", Some((0, 10))).build().unwrap();
+        assert_eq!(r.headers()["x-playback-session-id"], "abc");
+        assert_eq!(r.headers()["range"], "bytes=0-9");
     }
 
     fn ctx_with(host_cookies: &[(&str, &str)]) -> ReqCtx {
@@ -383,6 +411,7 @@ mod tests {
             host_cookies: host_cookies.iter().map(|(h, c)| (h.to_string(), c.to_string())).collect(),
             auth: None,
             origin_host: "cdn.test".into(),
+            extra: vec![],
         }
     }
 

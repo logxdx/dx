@@ -23,6 +23,10 @@ pub struct HeaderOptions {
     /// Cookies the app read from the WebView jar, per host. Streams send each host its own.
     #[serde(rename = "Cookies", alias = "cookies")]
     pub cookies: Vec<HostCookie>,
+    /// Any other header the site's player sends (an extractor's `http_headers`, such as SonyLIV's
+    /// `x-playback-session-id`): sent on every request of the download, as yt-dlp does.
+    #[serde(rename = "Extra", alias = "extra")]
+    pub extra: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -33,6 +37,19 @@ pub struct HostCookie {
 }
 
 impl HeaderOptions {
+    /// The extra headers as `(name, value)` pairs, without the ones the engine sets itself.
+    pub fn extra_pairs(&self) -> Vec<(String, String)> {
+        const OWN: &[&str] = &[
+            "host", "range", "accept-encoding", "content-length", "connection", "transfer-encoding", "te", "upgrade",
+            "cookie", "referer", "user-agent", "origin", "if-range", "proxy-authorization", "authorization",
+        ];
+        self.extra
+            .iter()
+            .filter(|(k, v)| !k.is_empty() && !v.is_empty() && !OWN.contains(&k.to_ascii_lowercase().as_str()))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
     /// The per-host cookies as `(host, cookie)` pairs for a stream request context.
     pub fn host_cookies(&self) -> Vec<(String, String)> {
         self.cookies

@@ -213,6 +213,7 @@ impl Downloads {
             host_cookies: l.host_cookies.clone(),
             auth: l.auth.clone(),
             origin_host: host_of(&r.url),
+            extra: l.extra.clone(),
         })
         .ok_or(ProbeFail::Net)
     }
@@ -364,6 +365,7 @@ impl Downloads {
         let h = opts.headers.unwrap_or_default();
         let host_cookies = h.host_cookies();
         let host = host_of(clean.as_str());
+        let extra = h.extra_pairs();
         let ctx = ReqCtx {
             client,
             user_agent: h.user_agent,
@@ -373,6 +375,7 @@ impl Downloads {
             host_cookies,
             auth,
             origin_host: host.clone(),
+            extra,
         };
         Ok((ctx, clean.to_string(), host))
     }
@@ -387,6 +390,7 @@ impl Downloads {
         let h = opts.headers.unwrap_or_default();
         let host_cookies = h.host_cookies();
         let host = host_of(clean.as_str());
+        let extra = h.extra_pairs();
         let ctx = ReqCtx {
             client,
             user_agent: h.user_agent,
@@ -396,6 +400,7 @@ impl Downloads {
             host_cookies,
             auth,
             origin_host: host.clone(),
+            extra,
         };
         let q = serde_json::from_str::<serde_json::Value>(options_json)
             .ok()
@@ -523,6 +528,7 @@ impl Downloads {
             host_cookies: host_cookies.clone(),
             auth: auth.clone(),
             origin_host: host.clone(),
+            extra: h.extra_pairs(),
         };
         if let Some(p) = opts.parts.as_ref() {
             parse_http_url(&p.audio.url)?;
@@ -573,6 +579,7 @@ impl Downloads {
             }
             take_video(rec, &opts);
             live.auth = auth;
+            live.extra = h.extra_pairs();
             live.cookie = h.cookie;
             live.referer = h.referer;
             live.user_agent = h.user_agent;

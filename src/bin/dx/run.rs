@@ -163,17 +163,25 @@ pub enum Produced {
 }
 
 fn engine_headers(h: &BTreeMap<String, String>) -> Option<Value> {
-    // The engine sends these four; any other header is dropped (sites rarely need more for the files themselves).
+    // Four headers have their own engine fields (cookies go per host, Origin is held back on direct files); every
+    // other one goes in `Extra` and is sent on each request of the download, as yt-dlp sends a format's headers.
     let mut m = serde_json::Map::new();
+    let mut extra = serde_json::Map::new();
     for (k, v) in h {
         let key = match k.to_ascii_lowercase().as_str() {
             "cookie" => "Cookie",
             "referer" => "Referer",
             "user-agent" => "User-Agent",
             "origin" => "Origin",
-            _ => continue,
+            _ => {
+                extra.insert(k.clone(), Value::String(v.clone()));
+                continue;
+            }
         };
         m.insert(key.into(), Value::String(v.clone()));
+    }
+    if !extra.is_empty() {
+        m.insert("Extra".into(), Value::Object(extra));
     }
     (!m.is_empty()).then_some(Value::Object(m))
 }

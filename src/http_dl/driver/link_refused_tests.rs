@@ -13,6 +13,7 @@ fn hdrs() -> LinkHeaders {
         retry_origin: Some("https://page.test".into()),
         cookie: None,
         host_cookies: pairs(&[("page.test", "p=1"), ("cdn.test", "c=1")]),
+        extra: Vec::new(),
     }
 }
 

@@ -211,6 +211,8 @@ struct Live {
     /// Direct files: the `Origin` kept for the one retry after a refusal (never sent first).
     retry_origin: Option<String>,
     host_cookies: Vec<(String, String)>,
+    /// The site's other headers (`HeaderOptions::extra`), memory only like the cookie.
+    extra: Vec<(String, String)>,
     /// `options.parts` of a video-site download (the audio link is signed, so it is memory only).
     two_files: Option<PartsSpec>,
     task: Option<JoinHandle<()>>,
@@ -1195,6 +1197,7 @@ impl NewLinkBind<'_> {
         take_video(rec, self.opts);
         rec.keep_link = keeps_whole_link(rec, self.auth.is_some() || h.cookie.is_some() || !host_cookies.is_empty());
         live.auth = self.auth.clone();
+        live.extra = h.extra_pairs();
         live.cookie = h.cookie;
         live.referer = h.referer;
         live.user_agent = h.user_agent;
@@ -2005,6 +2008,8 @@ struct LinkHeaders {
     cookie: Option<String>,
     /// The in-app browser jar: one cookie per host, the longest domain match wins.
     host_cookies: Vec<(String, String)>,
+    /// The site's other headers, sent on every request.
+    extra: Vec<(String, String)>,
 }
 
 impl LinkHeaders {
@@ -2015,6 +2020,7 @@ impl LinkHeaders {
             retry_origin: h.retry_origin.clone().or_else(|| h.origin.clone()),
             cookie: h.cookie.clone(),
             host_cookies: h.host_cookies(),
+            extra: h.extra_pairs(),
         }
     }
 
@@ -2025,6 +2031,7 @@ impl LinkHeaders {
             retry_origin: l.retry_origin.clone().or_else(|| l.origin.clone()),
             cookie: l.cookie.clone(),
             host_cookies: l.host_cookies.clone(),
+            extra: l.extra.clone(),
         };
         match &l.direct {
             Some(d) => h.for_direct(d),
@@ -2064,6 +2071,7 @@ impl LinkHeaders {
         if let Some(r) = self.referer.as_deref().and_then(|v| HeaderValue::from_str(v).ok()) {
             b = b.header(REFERER, r);
         }
+        b = crate::http_dl::stream::fetch::add_extra(b, &self.extra);
         if let Some(c) = self.cookie_for_url(url).and_then(|v| HeaderValue::from_str(v).ok()) {
             b = b.header(COOKIE, c);
         }
@@ -2170,7 +2178,7 @@ mod mirror_pin_tests {
     use super::*;
 
     fn h() -> LinkHeaders {
-        LinkHeaders { user_agent: None, referer: None, retry_origin: None, cookie: None, host_cookies: Vec::new() }
+        LinkHeaders { user_agent: None, referer: None, retry_origin: None, cookie: None, host_cookies: Vec::new(), extra: Vec::new() }
     }
 
     #[test]

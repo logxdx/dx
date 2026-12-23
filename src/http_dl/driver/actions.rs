@@ -175,6 +175,7 @@ impl Downloads {
                 id.clone(),
                 Live {
                     auth,
+                    extra: h.extra_pairs(),
                     cookie: h.cookie,
                     referer: h.referer,
                     user_agent: h.user_agent,
