@@ -17,7 +17,7 @@ pub fn matches(url: &str) -> bool {
     display_id(url).is_some()
 }
 
-/// The `amtve-<x>-<stage>-<id>-<lang>`-like payload id of the page's embed: (stage mode, video id).
+/// The `amtve-<stage>-<id>-<lang>` payload id of the page's embed: (stage mode, video id).
 fn payload(html: &str) -> Option<(String, String)> {
     const PATS: &[&str] = &[
         r#"class="amtv-embed"[^>]+id="([0-9a-z-]+)""#,
@@ -88,9 +88,9 @@ mod tests {
         assert!(matches("https://www.audi-mediacenter.com/en/audimediatv/60-seconds-of-audi-sport-104-2015-wec-bahrain-rookie-test-1467"));
         assert!(matches("https://www.audi-mediacenter.com/en/audimediatv/video/60-seconds-of-audi-sport-104-2015-wec-bahrain-rookie-test-2991"));
         assert!(!matches("https://www.audi-mediacenter.com/en/press-releases"));
-        let html = r#"<div class="amtv-embed" id="amtve-a-v-1565-en"></div>"#;
+        let html = r#"<div class="amtv-embed" id="amtve-v-1565-en"></div>"#;
         assert_eq!(payload(html), Some(("v".into(), "1565".into())));
-        let html = r#"x = "<div id=\"amtve-a-s-77-de\" class=\"amtv-embed\">""#;
+        let html = r#"x = "<div id=\"amtve-s-77-de\" class=\"amtv-embed\">""#;
         assert_eq!(payload(html), Some(("s".into(), "77".into())));
     }
 

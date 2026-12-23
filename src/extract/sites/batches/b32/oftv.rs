@@ -32,8 +32,25 @@ fn js_parsed(html: &str, name: &str) -> Option<Value> {
     while i < b.len() && b[i] != b'\'' {
         i += if b[i] == b'\\' { 2 } else { 1 };
     }
-    let raw = html.get(start..i)?.replace("\\'", "'");
-    let s: String = serde_json::from_str(&format!("\"{raw}\"")).ok()?;
+    // The JavaScript string as a JSON string: `\'` unescaped, bare `"` escaped.
+    let mut lit = String::from("\"");
+    let mut chars = html.get(start..i)?.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some('\'') => lit.push('\''),
+                Some(n) => {
+                    lit.push('\\');
+                    lit.push(n);
+                }
+                None => {}
+            },
+            '"' => lit.push_str("\\\""),
+            _ => lit.push(c),
+        }
+    }
+    lit.push('"');
+    let s: String = serde_json::from_str(&lit).ok()?;
     serde_json::from_str(&s).ok()
 }
 
