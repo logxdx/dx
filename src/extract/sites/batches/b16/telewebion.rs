@@ -80,7 +80,7 @@ mod tests {
         assert_eq!(episode_id("http://www.telewebion.ir/episode/0x1b3139c/").as_deref(), Some("0x1b3139c"));
         assert_eq!(episode_id("https://telewebion.ir/episode/162175536").as_deref(), Some("162175536"));
         assert!(!matches("https://telewebion.ir/live/tv3"));
-        assert_eq!(hex_id("162175536").as_deref(), Some("0x9aa9a50"));
+        assert_eq!(hex_id("162175536").as_deref(), Some("0x9aa9a30"));
         assert_eq!(hex_id("0x1b3139c").as_deref(), Some("0x1b3139c"));
     }
 
@@ -89,8 +89,8 @@ mod tests {
         let d: Value = serde_json::from_str(r#"{"queryEpisode":[{"title":"قرعه‌کشی","program":{"ProgramID":"1","title":"P"},"image":"abc",
             "view_count":10,"duration":120,"created_at":"2023-10-21T10:00:00Z","channel":{"ChannelID":"c1","name":"شبکه 3","descriptor":"tv3"},
             "tags":[{"name":"a"}]}]}"#).unwrap();
-        let m = media_from(&d, "0x9aa9a50", "u").unwrap();
-        assert_eq!(m.formats[0].url, "https://cdna.telewebion.ir/tv3/episode/0x9aa9a50/playlist.m3u8");
+        let m = media_from(&d, "0x9aa9a30", "u").unwrap();
+        assert_eq!(m.formats[0].url, "https://cdna.telewebion.ir/tv3/episode/0x9aa9a30/playlist.m3u8");
         assert_eq!(m.upload_date.as_deref(), Some("20231021"));
         assert_eq!(m.thumbnail.as_deref(), Some("https://static.telewebion.ir/episodeImages/abc/default"));
         assert!(media_from(&serde_json::from_str(r#"{"queryEpisode":[]}"#).unwrap(), "x", "u").is_err());
