@@ -259,7 +259,16 @@ fn add(engine: &Arc<MaglevEngine>, o: &Opts, spec: &JobSpec) -> Result<(String, 
             match engine.add_download(url, &opts.to_string()) {
                 Ok(r) => Ok((r.id, false)),
                 Err(e) if e.code.as_str() == "DUPLICATE" && e.id.as_deref().is_some_and(|i| !i.is_empty()) => {
-                    Ok((e.id.unwrap_or_default(), true))
+                    let id = e.id.unwrap_or_default();
+                    // A download an earlier run left failed or waiting for a new link gets this run's link and
+                    // options (new headers, cookies) and a fresh try, as aria2c and yt-dlp start over; one still
+                    // running or paused is left as it is.
+                    let state = engine.list().ok().and_then(|l| find(&l, "downloads", &id)).and_then(|d| d["state"].as_str().map(String::from));
+                    if matches!(state.as_deref(), Some("error" | "needs_link")) {
+                        let _ = engine.refresh_download_url(&id, url, &opts.to_string());
+                        let _ = engine.retry_download(&id, false);
+                    }
+                    Ok((id, true))
                 }
                 Err(e) => Err(err(e)),
             }
