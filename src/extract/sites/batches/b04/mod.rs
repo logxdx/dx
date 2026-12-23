@@ -11,7 +11,7 @@ use crate::extract::{Extracted, Http, Result};
 mod espn;
 mod globo;
 mod nbc;
-mod theplatform;
+pub(crate) mod theplatform;
 mod uol;
 mod wsj;
 

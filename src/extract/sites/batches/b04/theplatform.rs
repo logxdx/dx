@@ -1,8 +1,9 @@
 //! The parts of ThePlatform (mpx, `link.theplatform.com`) that NBCUniversal's sites use: the SMIL answer of a release
-//! (its media links, or the exception that says why there are none) and the `format=preview` metadata.
+//! (its media links, or the exception that says why there are none) and the `format=preview` metadata. Batch 12's
+//! ThePlatform, A+E Networks and HGTV extractors build on it too (`batches/b12/theplatform.rs`).
 
 use crate::extract::util::{jnum, jstr};
-use crate::extract::{ExtractError, Format, Http, Result, Subtitle, Thumbnail};
+use crate::extract::{Chapter, ExtractError, Format, Http, Result, Subtitle, Thumbnail};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -15,6 +16,8 @@ pub struct SmilVideo {
     pub height: Option<u32>,
     /// Milliseconds.
     pub dur_ms: Option<f64>,
+    /// `system-bitrate`, kbit/s.
+    pub tbr: Option<f64>,
 }
 
 /// A SMIL answer: its videos, caption streams, or the exception ThePlatform gave instead.
@@ -39,6 +42,7 @@ pub fn parse_smil(xml: &str) -> Result<Smil> {
                     width: n.attribute("width").and_then(|w| w.parse().ok()),
                     height: n.attribute("height").and_then(|h| h.parse().ok()),
                     dur_ms: n.attribute("dur").and_then(|d| d.trim_end_matches("ms").parse().ok()),
+                    tbr: n.attribute("system-bitrate").and_then(|b| b.parse::<f64>().ok()).filter(|b| *b > 0.0).map(|b| b / 1000.0),
                 });
             }
             "textstream" => {
@@ -76,11 +80,15 @@ pub fn exception_error(site: &str, exc: &str, text: &str) -> ExtractError {
 /// The SMIL answer of `link.theplatform.com/s/<path>` with `query` (without `format`).
 pub async fn smil(http: &Http, path: &str, query: &str) -> Result<Smil> {
     let sep = if query.is_empty() { "" } else { "&" };
-    let url = format!("https://link.theplatform.com/s/{path}?{query}{sep}format=SMIL");
+    smil_at(http, &format!("https://link.theplatform.com/s/{path}?{query}{sep}format=SMIL")).await
+}
+
+/// The SMIL answer of a full release link (which already carries `format=SMIL`).
+pub async fn smil_at(http: &Http, url: &str) -> Result<Smil> {
     // An error answer (geo block, expired release) may come with a 4xx status and still explain itself in SMIL.
     let r = http
         .client()
-        .get(&url)
+        .get(url)
         .header("User-Agent", &http.user_agent)
         .send()
         .await
@@ -104,6 +112,7 @@ fn caption_ext(mime: &str) -> &'static str {
     match mime {
         "text/vtt" => "vtt",
         "text/srt" => "srt",
+        "text/scc" => "scc",
         m if m.contains("smptett") || m.contains("ttml") || m.contains("dfxp") => "ttml",
         _ => "ttml",
     }
@@ -119,6 +128,24 @@ pub struct Preview {
     pub tags: Vec<String>,
     pub subtitles: BTreeMap<String, Vec<Subtitle>>,
     pub thumbnails: Vec<Thumbnail>,
+    pub chapters: Vec<Chapter>,
+    pub age_limit: Option<u32>,
+}
+
+/// The age a TV or film rating (`TV-14`, `PG-13`, `R`) stands for (yt-dlp's `parse_age_limit`).
+pub fn age_from_rating(r: &str) -> Option<u32> {
+    let r = r.trim().to_ascii_uppercase();
+    Some(match r.as_str() {
+        "G" | "TV-Y" | "TV-G" | "TV-PG" => 0,
+        "TV-Y7" | "TV-Y7-FV" => 7,
+        "PG" => 10,
+        "PG-13" => 13,
+        "TV-14" => 14,
+        "R" => 16,
+        "TV-MA" => 17,
+        "NC" | "NC-17" => 18,
+        _ => return r.trim_end_matches('+').parse().ok().filter(|a: &u32| *a <= 21),
+    })
 }
 
 pub fn parse_preview(v: &Value) -> Preview {
@@ -131,7 +158,33 @@ pub fn parse_preview(v: &Value) -> Preview {
     let tags = jstr(v, &["keywords"])
         .map(|k| k.split([',', ';']).map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect())
         .unwrap_or_default();
+    let mut chapters: Vec<Chapter> = v["chapters"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| {
+            Some(Chapter {
+                start_time: jnum(c, &["startTime"])? / 1000.0,
+                end_time: jnum(c, &["endTime"]).map(|e| e / 1000.0).unwrap_or(0.0),
+                title: String::new(),
+            })
+        })
+        .collect();
+    // A last chapter without an end runs to the end of the video; a single chapter spanning nothing is noise.
+    let duration = jnum(v, &["duration"]).map(|d| d / 1000.0).filter(|d| *d > 0.0);
+    if let (Some(last), Some(d)) = (chapters.last_mut(), duration) {
+        if last.end_time <= last.start_time {
+            last.end_time = d;
+        }
+    }
+    chapters.retain(|c| c.end_time > c.start_time);
+    if chapters.len() == 1 {
+        chapters.clear();
+    }
+    let age_limit = v["ratings"].as_array().into_iter().flatten().find_map(|r| jstr(r, &["rating"]).and_then(|r| age_from_rating(&r)));
     Preview {
+        chapters,
+        age_limit,
         title: jstr(v, &["title"]),
         description: jstr(v, &["description"]).filter(|d| !d.is_empty()),
         duration: jnum(v, &["duration"]).map(|d| d / 1000.0).filter(|d| *d > 0.0),
@@ -160,6 +213,7 @@ pub fn smil_formats(s: &Smil) -> Vec<Format> {
             let mut f = Format::http(&format!("https-{}", v.height.map(|h| format!("{h}p")).unwrap_or(ext.clone())), &v.src, &ext);
             f.width = v.width;
             f.height = v.height;
+            f.tbr = v.tbr;
             out.push(f);
         }
     }
