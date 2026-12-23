@@ -80,7 +80,8 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
         upload_date: jstr(&v, &["post_date"]).and_then(|d| date_from_iso(&d)),
         uploader: jstr(&v, &["user", "username"]),
         age_limit: Some(18),
-        formats: vec![Format::http(&ext, &file_url, &ext).header("Referer", &page)],
+        // The CDN accepts no Referer or the partner tube's own one (`referer=none,.manysex.com` in its links).
+        formats: vec![Format::http(&ext, &file_url, &ext).header("Referer", &format!("https://{file_host}/"))],
         ..Default::default()
     }))
 }
