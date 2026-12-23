@@ -305,7 +305,8 @@ mod tests {
         let c = release_re().captures("http://player.theplatform.com/p/2E2eJC/nbcNewsOffsite?guid=x").unwrap();
         assert_eq!(&c["id"], "nbcNewsOffsite");
         let c = release_re().captures("https://player.theplatform.com/p/abc/xyz/swf/select/rel1").unwrap();
-        assert!(c.name("config").is_some());
+        // As in yt-dlp, the first branch takes `.../swf/select/` too, so the config branch rarely applies.
+        assert_eq!(&c["id"], "rel1");
         let c = feed_re().captures("http://feed.theplatform.com/f/7wvmTC/msnbc_video-p-test?form=json&pretty=true&byGuid=n_hb").unwrap();
         assert_eq!((&c["provider"], &c["feed"], &c["filter"], &c["id"]), ("7wvmTC", "msnbc_video-p-test", "byGuid=n_hb", "n_hb"));
     }

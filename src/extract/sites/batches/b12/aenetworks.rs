@@ -109,7 +109,7 @@ async fn graphql_id_from_page(http: &Http, url: &str) -> Option<String> {
 fn page_graphql_id(page: &str) -> Option<String> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let r = re(&RE, r#"<meta\b[^>]+\bcontent="[^"]*\btpid/(\d+)""#);
-    r.captures(page).map(|c| c[1].to_string()).or_else(|| meta(page, &["videoId"]))
+    r.captures(page).map(|c| c[1].to_string()).or_else(|| meta(page, &["videoid"]))
 }
 
 async fn gql(http: &Http, brand: &str, body: &Value) -> Result<Value> {
