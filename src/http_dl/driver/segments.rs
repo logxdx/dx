@@ -59,6 +59,8 @@ const MOBILE_BUSY_PAUSE: Duration = Duration::from_secs(30);
 const TAIL_SECS: f64 = 4.0;
 /// A mobile part must have run this long before its speed is trusted for the tail rule.
 const TAIL_MIN_AGE: Duration = Duration::from_secs(3);
+/// Disk writeback of the written parts is started again after this many more bytes are written.
+const WRITEBACK_STEP: u64 = 8 * 1024 * 1024;
 
 // ---- pure decisions ---------------------------------------------------------------------------------------------
 
@@ -221,6 +223,9 @@ pub(super) fn judge_part(status: u16, h: &Headers, start: u64, end: u64, total: 
 /// What the segment tasks and the coordinator share for one run.
 pub(super) struct PartsShared {
     segs: Mutex<Vec<Segment>>,
+    /// How far each part's connection has taken bytes off the wire (a file offset, at least its `pos`), by layout
+    /// index. Moved only under the `segs` lock, so work stealing can cut a part right past it (`steal`).
+    taken: Vec<AtomicU64>,
     active: AtomicU32,
     /// Bytes received in this run, all segments together (stall rule, speed limit).
     bytes: AtomicU64,
@@ -247,6 +252,7 @@ impl PartsShared {
             refresh_direct: false,
             mobile_active: AtomicU32::new(0),
             mobile_bytes,
+            taken: (0..segs.len().max(MAX_LAYOUT_PARTS)).map(|i| AtomicU64::new(segs.get(i).map_or(0, |s| s.pos))).collect(),
             segs: Mutex::new(segs),
             active: AtomicU32::new(0),
             bytes: AtomicU64::new(0),
@@ -262,6 +268,27 @@ impl PartsShared {
     /// The offsets as they are now.
     pub(super) fn snapshot(&self) -> Vec<Segment> {
         self.segs.lock().clone()
+    }
+
+    /// How far part `idx`'s connection has received. Read under the `segs` lock where a cut depends on it.
+    fn taken(&self, idx: usize) -> u64 {
+        self.taken.get(idx).map_or(0, |t| t.load(Ordering::Relaxed))
+    }
+
+    /// Call with the `segs` lock held.
+    fn set_taken(&self, idx: usize, at: u64) {
+        if let Some(t) = self.taken.get(idx) {
+            t.store(at, Ordering::Relaxed);
+        }
+    }
+
+    /// Part `idx`'s connection takes up to `len` more bytes after `received`: returns the part's end as it is now
+    /// (work stealing may have moved it down) and notes what the connection holds, in one step under the `segs` lock.
+    fn take(&self, idx: usize, received: u64, len: u64) -> u64 {
+        let g = self.segs.lock();
+        let end = g[idx].end;
+        self.set_taken(idx, received.saturating_add(len).min(end.saturating_add(1)).max(self.taken(idx)));
+        end
     }
 
     /// Segment tasks that are running.
@@ -391,43 +418,57 @@ fn put_back(shared: &PartsShared, waiting: &mut VecDeque<usize>, idx: usize, cut
     if cut && s.pos > s.start && s.end + 1 - s.pos >= MIN_PART_BYTES && g.len() < MAX_LAYOUT_PARTS {
         g[idx].end = s.pos - 1;
         g.push(Segment { start: s.pos, end: s.end, pos: s.pos });
+        shared.set_taken(g.len() - 1, s.pos);
         waiting.push_front(g.len() - 1);
     } else if !waiting.contains(&idx) {
         waiting.push_back(idx);
     }
 }
 
-/// A part keeps at least this much past its written position when its far end is given away, so the bytes its
-/// connection already holds in memory (under `WRITE_BUF_BYTES`) are always inside what it keeps.
-const STEAL_MARGIN: u64 = 1024 * 1024;
+/// A part keeps at least this much past what its connection has taken off the wire when its far end is given away:
+/// the bytes already on their way to it are not worth a request of their own.
+const STEAL_KEEP: u64 = 64 * 1024;
 /// The smallest far end worth a new request.
-const STEAL_MIN_PART: u64 = 512 * 1024;
+const STEAL_MIN_PART: u64 = 128 * 1024;
+/// A part is cut only when it needs longer than this at its own speed: below it a new request (a round trip, a
+/// connection that has to speed up again) gains little, and the end of the file would be cut into slivers.
+const STEAL_MIN_SECS: f64 = 0.3;
 
 /// Work stealing, as aria2c does it: a free connection with nothing left to start takes the far end of the running
 /// Wi-Fi part that would finish last. The running part's `end` moves down (its task stops there, see the body loop)
 /// and the rest becomes a new part, so the layout still tiles the file. The cut follows the two speeds when the
-/// part's own is known (a slow part keeps less), else halves what is left. Returns the new part's index.
-fn steal(shared: &PartsShared, running: &HashMap<Id, Running>, stopped: &HashSet<usize>, speed: &[f64]) -> Option<usize> {
+/// part's own is known (a slow part keeps less), else halves what is left. The cut goes right past what the part's
+/// connection has received (`PartsShared::take`), not past what it has written, so it goes on to the last fraction
+/// of a second of the file: a slow connection never holds the last mebibytes alone while the others idle. Returns
+/// the part that was cut and the new part's index (a new one, or that of a finished part, see `free_slot`).
+fn steal(shared: &PartsShared, running: &HashMap<Id, Running>, stopped: &HashSet<usize>, speed: &[f64]) -> Option<(usize, usize)> {
     let cands: Vec<usize> = running.values().filter(|r| !r.mobile && !stopped.contains(&r.idx)).map(|r| r.idx).collect();
-    steal_from(&mut shared.segs.lock(), &cands, speed)
+    let busy: Vec<usize> = running.values().map(|r| r.idx).collect();
+    let mut g = shared.segs.lock();
+    // Read under the lock the parts move them under, so no connection takes a byte past the cut.
+    let taken: Vec<u64> = (0..g.len()).map(|i| shared.taken(i)).collect();
+    let (cut, new) = steal_from(&mut g, &taken, &cands, &busy, speed)?;
+    shared.set_taken(new, g[new].start);
+    Some((cut, new))
 }
 
-/// The decision of `steal` on a layout: `cands` are the running Wi-Fi parts, `speed` each part's bytes per second.
-fn steal_from(g: &mut Vec<Segment>, cands: &[usize], speed: &[f64]) -> Option<usize> {
-    if g.len() >= MAX_LAYOUT_PARTS {
-        return None;
-    }
+/// The decision of `steal` on a layout: `cands` are the running Wi-Fi parts, `busy` every part a task has, `taken`
+/// how far each part's connection has received, `speed` each part's bytes per second.
+fn steal_from(g: &mut Vec<Segment>, taken: &[u64], cands: &[usize], busy: &[usize], speed: &[f64]) -> Option<(usize, usize)> {
     let measured: Vec<f64> = cands.iter().filter_map(|i| speed.get(*i).copied()).filter(|s| *s > 0.0).collect();
     let avg = if measured.is_empty() { 0.0 } else { measured.iter().sum::<f64>() / measured.len() as f64 };
+    // A cut goes past every byte the part's connection holds.
+    let from = |i: usize, s: &Segment| s.pos.max(taken.get(i).copied().unwrap_or(0));
     let (idx, left) = cands
         .iter()
         .filter_map(|&i| {
             let s = g.get(i)?;
-            let left = (s.end + 1).saturating_sub(s.pos);
+            let left = (s.end + 1).saturating_sub(from(i, s));
             // Only a part whose answer is flowing in this run: one not yet answered may still get a page or a
             // refusal, and its saved layout must stay as it was; a fresh part isn't cut before its speed is known.
-            let flowing = speed.get(i).is_some_and(|s| *s > 0.0);
-            (flowing && left >= STEAL_MARGIN + STEAL_MIN_PART).then_some((i, left))
+            let own = speed.get(i).copied().unwrap_or(0.0);
+            let worth = own > 0.0 && left as f64 / own >= STEAL_MIN_SECS;
+            (worth && left >= STEAL_KEEP + STEAL_MIN_PART).then_some((i, left))
         })
         // Most time left at its own speed.
         .max_by(|a, b| {
@@ -436,12 +477,34 @@ fn steal_from(g: &mut Vec<Segment>, cands: &[usize], speed: &[f64]) -> Option<us
         })?;
     let own = speed.get(idx).copied().unwrap_or(0.0);
     let keep_share = if own > 0.0 && avg > 0.0 { own / (own + avg) } else { 0.5 };
-    let keep = ((left as f64 * keep_share) as u64).clamp(STEAL_MARGIN, left - STEAL_MIN_PART);
+    let keep = ((left as f64 * keep_share) as u64).clamp(STEAL_KEEP, left - STEAL_MIN_PART);
     let s = g[idx].clone();
-    let cut = s.pos + keep;
+    let cut = from(idx, &s) + keep;
+    let slot = free_slot(g, busy)?;
     g[idx].end = cut - 1;
-    g.push(Segment { start: cut, end: s.end, pos: cut });
-    Some(g.len() - 1)
+    let new = Segment { start: cut, end: s.end, pos: cut };
+    if slot == g.len() {
+        g.push(new);
+    } else {
+        g[slot] = new;
+    }
+    Some((idx, slot))
+}
+
+/// Where a new part goes: a new index while the layout is under `MAX_LAYOUT_PARTS`, else the index of a finished part
+/// that is merged into the finished part just before it in the file. Only parts no task has (`busy`), so no task ever
+/// sees its part's range change; the layout still tiles the file and holds the same bytes.
+fn free_slot(g: &mut [Segment], busy: &[usize]) -> Option<usize> {
+    if g.len() < MAX_LAYOUT_PARTS {
+        return Some(g.len());
+    }
+    let idle_done = |i: usize| g[i].pos > g[i].end && !busy.contains(&i);
+    let (a, b) = (0..g.len())
+        .filter(|&b| idle_done(b))
+        .find_map(|b| (0..g.len()).find(|&a| a != b && idle_done(a) && g[a].end + 1 == g[b].start).map(|a| (a, b)))?;
+    g[a].end = g[b].end;
+    g[a].pos = g[b].pos;
+    Some(b)
 }
 
 pub(super) enum Parts {
@@ -664,6 +727,9 @@ impl Downloads {
         let mut part_pos: Vec<u64> = Vec::new();
         let mut part_speed: Vec<f64> = Vec::new();
         let mut last_speed = Instant::now();
+        // What was written when disk writeback was last started, and whether that start still runs.
+        let mut writeback_at = 0u64;
+        let writeback_busy = Arc::new(AtomicBool::new(false));
 
         // Free lanes, Wi-Fi then mobile: clients that ended parts gave back, each with its own connection pool.
         let mut lanes: [Vec<Client>; 2] = Default::default();
@@ -677,6 +743,9 @@ impl Downloads {
             let mut stopped: HashSet<usize> = HashSet::new();
             // Of those, the ones to cut at their written position (the tail rule).
             let mut cutting: HashSet<usize> = HashSet::new();
+            // Parts whose far end a free connection took: each stops short of what it asked for and drops its answer,
+            // and with it the connection, so its lane is the last one picked again.
+            let mut shortened: HashSet<usize> = HashSet::new();
             // Set when every running Wi-Fi segment was refused: no Wi-Fi segment starts before the server's Retry-After.
             let mut resume_at: Option<Instant> = None;
             let outcome = loop {
@@ -694,7 +763,17 @@ impl Downloads {
                     if waiting.is_empty() && !refused_once && mobile.is_none() {
                         for _ in wifi_n..max_live {
                             match steal(&shared, &running, &stopped, &part_speed) {
-                                Some(new_idx) => waiting.push_back(new_idx),
+                                Some((cut, new_idx)) => {
+                                    shortened.insert(cut);
+                                    // Its speed is measured from the next tick on, from where it starts.
+                                    if part_pos.len() == new_idx {
+                                        part_pos.push(shared.taken(new_idx));
+                                        part_speed.push(0.0);
+                                    } else if let (Some(p), Some(v)) = (part_pos.get_mut(new_idx), part_speed.get_mut(new_idx)) {
+                                        (*p, *v) = (shared.taken(new_idx), 0.0);
+                                    }
+                                    waiting.push_back(new_idx);
+                                }
                                 None => break,
                             }
                         }
@@ -749,8 +828,14 @@ impl Downloads {
                         } else {
                             wifi_n -= 1;
                         }
-                        lanes[usize::from(info.mobile)].push(info.lane.clone());
                         let idx = info.idx;
+                        // Free lanes are taken from the top: one whose idle connection is still open goes first.
+                        let free = &mut lanes[usize::from(info.mobile)];
+                        if shortened.remove(&idx) {
+                            free.insert(0, info.lane.clone());
+                        } else {
+                            free.push(info.lane.clone());
+                        }
                         let was_stopped = stopped.remove(&idx);
                         let cut_it = cutting.remove(&idx);
                         let end = match res {
@@ -874,19 +959,34 @@ impl Downloads {
                             last_flush = Instant::now();
                             self.flush_parts(id, &shared, &mut side, &side_path);
                         }
-                        // Each part's own speed, from how far its written position moved (work stealing, tail rule).
+                        // Each part's own speed, from how far its connection received (work stealing, tail rule): the
+                        // written position moves in blocks of `WRITE_BUF_BYTES`, which a slow part takes seconds to fill.
                         let layout = shared.snapshot();
                         let secs = last_speed.elapsed().as_secs_f64().max(0.001);
                         last_speed = Instant::now();
                         for (i, s) in layout.iter().enumerate() {
+                            let at = s.pos.max(shared.taken(i));
                             if i >= part_pos.len() {
-                                part_pos.push(s.pos);
+                                part_pos.push(at);
                                 part_speed.push(0.0);
                                 continue;
                             }
-                            let moved = s.pos.saturating_sub(part_pos[i]) as f64 / secs;
-                            part_speed[i] = part_speed[i] * 0.6 + moved * 0.4;
-                            part_pos[i] = s.pos;
+                            let moved = at.saturating_sub(part_pos[i]) as f64 / secs;
+                            // A part's first reading is taken whole: a new part near the end may be done in a second,
+                            // and a blend starting from zero would keep it from ever counting as flowing.
+                            part_speed[i] = if part_speed[i] > 0.0 { part_speed[i] * 0.6 + moved * 0.4 } else { moved };
+                            part_pos[i] = at;
+                        }
+                        // The written bytes go to disk while the parts run (`start_writeback`), off this task.
+                        if held >= writeback_at + WRITEBACK_STEP && !writeback_busy.swap(true, Ordering::AcqRel) {
+                            writeback_at = held;
+                            let ranges: Vec<(u64, u64)> =
+                                layout.iter().map(|s| (s.start, s.pos.min(s.end + 1))).collect();
+                            let (sh, busy) = (shared.clone(), writeback_busy.clone());
+                            tokio::task::spawn_blocking(move || {
+                                start_writeback(&sh.file, &ranges);
+                                busy.store(false, Ordering::Release);
+                            });
                         }
                         if mobile.is_some() {
                             // Boost switched off while mobile parts run: they stop, and their parts go back to Wi-Fi.
@@ -1243,7 +1343,7 @@ impl Downloads {
                 };
                 // The coordinator may have given the far end of this range to a free connection (work stealing): stop
                 // at the part's end as it is now, dropping the rest of this answer.
-                let live_end = shared.segs.lock()[idx].end;
+                let live_end = shared.take(idx, wb.received(), chunk.len() as u64);
                 let mut chunk = chunk;
                 let mut cut_short = false;
                 if live_end < end {
@@ -1368,8 +1468,7 @@ mod tests {
             Segment { start: 40 * M, end: 60 * M - 1, pos: 44 * M },
         ];
         let speed = [0.0, 10.0 * M as f64, 2.0 * M as f64];
-        let new = steal_from(&mut g, &[1, 2], &speed).expect("a cut");
-        assert_eq!(new, 3);
+        assert_eq!(steal_from(&mut g, &[], &[1, 2], &[1, 2], &speed), Some((2, 3)));
         // The slow part keeps its share of the time: 2/(2+6) of 16 MiB (6 MiB/s is the running parts' average).
         assert_eq!(g[2].end + 1 - g[2].pos, 4 * M);
         assert_eq!((g[3].start, g[3].end, g[3].pos), (48 * M, 60 * M - 1, 48 * M));
@@ -1379,13 +1478,63 @@ mod tests {
     #[test]
     fn no_cut_of_a_part_not_yet_flowing_or_too_small() {
         const M: u64 = 1024 * 1024;
-        let mut g = vec![Segment { start: 0, end: 20 * M - 1, pos: 0 }, Segment { start: 20 * M, end: 21 * M, pos: 20 * M }];
+        let mut g = vec![
+            Segment { start: 0, end: 20 * M - 1, pos: 0 },
+            Segment { start: 20 * M, end: 20 * M + 150 * 1024, pos: 20 * M },
+        ];
         // Part 0 has no speed yet (not answered in this run); part 1 has too little left to share.
-        assert_eq!(steal_from(&mut g, &[0, 1], &[0.0, M as f64]), None);
+        assert_eq!(steal_from(&mut g, &[], &[0, 1], &[0, 1], &[0.0, 1024.0]), None);
         assert_eq!(g.len(), 2);
-        // Flowing: part 0 is cut in two (no other speed to compare with), keeping at least the in-flight margin.
-        assert_eq!(steal_from(&mut g, &[0], &[M as f64]), Some(2));
+        // Flowing: part 0 is cut in two (no other speed to compare with).
+        assert_eq!(steal_from(&mut g, &[], &[0], &[0], &[M as f64]), Some((0, 2)));
         assert_eq!(g[0].end + 1, 10 * M);
+    }
+
+    #[test]
+    fn the_cut_goes_past_what_the_connection_received_and_reaches_the_last_slow_bytes() {
+        const K: u64 = 1024;
+        const M: u64 = 1024 * K;
+        // Part 0 wrote up to 4 MiB but its connection holds bytes up to 5 MiB; 1 MiB is left at 400 KiB/s (2.5 s).
+        // Part 1 has the same left at 8 MiB/s: an eighth of a second, not worth a request.
+        let mut g = vec![
+            Segment { start: 0, end: 6 * M - 1, pos: 4 * M },
+            Segment { start: 6 * M, end: 12 * M - 1, pos: 11 * M },
+        ];
+        let taken = [5 * M, 11 * M];
+        let speed = [400.0 * K as f64, 8.0 * M as f64];
+        assert_eq!(steal_from(&mut g.clone(), &taken, &[1], &[0, 1], &speed), None);
+        assert_eq!(steal_from(&mut g, &taken, &[0, 1], &[0, 1], &speed), Some((0, 2)));
+        // Part 0 keeps its share of the time past what it received (400 KiB/s of an average of 4.2 MiB/s), never
+        // less than a few in-flight bytes, and nothing below 5 MiB is given away.
+        let kept = g[0].end + 1 - 5 * M;
+        assert!(kept >= STEAL_KEEP && kept < 128 * K, "{kept}");
+        assert_eq!((g[2].start, g[2].end), (g[0].end + 1, 6 * M - 1));
+        assert!(valid_layout(&g, 12 * M), "still tiles the file");
+        // A part with less than a few hundred KiB left at its own speed is not cut.
+        let mut g = vec![Segment { start: 0, end: 150 * K - 1, pos: 0 }];
+        assert_eq!(steal_from(&mut g, &[0], &[0], &[0], &[K as f64]), None);
+    }
+
+    #[test]
+    fn a_full_layout_makes_room_by_merging_two_finished_neighbours() {
+        const M: u64 = 1024 * 1024;
+        let n = MAX_LAYOUT_PARTS as u64;
+        // Parts 1 and 2 are done; part 0 is the slow one still running; every other part is done too but has a task.
+        let mut g: Vec<Segment> = (0..n).map(|i| Segment { start: i * M, end: (i + 1) * M - 1, pos: (i + 1) * M }).collect();
+        g[0].pos = 0;
+        let others: Vec<usize> = (3..g.len()).collect();
+        let busy: Vec<usize> = [0].into_iter().chain(others.iter().copied()).collect();
+        let speed = [64.0 * 1024.0];
+        // Nothing idle to merge: no cut.
+        let all: Vec<usize> = (0..g.len()).collect();
+        assert_eq!(steal_from(&mut g.clone(), &[], &[0], &all, &speed), None);
+        // Part 2 goes into part 1, and its index takes the far end of part 0.
+        assert_eq!(steal_from(&mut g, &[], &[0], &busy, &speed), Some((0, 2)));
+        assert_eq!(g.len(), MAX_LAYOUT_PARTS);
+        assert_eq!((g[1].start, g[1].end, g[1].pos), (M, 3 * M - 1, 3 * M));
+        assert_eq!((g[2].start, g[2].end, g[2].pos), (M / 2, M - 1, M / 2));
+        assert_eq!(g[0].end + 1, M / 2);
+        assert!(valid_layout(&g, n * M), "still tiles the file");
     }
 
     fn facts<'a>(v: Option<&'a str>) -> SplitFacts<'a> {
@@ -1639,6 +1788,9 @@ mod tests {
         RefuseMobile,
         /// Parts come at full speed, except through the Boost relay: 64 KiB per 200 ms.
         SlowMobile,
+        /// The first part asked for up to the last byte comes at 64 KiB per 200 ms (one slow connection holding the
+        /// end of the file); every other body at full speed.
+        SlowLast,
     }
 
     #[derive(Default)]
@@ -1658,6 +1810,9 @@ mod tests {
         admitted: AtomicUsize,
         /// 429s sent.
         refused: AtomicUsize,
+        /// Under `SlowLast`: whether the slow connection was handed out, and the body bytes it sent.
+        slow_given: AtomicBool,
+        slow_sent: AtomicU64,
     }
 
     struct Admitted(Arc<Stats>);
@@ -1792,6 +1947,7 @@ mod tests {
         });
         let (start, mut at, end) = (from as usize, from as usize, to as usize + 1);
         let slow = matches!(mode, Mode::Slow | Mode::Limit(_) | Mode::RefuseFirst(_) | Mode::RefuseMobile);
+        let slow_last = mode == Mode::SlowLast && part && to == total - 1 && !st.slow_given.swap(true, Ordering::SeqCst);
         let mut gapped = false;
         while at < end {
             let next = (at + 64 * 1024).min(end);
@@ -1801,6 +1957,10 @@ mod tests {
                 _sent = None;
             }
             sock.write_all(&data[at..next]).await?;
+            if slow_last {
+                st.slow_sent.fetch_add((next - at) as u64, Ordering::SeqCst);
+                pause(&mut sock, Duration::from_millis(200)).await?;
+            }
             at = next;
             if slow || (mode == Mode::Gap && !gapped) {
                 pause(&mut sock, Duration::from_millis(50)).await?;
@@ -1898,6 +2058,23 @@ mod tests {
         assert_eq!(closed_ranges(&stats), want);
         assert!(!part_path(&dir, "big.bin").exists());
         assert!(!sidecar_path(&dir, "big.bin").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn free_connections_take_the_last_bytes_of_a_slow_connection() {
+        let dir = tmpdir("slowlast");
+        let data = Arc::new(sample(BIG));
+        let (port, stats) = serve(data.clone(), Mode::SlowLast).await;
+        let d = manager(&dir);
+        d.add(&format!("http://127.0.0.1:{port}/big.bin"), r#"{"segments":4}"#).unwrap();
+        wait_for(&d, "finished").await;
+        assert_eq!(std::fs::read(dir.join("big.bin")).unwrap(), *data);
+        // The last part (2.25 MiB) starts on a 320 KiB/s connection while the others are done at once. The free
+        // connections keep taking the far end of what it has not received yet, down to well under a second of its
+        // speed, instead of leaving it the last mebibyte or more.
+        let slow = stats.slow_sent.load(Ordering::SeqCst);
+        assert!(slow > 0 && slow < 768 * 1024, "the slow connection sent {slow} bytes: {:?}", closed_ranges(&stats));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1587,6 +1587,27 @@ fn write_all_at(f: &File, buf: &[u8], off: u64) -> io::Result<()> {
     f.write_all_at(buf, off)
 }
 
+/// Asks the kernel to start writing these byte ranges (start, end exclusive) of `f` to disk, and returns without
+/// waiting for it. A file's sync at the end then waits only for what came in last: without it the kernel holds most of
+/// a download of a few hundred MB in memory, and the final sync writes all of it while the download looks finished.
+/// Only whole pages, so no page a writer is still filling goes under writeback. Linux only; elsewhere it does nothing.
+pub(super) fn start_writeback(f: &File, ranges: &[(u64, u64)]) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        const PAGE: u64 = 4096;
+        for &(start, end) in ranges {
+            let (a, b) = (start.div_ceil(PAGE) * PAGE, end / PAGE * PAGE);
+            if b > a {
+                // SAFETY: a plain syscall on a descriptor `f` keeps open; no memory is passed.
+                unsafe { libc::sync_file_range(f.as_raw_fd(), a as _, (b - a) as _, libc::SYNC_FILE_RANGE_WRITE) };
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (f, ranges);
+}
+
 #[cfg(windows)]
 fn write_all_at(f: &File, mut buf: &[u8], mut off: u64) -> io::Result<()> {
     use std::os::windows::fs::FileExt;
