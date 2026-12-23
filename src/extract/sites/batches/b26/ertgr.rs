@@ -64,7 +64,9 @@ async fn codename_formats(http: &Http, codename: &str) -> Result<Vec<Format>> {
     let mut protected = false;
     for mf in d["MediaFiles"].as_array().into_iter().flatten().filter(|m| jstr(m, &["RoleCodename"]).as_deref() == Some("main")) {
         for f in mf["Formats"].as_array().into_iter().flatten() {
-            let Some(u) = jstr(f, &["Url"]).filter(|u| u.starts_with("http")) else { continue };
+            // Some titles also list an internal file path (`https://www.ertflix.gr/_MP4\2022\...`) that serves the
+            // site's web page, not the file.
+            let Some(u) = jstr(f, &["Url"]).filter(|u| u.starts_with("http") && !u.contains('\\')) else { continue };
             if jnum(f, &["Protection"]).is_some_and(|p| p != 0.0) {
                 protected = true;
                 continue;
