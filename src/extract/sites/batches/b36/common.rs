@@ -65,7 +65,7 @@ pub fn html5_sources(page_url: &str, html: &str) -> Vec<(String, Option<String>,
     static MEDIA: OnceLock<Regex> = OnceLock::new();
     static SOURCE: OnceLock<Regex> = OnceLock::new();
     let mut out: Vec<(String, Option<String>, Option<String>)> = Vec::new();
-    let mut push = |tag: &str, out: &mut Vec<(String, Option<String>, Option<String>)>| {
+    let push = |tag: &str, out: &mut Vec<(String, Option<String>, Option<String>)>| {
         let Some(src) = attr(tag, "src").filter(|s| !s.is_empty() && !s.starts_with("blob:")) else { return };
         let u = url_join(page_url, &src);
         if !out.iter().any(|o| o.0 == u) {

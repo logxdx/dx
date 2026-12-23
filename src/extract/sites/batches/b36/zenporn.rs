@@ -46,7 +46,7 @@ fn decode_video_url(encoded: &str) -> Option<String> {
 }
 
 pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
-    let display_id = video_id(url).ok_or_else(|| ExtractError::unsupported(url))?;
+    video_id(url).ok_or_else(|| ExtractError::unsupported(url))?;
     let (page, html) = http.get_text(url, &[]).await?;
     let embed = regex::Regex::new(r"https://([\w.-]+\.\w{3})/embed/(\d+)/")
         .ok()
