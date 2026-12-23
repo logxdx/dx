@@ -41,11 +41,9 @@ pub fn expand_streams(engine: &Arc<MaglevEngine>, http: &Http, o: &Opts, media: 
             out.push(f);
             continue;
         }
-        let headers = headers_for(http, o, media, &f);
-        let mut h = serde_json::Map::new();
-        for (k, v) in &headers {
-            h.insert(k.clone(), json!(v));
-        }
+        // The same header mapping the download gets (`Extra` for a site's own headers), so a CDN that wants one
+        // doesn't refuse the probe and leave the manifest unexpanded.
+        let h = crate::run::engine_headers(&headers_for(http, o, media, &f)).unwrap_or_else(|| json!({}));
         let pq = f.playlist_query.as_deref().or(f.segment_query.as_deref());
         let probe = engine.probe_stream(&f.url, &json!({ "headers": h, "playlist_query": pq }).to_string(), 30_000);
         let probe = match probe {
