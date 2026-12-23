@@ -97,6 +97,16 @@ pub async fn post_form_status(http: &Http, url: &str, form: &[(&str, &str)], hea
     Ok((s, t))
 }
 
+/// POST `body` as JSON whatever the answer's status: (status, JSON answer or `Null`).
+pub async fn post_status_json(http: &Http, url: &str, body: &Value, headers: &[(&str, &str)]) -> Result<(u16, Value)> {
+    let mut rb = http.client().post(url).body(body.to_string());
+    if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
+        rb = rb.header("Content-Type", "application/json");
+    }
+    let (s, _, t) = send_text(http, url, rb, headers).await?;
+    Ok((s, serde_json::from_str(&t).unwrap_or(Value::Null)))
+}
+
 /// The JavaScript object or array literal that starts at the first `{`/`[` at or after `from` (only blanks, `=`,
 /// `:` or `(` before it), read as JSON.
 pub fn js_object_at(text: &str, from: usize) -> Option<Value> {

@@ -1,4 +1,5 @@
-//! Premiership Rugby (`premiershiprugby.com/watch/<slug>`): the article API names the hero video's HLS stream.
+//! Premiership Rugby (`premiershiprugby.com/watch/<slug>`): the article API names the hero video: an HLS stream on
+//! StreamAMG (older videos; that host no longer resolves) or a YouTube video (newer ones).
 
 use super::common::re;
 use crate::extract::util::{jnum, jstr};
@@ -23,6 +24,12 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
     })?;
     let a = &d["data"]["article"];
     let hero = &a["heroMedia"];
+    // Newer videos are YouTube videos (the hero names the YouTube id), handed to dx's YouTube extractor.
+    if hero["content"]["sourceSystem"] == "YOUTUBE" {
+        if let Some(yt) = jstr(hero, &["content", "sourceSystemId"]) {
+            return Ok(Extracted::Url { url: format!("https://www.youtube.com/watch?v={yt}") });
+        }
+    }
     let link = jstr(hero, &["content", "videoLink"]).ok_or_else(|| ExtractError::unavailable("Premiership Rugby: this article has no video"))?;
     let thumb = jstr(hero, &["content", "videoThumbnail"]);
     Ok(Extracted::Video(Media {
