@@ -1,5 +1,6 @@
 //! AcFun videos (`acfun.cn/v/ac<id>`, `ac<id>_<part>` for one part of a multi-part upload, `m.acfun.cn/v/?ac=<id>`):
-//! the page's `window.videoInfo` holds the HLS playlist of each quality (`ksPlayJson`).
+//! the page's `window.videoInfo` holds the HLS playlist of each quality (`ksPlayJson`). Bangumi episodes
+//! (`acfun.cn/bangumi/aa<id>[_<n>_<n>][?ac=<n>]`) carry the same play JSON in `window.bangumiData`.
 
 use crate::extract::util::{date_from_unix, host, jnum, jstr, json_after, path_parts, query_param};
 use crate::extract::{ExtractError, Extracted, Format, Http, Media, Result};
@@ -24,8 +25,64 @@ fn video_id(url: &str) -> Option<String> {
     ok.then_some(id)
 }
 
+/// A bangumi episode's id (`aa6002917_36188_1745457`), with `__<n>` for the `?ac=<n>` extra video of the page.
+fn bangumi_id(url: &str) -> Option<String> {
+    if host(url) != "acfun.cn" {
+        return None;
+    }
+    let p = path_parts(url);
+    let id = match p.as_slice() {
+        [b, aa] if b == "bangumi" => aa.clone(),
+        _ => return None,
+    };
+    let digits = id.strip_prefix("aa")?;
+    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit() || c == '_') {
+        return None;
+    }
+    Some(match query_param(url, "ac").filter(|a| !a.is_empty()) {
+        Some(ac) => format!("{id}__{ac}"),
+        None => id,
+    })
+}
+
 pub fn matches(url: &str) -> bool {
-    video_id(url).is_some()
+    video_id(url).is_some() || bangumi_id(url).is_some()
+}
+
+/// A bangumi (anime/series) episode page: `window.bangumiData` holds the episode's play JSON (or, for `?ac=<n>`,
+/// the page's extra video in `hlVideoInfo`), and `window.bangumiList` the episode list for the episode number.
+async fn extract_bangumi(http: &Http, url: &str, id: &str) -> Result<Extracted> {
+    let (_, html) = http.get_text(url, &[("Referer", REFERER)]).await.map_err(|e| match e.code {
+        "NOT_FOUND" => ExtractError::unavailable("AcFun: this bangumi episode was removed or does not exist"),
+        _ => e,
+    })?;
+    let data = json_after(&html, "window.bangumiData =")
+        .or_else(|| json_after(&html, "window.bangumiData="))
+        .ok_or_else(|| ExtractError::unavailable("AcFun: this bangumi page has no video data"))?;
+    let extra = id.contains("__");
+    let current = if extra { &data["hlVideoInfo"] } else { &data["currentVideoInfo"] };
+    let formats = formats_of(current);
+    if formats.is_empty() {
+        if data["bangumiPaymentType"]["value"].as_i64().is_some_and(|v| v != 0) {
+            return Err(ExtractError::login("AcFun: this bangumi episode is paid content"));
+        }
+        return Err(ExtractError::unavailable("AcFun: this bangumi episode has no playable stream"));
+    }
+    let title = if extra { jstr(current, &["title"]) } else { jstr(&data, &["showTitle"]) }.unwrap_or_else(|| id.to_string());
+    let ts = jnum(current, &["uploadTime"]).or_else(|| jnum(current, &["createTimeMillis"])).map(|t| (t / 1000.0) as i64);
+    Ok(Extracted::Video(Media {
+        id: id.to_string(),
+        title: title.trim().to_string(),
+        extractor: "AcFunBangumi".into(),
+        webpage_url: url.to_string(),
+        thumbnail: if extra { None } else { jstr(&data, &["image"]) },
+        timestamp: ts,
+        upload_date: ts.map(date_from_unix),
+        duration: jnum(current, &["durationMillis"]).map(|d| d / 1000.0),
+        formats,
+        http_headers: [("Referer".to_string(), REFERER.to_string())].into_iter().collect(),
+        ..Default::default()
+    }))
 }
 
 /// The HLS playlist of each quality in `ksPlayJson`.
@@ -57,6 +114,9 @@ fn formats_of(current: &Value) -> Vec<Format> {
 }
 
 pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
+    if let Some(id) = bangumi_id(url) {
+        return extract_bangumi(http, url, &id).await;
+    }
     let id = video_id(url).ok_or_else(|| ExtractError::unsupported(url))?;
     let page = format!("https://www.acfun.cn/v/ac{id}");
     let (_, html) = http.get_text(&page, &[("Referer", REFERER)]).await?;
@@ -112,7 +172,17 @@ mod tests {
         assert_eq!(video_id("https://www.acfun.cn/v/ac35468952_2"), Some("35468952_2".into()));
         assert!(matches("https://m.acfun.cn/v/?ac=35457073"));
         assert_eq!(video_id("https://www.acfun.cn/v/list1/index.htm"), None);
-        assert!(!matches("https://www.acfun.cn/bangumi/aa6002917"));
+        assert_eq!(video_id("https://www.acfun.cn/bangumi/aa6002917"), None);
+    }
+
+    #[test]
+    fn bangumi_ids() {
+        assert_eq!(bangumi_id("https://www.acfun.cn/bangumi/aa6002917_36188_1745457?ac=2"), Some("aa6002917_36188_1745457__2".into()));
+        assert_eq!(bangumi_id("https://www.acfun.cn/bangumi/aa5023171_36188_1750645"), Some("aa5023171_36188_1750645".into()));
+        assert_eq!(bangumi_id("https://www.acfun.cn/bangumi/aa6147910"), Some("aa6147910".into()));
+        assert!(matches("https://www.acfun.cn/bangumi/aa6002917"));
+        assert_eq!(bangumi_id("https://www.acfun.cn/bangumilist"), None);
+        assert_eq!(bangumi_id("https://www.acfun.cn/v/ac35457073"), None);
     }
 
     #[test]
