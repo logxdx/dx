@@ -95,9 +95,21 @@ pub fn attributes(tag: &str) -> std::collections::HashMap<String, String> {
 
 /// Sends a request built by `rb` (dx's User-Agent and the `--cookies` that apply added) and reads the answer whatever
 /// its status: (status, body as JSON or `Null`). A Cloudflare challenge answers BLOCKED.
-async fn send_json(http: &Http, url: &str, mut rb: reqwest::RequestBuilder, headers: &[(&str, &str)]) -> Result<(u16, Value)> {
-    rb = rb.header("User-Agent", &http.user_agent).header("Accept-Language", "en-US,en;q=0.9");
-    if let Some(c) = http.cookie_header(url) {
+async fn send_json(http: &Http, url: &str, rb: reqwest::RequestBuilder, headers: &[(&str, &str)]) -> Result<(u16, Value)> {
+    let (status, _, text) = send_text(http, url, rb, headers).await?;
+    Ok((status, serde_json::from_str(&text).unwrap_or(Value::Null)))
+}
+
+/// Like [`send_json`], the body as text: (status, final URL, body). `headers` replace dx's own of the same name.
+async fn send_text(http: &Http, url: &str, mut rb: reqwest::RequestBuilder, headers: &[(&str, &str)]) -> Result<(u16, String, String)> {
+    let has = |name: &str| headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name));
+    if !has("user-agent") {
+        rb = rb.header("User-Agent", &http.user_agent);
+    }
+    if !has("accept-language") {
+        rb = rb.header("Accept-Language", "en-US,en;q=0.9");
+    }
+    if let Some(c) = http.cookie_header(url).filter(|_| !has("cookie")) {
         rb = rb.header("Cookie", c);
     }
     for (k, v) in headers {
@@ -108,8 +120,14 @@ async fn send_json(http: &Http, url: &str, mut rb: reqwest::RequestBuilder, head
         return Err(ExtractError::blocked(&crate::extract::util::host(url)));
     }
     let status = r.status().as_u16();
+    let final_url = r.url().to_string();
     let text = r.text().await.map_err(|e| ExtractError::new("NETWORK", e.to_string()))?;
-    Ok((status, serde_json::from_str(&text).unwrap_or(Value::Null)))
+    Ok((status, final_url, text))
+}
+
+/// GET a page whatever its status: (status, final URL, body).
+pub async fn get_text_status(http: &Http, url: &str, headers: &[(&str, &str)]) -> Result<(u16, String, String)> {
+    send_text(http, url, http.client().get(url), headers).await
 }
 
 /// GET whatever the answer's status and body: (status, JSON answer or `Null`), for APIs that answer a refusal with

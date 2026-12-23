@@ -2,17 +2,20 @@
 //! Exchange pages they now redirect to, `exchange.prx.org/pieces/<id>` and `exchange.prx.org/series/<id>`).
 //!
 //! yt-dlp reads PRX's CMS API (`cms.prx.org/api/v1`), which dx tries first; it now refuses anonymous callers, so a
-//! story is then read from its Exchange page (the player's audio versions: a version with one file is the story, a
-//! version split into parts is a playlist of its parts, `#dx-item=<n>`), and a series from its Exchange page (its
-//! latest pieces). Accounts exist only in the CMS API and answer LOGIN_REQUIRED when it refuses.
+//! story then follows its beta.prx.org link to where it lives now: a podcast episode on PRX's player (handed to dx's
+//! feed reader as that feed's episode), or its Exchange page (the player's audio versions: a version with one file is
+//! the story, a version split into parts is a playlist of its parts, `#dx-item=<n>`). A series is read from its
+//! Exchange page (its latest pieces). Accounts exist only in the CMS API and answer LOGIN_REQUIRED when it refuses.
+//! PRX's firewall answers browser User-Agents from non-browser clients with an empty 202, so dx names itself there.
 
-use super::common::{attributes, clean_html, get_json_lenient, item_link, re, split_item};
-use crate::extract::util::{date_from_unix, html_unescape, jnum, jpath, jstr, unix_from_iso};
+use super::common::{attributes, clean_html, get_json_lenient, get_text_status, item_link, re, split_item};
+use crate::extract::util::{date_from_unix, html_unescape, jnum, jpath, jstr, query_param, unix_from_iso};
 use crate::extract::{Entry, ExtractError, Extracted, Format, Http, Media, Playlist, Result};
 use serde_json::Value;
 use std::sync::OnceLock;
 
 const API: &str = "https://cms.prx.org/api/v1/";
+const UA: &str = concat!("dx/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Debug, PartialEq, Clone, Copy)]
 enum Kind {
@@ -162,7 +165,8 @@ fn exchange_story(html: &str, id: &str, url: &str) -> Result<Extracted> {
     let formats = files
         .iter()
         .map(|(u, t, _)| {
-            let mut f = Format::http("mp3", u, "mp3").audio_only("mp3");
+            // The `/pub/` link redirects to the file; Exchange's firewall wants the same honest User-Agent.
+            let mut f = Format::http("mp3", u, "mp3").audio_only("mp3").header("User-Agent", UA);
             f.format_note = t.clone();
             f
         })
@@ -228,7 +232,7 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
         Kind::Series => format!("series/{id}"),
         Kind::Account => format!("accounts/{id}"),
     };
-    let (status, v) = get_json_lenient(http, &format!("{API}{path}"), &[]).await?;
+    let (status, v) = get_json_lenient(http, &format!("{API}{path}"), &[("User-Agent", UA)]).await?;
     if status == 200 && v.get("id").is_some() {
         return match kind {
             Kind::Story => api_story(&v, &id, url),
@@ -260,15 +264,30 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
     // The CMS API refused (it wants a signed-in client, or its firewall answered an empty 202): the public Exchange
     // pages.
     let ex = match kind {
-        Kind::Story => format!("https://exchange.prx.org/pieces/{id}"),
-        Kind::Series => format!("https://exchange.prx.org/series/{id}"),
+        Kind::Story => format!("https://exchange.prx.org/pieces/{id}?m=false"),
+        Kind::Series => format!("https://exchange.prx.org/series/{id}?m=false"),
         Kind::Account if status == 202 => return Err(ExtractError::blocked("cms.prx.org")),
         Kind::Account => return Err(ExtractError::login("PRX: account listings come only from PRX's CMS API, which now requires a signed-in client")),
     };
-    let (_, html) = http.get_text(&ex, &[]).await.map_err(|e| match e.code {
-        "NOT_FOUND" => ExtractError::unavailable("PRX: no such story or series (or it isn't public on PRX Exchange)"),
-        _ => e,
-    })?;
+    // Exchange's firewall answers browser User-Agents from non-browser clients with an empty 202; dx names itself.
+    // A story's beta.prx.org link redirects to where it lives now: its Exchange piece, or a podcast episode on PRX's
+    // player (`play.prx.org/listen?ge=<guid>&uf=<feed>`), which dx's feed reader resolves.
+    let start = if kind == Kind::Story { format!("https://beta.prx.org/stories/{id}") } else { ex };
+    let (status, final_url, html) = get_text_status(http, &start, &[("User-Agent", UA)]).await?;
+    if let (Some(guid), Some(feed_url)) = (query_param(&final_url, "ge"), query_param(&final_url, "uf")) {
+        if crate::extract::util::host(&final_url) == "play.prx.org" && feed_url.starts_with("http") {
+            return Ok(Extracted::Url { url: crate::extract::sites::feed::episode_url(&feed_url, &guid) });
+        }
+    }
+    if status == 202 && html.trim().is_empty() {
+        return Err(ExtractError::blocked("exchange.prx.org"));
+    }
+    if status == 404 {
+        return Err(ExtractError::unavailable("PRX: no such story or series (or it isn't public on PRX Exchange)"));
+    }
+    if status >= 400 {
+        return Err(ExtractError::new("HTTP_STATUS", format!("PRX Exchange answered {status}")));
+    }
     match kind {
         Kind::Story => exchange_story(&html, &id, url),
         _ => Ok(Extracted::Playlist(exchange_series(&html, &id, url))),

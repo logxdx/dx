@@ -11,6 +11,7 @@ const API: &str = "https://api.mave.digital/v1/website";
 /// The site's own CDN; yt-dlp's storage host (`store.cloud.mts.ru/mave/`) holds the same paths but isn't reachable
 /// from everywhere, so it is the second choice.
 const STORAGE: &str = "https://cdn.mave.digital/";
+#[cfg(test)]
 const STORAGE_MTS: &str = "https://store.cloud.mts.ru/mave/";
 
 /// (channel, episode code).
@@ -40,14 +41,16 @@ fn storage_on(base: &str, path: &str) -> String {
     }
 }
 
+/// The episode's MP3 on the site's CDN (the MTS storage copy is left out: `-f worst` would pick it, and it isn't
+/// reachable from everywhere).
 fn audio_formats(audio: &str) -> Vec<Format> {
-    let main = Format::http("mp3", &storage(audio), "mp3").audio_only("mp3");
-    if audio.starts_with("http") {
-        return vec![main];
-    }
-    let mut mts = Format::http("mp3-mts", &storage_on(STORAGE_MTS, audio), "mp3").audio_only("mp3");
-    mts.preference = Some(-1);
-    vec![main, mts]
+    vec![Format::http("mp3", &storage(audio), "mp3").audio_only("mp3")]
+}
+
+/// yt-dlp's link for the same file.
+#[cfg(test)]
+fn mts_url(audio: &str) -> String {
+    storage_on(STORAGE_MTS, audio)
 }
 
 fn episode(ep: &Value, channel: &str, chan: &Value) -> Result<Media> {
@@ -143,7 +146,8 @@ mod tests {
         let chan = serde_json::json!({"title": "Очень личное", "author": "Самарский университет"});
         let m = episode(&ep, "ochenlichnoe", &chan).unwrap();
         assert_eq!(m.formats[0].url, "https://cdn.mave.digital/storage/podcasts/2e/episodes/4035.mp3");
-        assert_eq!(m.formats[1].url, "https://store.cloud.mts.ru/mave/storage/podcasts/2e/episodes/4035.mp3");
+        assert_eq!(m.formats.len(), 1);
+        assert_eq!(mts_url("storage/podcasts/2e/episodes/4035.mp3"), "https://store.cloud.mts.ru/mave/storage/podcasts/2e/episodes/4035.mp3");
         assert_eq!((m.like_count, m.age_limit, m.view_count), (Some(4), Some(18), Some(1083)));
         assert_eq!(m.webpage_url, "https://ochenlichnoe.mave.digital/ep-25");
         assert_eq!(m.channel.as_deref(), Some("Очень личное"));
