@@ -522,7 +522,12 @@ pub fn write_extras(rt: &tokio::runtime::Runtime, http: &Http, o: &Opts, media: 
                 std::thread::sleep(std::time::Duration::from_secs_f64(s));
             }
         }
+        // A `data:` link carries its content (an extractor's decrypted subtitles): written as is, nothing requested.
+        let inline = dx_core::extract::util::data_url(&url);
         let r: Result<(), String> = rt.block_on(async {
+            if let Some(b) = &inline {
+                return std::fs::write(&path, b).map_err(|e| e.to_string());
+            }
             let mut req = http.client().get(&url);
             for (k, v) in &headers {
                 req = req.header(k.as_str(), v.as_str());
@@ -871,6 +876,9 @@ fn embed_subs(rt: &tokio::runtime::Runtime, http: &Http, o: &Opts, media: &Media
             // often refuse.
             let saved = folder.join(format!("{stem}.{lang}.{}", sub.ext));
             let fetch = || {
+                if let Some(b) = dx_core::extract::util::data_url(&sub.url) {
+                    return Some(b);
+                }
                 rt.block_on(async {
                     let mut req = http.client().get(&sub.url).header("User-Agent", http.user_agent.as_str());
                     for (k, v) in &media.http_headers {

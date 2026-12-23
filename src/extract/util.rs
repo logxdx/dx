@@ -534,6 +534,47 @@ pub fn abs_url(u: &str) -> String {
     }
 }
 
+/// The bytes of a `data:[<type>][;base64],<data>` link (RFC 2397); None for any other link. An extractor uses one
+/// for content it builds itself (ADN's decrypted subtitles), which is read here instead of being requested.
+pub fn data_url(url: &str) -> Option<Vec<u8>> {
+    let rest = url.strip_prefix("data:")?;
+    let (meta, data) = rest.split_once(',')?;
+    if meta.split(';').any(|p| p.eq_ignore_ascii_case("base64")) {
+        base64_decode(data)
+    } else {
+        Some(percent_decode_bytes(data))
+    }
+}
+
+fn percent_decode_bytes(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Some(v) = std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    out
+}
+
+#[cfg(test)]
+mod data_url_tests {
+    #[test]
+    fn data_links_decode() {
+        assert_eq!(super::data_url("data:text/vtt;base64,V0VCVlRU").as_deref(), Some(&b"WEBVTT"[..]));
+        assert_eq!(super::data_url("data:text/plain,a%20b%2Cc").as_deref(), Some(&b"a b,c"[..]));
+        assert_eq!(super::data_url("data:,").as_deref(), Some(&b""[..]));
+        assert!(super::data_url("https://x/a.vtt").is_none());
+    }
+}
+
 /// Standard or URL-safe base64, padding optional; None on a character outside the alphabet.
 pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(s.len() * 3 / 4);
