@@ -175,7 +175,8 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
             let mut video_id = id.clone();
             if ent["type"].as_str() == Some("activity") {
                 if ent["custom_type"].as_str() == Some("video") {
-                    video_id = jstr(&ent, &["entity_guid"]).ok_or_else(|| ExtractError::parse("Minds: video post without a video id"))?;
+                    // Newer posts carry the video's guid in `custom_data` (their `entity_guid` is the post itself).
+                    video_id = jstr(&ent, &["custom_data", "guid"]).or_else(|| jstr(&ent, &["entity_guid"])).ok_or_else(|| ExtractError::parse("Minds: video post without a video id"))?;
                     ent = entity(http, &video_id).await.unwrap_or(ent);
                 } else if let Some(u) = jstr(&ent, &["perma_url"]).filter(|u| u.starts_with("http")) {
                     return Ok(Extracted::Url { url: u });

@@ -83,6 +83,25 @@ fn media(id: &str, player: &Value, rss: &Value) -> Media {
     }
 }
 
+/// The episodes of a show's RSS feed, newest first as the feed lists them.
+fn feed_entries(rss: &str) -> Vec<Entry> {
+    let item = regex::Regex::new(r"(?s)<item>(.*?)</item>").expect("item pattern");
+    let title = regex::Regex::new(r"(?s)<title>\s*(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?\s*</title>").expect("title pattern");
+    let enc = regex::Regex::new(r#"<enclosure[^>]+url="https://rss\.art19\.com/episodes/([0-9a-f-]{32,36})\.mp3"#).expect("enclosure pattern");
+    item.captures_iter(rss)
+        .filter_map(|c| {
+            let body = &c[1];
+            let id = enc.captures(body)?[1].to_string();
+            Some(Entry {
+                url: format!("https://rss.art19.com/episodes/{id}.mp3"),
+                title: title.captures(body).map(|t| crate::extract::util::html_unescape(t[1].trim())),
+                id: Some(id),
+                ..Default::default()
+            })
+        })
+        .collect()
+}
+
 pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
     match kind(url).ok_or_else(|| ExtractError::unsupported(url))? {
         Kind::Episode(id) => {
@@ -102,7 +121,7 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
                 _ => e,
             })?;
             let s = &d["series"];
-            let entries = s["episode_ids"]
+            let mut entries: Vec<Entry> = s["episode_ids"]
                 .as_array()
                 .into_iter()
                 .flatten()
@@ -110,6 +129,12 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
                 .map(|id| Entry { url: format!("https://rss.art19.com/episodes/{id}.mp3"), id: Some(id.into()), ..Default::default() })
                 .collect();
             let slug = jstr(s, &["slug"]).unwrap_or_else(|| show.clone());
+            if entries.is_empty() {
+                // The API stopped listing episodes for some shows; the show's RSS feed still does.
+                if let Ok((_, rss)) = http.get_text(&format!("https://rss.art19.com/{slug}"), &[]).await {
+                    entries = feed_entries(&rss);
+                }
+            }
             Ok(Extracted::Playlist(Playlist {
                 id: jstr(s, &["id"]).unwrap_or_else(|| show.clone()),
                 title: jstr(s, &["title"]).unwrap_or_else(|| slug.clone()),
@@ -141,6 +166,16 @@ mod tests {
         assert_eq!(kind("https://art19.com/shows/enthuellt/embed"), show("enthuellt"));
         assert_eq!(kind("https://art19.com/"), None);
         assert_eq!(kind("https://art19.com/shows/x/episodes/notauuid"), None);
+    }
+
+    #[test]
+    fn feed() {
+        let rss = r#"<rss><channel><title>Show</title><item><title><![CDATA[Ep &amp; 1]]></title>
+            <enclosure url="https://rss.art19.com/episodes/c3f97fdd-0e36-495d-bc1b-407658d8f22a.mp3?rss_browser=x" type="audio/mpeg"/></item></channel></rss>"#;
+        let e = feed_entries(rss);
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].id.as_deref(), Some("c3f97fdd-0e36-495d-bc1b-407658d8f22a"));
+        assert_eq!(e[0].title.as_deref(), Some("Ep & 1"));
     }
 
     #[test]

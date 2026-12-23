@@ -1,7 +1,7 @@
 //! GETTR: a post's video (`gettr.com/post/<id>`), its shared link or quoted post (handed on), and live streams and
 //! their recordings (`gettr.com/streaming/<id>`).
 
-use crate::extract::util::{date_from_unix, host, jnum, jstr, ju64, meta, path_parts, url_join};
+use crate::extract::util::{date_from_unix, host, jnum, jstr, ju64, meta, path_parts, title_from_text, url_join};
 use crate::extract::{ExtractError, Extracted, Format, Http, Media, Result, Thumbnail};
 use serde_json::{json, Value};
 
@@ -48,7 +48,9 @@ fn post_media(api: &Value, id: &str, page_desc: Option<String>) -> Option<Media>
     let user = &api["aux"]["uinf"][uid.as_str()];
     let text = jstr(d, &["txt"]).or(page_desc);
     let uploader = jstr(user, &["nickname"]);
-    let title = match (&uploader, &text) {
+    // The post's first line (the whole text stays in the description).
+    let head = text.as_deref().and_then(|t| title_from_text(t, 100));
+    let title = match (&uploader, &head) {
         (Some(u), Some(t)) => format!("{u} - {t}"),
         (None, Some(t)) => t.clone(),
         (Some(u), None) => format!("{u} - {id}"),
@@ -165,7 +167,7 @@ mod tests {
 
     #[test]
     fn parse() {
-        let api = json!({"data": {"_id": "pcf6uv838f", "uid": "epochtv", "txt": "Hello", "cdate": 1632782451058u64, "vid_dur": "58.5585",
+        let api = json!({"data": {"_id": "pcf6uv838f", "uid": "epochtv", "txt": "Hello\n\nmore","cdate": 1632782451058u64, "vid_dur": "58.5585",
             "vid": "group21/a/out.m3u8", "ovid": "group21/a/b.mp4", "vid_wid": "854", "vid_hgt": "480"},
             "aux": {"uinf": {"epochtv": {"nickname": "EpochTV", "username": "epochtv"}}}});
         let m = post_media(&api, "pcf6uv838f", None).unwrap();

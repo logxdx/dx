@@ -137,6 +137,6 @@ mod tests {
         let m = media(&e, &pod, "https://p").unwrap();
         assert_eq!(m.upload_date.as_deref(), Some("20211110"));
         assert_eq!(m.formats[0].url, "https://traffic.megaphone.fm/IMP.mp3?u=1");
-        assert_eq!(m.webpage_url, "https://www.podchaser.com/podcasts/the-adam-friedland-show-podca-36924/episodes/ep-285-freeze-me-off-104365585");
+        assert_eq!(m.webpage_url, "https://www.podchaser.com/podcasts/the-adam-friedland-show-podcas-36924/episodes/ep-285-freeze-me-off-104365585");
     }
 }

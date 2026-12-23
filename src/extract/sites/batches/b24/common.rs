@@ -15,7 +15,7 @@ pub fn clean_podcast_url(url: &str) -> String {
     static RE: OnceLock<Regex> = OnceLock::new();
     let r = re(
         &RE,
-        r"(?:(?:chtbl\.com/track|media\.blubrry\.com|play\.podtrac\.com|chrt\.fm/track|mgln\.ai/e)(?:/[^/.]+)?|(?:dts|www)\.podtrac\.com/(?:pts/)?redirect\.[0-9a-z]{3,4}|flex\.acast\.com|pd(?:cn\.co|st\.fm)/e|[0-9]\.gum\.fm|pscrb\.fm/rss/p)/",
+        r"(?:(?:chtbl\.com/track|media\.blubrry\.com|play\.podtrac\.com|chrt\.fm/track|mgln\.ai/e)(?:/[^/.]+)?|(?:dts|www)\.podtrac\.com/(?:pts/)?redirect\.[0-9a-z]{3,4}|flex\.acast\.com|pd(?:cn\.co|st\.fm)/e|[0-9]\.gum\.fm|pscrb\.fm/rss/p|tracking\.swap\.fm/track/[^/]+|clrtpod\.com/m)/",
     );
     let u = r.replace_all(url, "").into_owned();
     // `https://https://x` (a prefix whose target kept its own scheme) -> `https://x`.
@@ -127,6 +127,11 @@ mod tests {
             "https://traffic.megaphone.fm/HSW.mp3"
         );
         assert_eq!(clean_podcast_url("https://sphinx.acast.com/s/e/media.mp3"), "https://sphinx.acast.com/s/e/media.mp3");
+        assert_eq!(
+            clean_podcast_url("https://pscrb.fm/rss/p/clrtpod.com/m/mgln.ai/e/p1819/traffic.megaphone.fm/IMP.mp3?u=1"),
+            "https://traffic.megaphone.fm/IMP.mp3?u=1"
+        );
+        assert_eq!(clean_podcast_url("https://tracking.swap.fm/track/WyZnd/nbc.simplecastaudio.com/a/default.mp3"), "https://nbc.simplecastaudio.com/a/default.mp3");
         let f = podcast_format("", "https://pdst.fm/e/a.b/c.m4a?x=1");
         assert_eq!((f.url.as_str(), f.ext.as_str(), f.acodec.as_deref()), ("https://a.b/c.m4a?x=1", "m4a", Some("aac")));
     }
