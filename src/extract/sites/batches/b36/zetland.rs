@@ -34,7 +34,7 @@ fn str_field(text: &str, key: &str) -> Option<String> {
 }
 
 /// The story object (or the parts of it found in a server-component payload).
-fn story(html: &str) -> Value {
+fn story(html: &str, id: Option<&str>) -> Value {
     if let Some(s) = next_data(html).and_then(|d| d.pointer("/props/pageProps/initialState/consume/story/story").cloned()) {
         return s;
     }
@@ -45,6 +45,13 @@ fn story(html: &str) -> Value {
     for k in ["published_at", "revised_at"] {
         if let Some(v) = str_field(&t, k) {
             s[k] = Value::String(v);
+        }
+    }
+    // The story's own title follows its canonical link: `"url":"https://www.zetland.dk/historie/<id>","title":"..."`.
+    if let Some(id) = id {
+        let r = regex::Regex::new(&format!(r#""url":"https://www\.zetland\.dk/\w+/{}","title":("(?:[^"\\]|\\.)*")"#, regex::escape(id)));
+        if let Some(t) = r.ok().and_then(|r| r.captures(&t).and_then(|c| serde_json::from_str::<String>(&c[1]).ok())) {
+            s["title"] = Value::String(t);
         }
     }
     s
@@ -58,9 +65,11 @@ fn formats(story: &Value) -> Vec<Format> {
         .filter_map(|u| u.as_str().filter(|u| u.starts_with("http")))
         .map(|u| {
             let ext = url_ext(u).unwrap_or_else(|| "mp3".into());
-            let mut f = Format::http(&ext, u, &ext).audio_only(audio_codec(&ext).unwrap_or(&ext));
+            let mut f = Format::http(&ext, u, &ext);
+            f.vcodec = Some("none".into());
+            // Apple's CAF container (Opus inside, for Safari); prefer the MP3 and Opus files.
+            f.acodec = Some(if ext == "caf" { "opus" } else { audio_codec(&ext).unwrap_or(&ext) }.into());
             f.abr = super::common::search(u, &[r"\.(\d{2,3})k\.\w+$"]).and_then(|b| b.parse().ok());
-            // Apple's CAF container is for Safari; prefer the MP3 and Opus files.
             if ext == "caf" {
                 f.preference = Some(-5);
             }
@@ -72,7 +81,7 @@ fn formats(story: &Value) -> Vec<Format> {
 pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
     let (id, author_id) = parse_url(url).ok_or_else(|| ExtractError::unsupported(url))?;
     let (page, html) = http.get_text(url, &[]).await?;
-    let s = story(&html);
+    let s = story(&html, Some(&id));
     let mut formats = formats(&s);
     super::common::unique_ids(&mut formats);
     if formats.is_empty() {
@@ -116,7 +125,7 @@ mod tests {
         assert!(!matches("https://www.zetland.dk/"));
         let payload = r#"{\"meta\":{\"audioFiles\":[\"https://storage.googleapis.com/z/a.mp3\",\"https://media.zetland.dk/p/a.v1.2.96k.opus\"]},\"sharer\":{\"sharer_id\":\"a81VP3BY\",\"name\":\"Helle Fuusager\"},\"published_at\":\"2024-01-16T04:59:52.254+01:00\""#;
         let html = format!(r#"<script>self.__next_f.push([1,"{payload}"])</script>"#);
-        let s = story(&html);
+        let s = story(&html, None);
         let f = formats(&s);
         assert_eq!(f.len(), 2);
         assert_eq!((f[1].acodec.as_deref(), f[1].abr), (Some("opus"), Some(96.0)));

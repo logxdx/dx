@@ -33,7 +33,15 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
         .and_then(|f| jstr(f, &["value"]))
         .ok_or_else(|| ExtractError::unavailable("TOGGO: episode not found"))?;
     let bc_url = format!("http://players.brightcove.net/{ACCOUNT}/default_default/index.html?videoId={bc_id}");
-    let Extracted::Video(mut m) = brightcove::extract(http, &bc_url).await? else {
+    let bc = brightcove::extract(http, &bc_url).await.map_err(|e| {
+        if e.message.contains("not found") {
+            // Since 2026 Brightcove answers ACCOUNT_NOT_FOUND: the site plays from RTL's own VOD CDN now.
+            ExtractError::unavailable("TOGGO: the episode's Brightcove account no longer exists (the site moved to RTL's player, which dx doesn't read)")
+        } else {
+            e
+        }
+    })?;
+    let Extracted::Video(mut m) = bc else {
         return Err(ExtractError::parse("TOGGO: unexpected Brightcove answer"));
     };
     if let Some(id) = jstr(data, &["id"]) {

@@ -16,15 +16,17 @@ pub fn matches(url: &str) -> bool {
     video_id(url).is_some()
 }
 
+/// The page node `id` (`player`, `details`; now named `<video id>-player`, ...).
 fn node<'a>(v: &'a Value, id: &str) -> Option<&'a Value> {
-    v["data"]["nodes"].as_array()?.iter().find(|n| n["id"].as_str() == Some(id))
+    let suffix = format!("-{id}");
+    v["data"]["nodes"].as_array()?.iter().find(|n| n["id"].as_str().is_some_and(|i| i == id || i.ends_with(&suffix)))
 }
 
 pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
     let id = video_id(url).ok_or_else(|| ExtractError::unsupported(url))?;
     let v = http.get_json(&format!("https://api.sen.com/content/public/video/{id}"), &[]).await?;
     let m3u8 = node(&v, "player")
-        .and_then(|n| jstr(n, &["video", "url"]))
+        .and_then(|n| jstr(n, &["video", "url"]).or_else(|| jstr(n, &["content", "video", "url"])))
         .filter(|u| u.starts_with("http"))
         .unwrap_or_else(|| format!("https://vod.sen.com/videos/{id}/manifest.m3u8"));
     let details = node(&v, "details").map(|n| &n["content"]);
@@ -39,6 +41,7 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
         extractor: "sen".into(),
         webpage_url: url.to_string(),
         tags,
+        thumbnail: jstr(&v, &["data", "metadata", "tags", "og:image"]),
         formats: vec![Format::hls("hls", &m3u8)],
         ..Default::default()
     }))
@@ -55,8 +58,8 @@ mod tests {
             Some("eef46eb1-4d79-4e28-be9d-bd937767f8c4")
         );
         assert!(!matches("https://www.sen.com/live"));
-        let v: Value = serde_json::json!({"data":{"nodes":[{"id":"player","video":{"url":"https://x/m.m3u8"}},{"id":"details","content":{"title":{"text":"T"}}}]}});
-        assert_eq!(jstr(node(&v, "player").unwrap(), &["video", "url"]).as_deref(), Some("https://x/m.m3u8"));
+        let v: Value = serde_json::json!({"data":{"nodes":[{"id":"ab-player","content":{"video":{"url":"https://x/m.m3u8"}}},{"id":"ab-details","content":{"title":{"text":"T"}}}]}});
+        assert_eq!(jstr(node(&v, "player").unwrap(), &["content", "video", "url"]).as_deref(), Some("https://x/m.m3u8"));
         assert_eq!(jstr(&node(&v, "details").unwrap()["content"], &["title", "text"]).as_deref(), Some("T"));
     }
 }

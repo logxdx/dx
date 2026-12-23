@@ -128,7 +128,8 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
             let mut entries: Vec<Entry> = Vec::new();
             for p in 1..=200u32 {
                 let body = json!({"order": "episode", "dir": "desc", "type": "stream", "page": p});
-                let v = http.post_json(&format!("{API}/search"), &body, &hdr).await?;
+                // No Referer: from the site's own origin the backend expects its SPA's CSRF cookie (HTTP 419).
+                let v = http.post_json(&format!("{API}/search"), &body, &[("Accept", "application/json")]).await?;
                 let items = v["data"].as_array().cloned().unwrap_or_default();
                 entries.extend(items.iter().filter(|i| jstr(i, &["meta", "type"]).as_deref() == Some("stream")).filter_map(entry));
                 let last = jnum(&v, &["meta", "last_page"]).unwrap_or(0.0) as u32;

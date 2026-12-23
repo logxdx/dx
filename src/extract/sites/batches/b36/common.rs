@@ -29,9 +29,23 @@ pub fn clean_html(s: &str) -> String {
     static SP: OnceLock<Regex> = OnceLock::new();
     let s = re(&BR, r"(?i)<br\s*/?>|</p>\s*<p[^>]*>").replace_all(s, "\n");
     let s = re(&TAG, r"(?s)<[^>]+>").replace_all(&s, "");
-    let s = html_unescape(&s);
+    let s = html_unescape(&named_entities(&s));
     let s = re(&SP, r"[ \t\r\u{a0}]+").replace_all(&s, " ");
     s.lines().map(str::trim).collect::<Vec<_>>().join("\n").trim().to_string()
+}
+
+/// The named HTML entities of European text that the shared unescaper leaves alone (`&ouml;`, `&szlig;`, `&ndash;`).
+fn named_entities(s: &str) -> String {
+    const NAMED: [(&str, &str); 24] = [
+        ("&auml;", "ä"), ("&ouml;", "ö"), ("&uuml;", "ü"), ("&Auml;", "Ä"), ("&Ouml;", "Ö"), ("&Uuml;", "Ü"), ("&szlig;", "ß"),
+        ("&eacute;", "é"), ("&egrave;", "è"), ("&aacute;", "á"), ("&agrave;", "à"), ("&oacute;", "ó"), ("&iacute;", "í"),
+        ("&ntilde;", "ñ"), ("&ccedil;", "ç"), ("&ndash;", "–"), ("&mdash;", "—"), ("&hellip;", "…"), ("&laquo;", "«"),
+        ("&raquo;", "»"), ("&bdquo;", "„"), ("&ldquo;", "“"), ("&rdquo;", "”"), ("&euro;", "€"),
+    ];
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    NAMED.iter().fold(s.to_string(), |acc, (k, v)| acc.replace(k, v))
 }
 
 /// The `__NEXT_DATA__` JSON of a Next.js page.
@@ -175,6 +189,7 @@ mod tests {
         assert_eq!(f[1].protocol, crate::extract::Protocol::M3u8);
         assert_eq!(f[2].height, Some(720));
         assert_eq!(clean_html("<p>a&amp;b</p><p> c </p>"), "a&b\nc");
+        assert_eq!(clean_html("Kl&ouml;&szlig;e"), "Klöße");
         assert_eq!(audio_codec("audio/aac"), Some("aac"));
         let html = r#"<script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"a":1}}}</script>"#;
         assert_eq!(next_data(html).unwrap()["props"]["pageProps"]["a"], 1);
