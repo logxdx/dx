@@ -262,7 +262,7 @@ mod tests {
     #[test]
     fn file_links() {
         assert_eq!(rot13("uggcf://"), "https://");
-        assert_eq!(file_link("uggcf://k.pqn.cy/n/ovadc.mp4"), "https://x.cda.pl/a/bin.mp4");
+        assert_eq!(file_link("uggcf://k.pqn.cy/n/ovanqp.zc4"), "https://x.cda.pl/a/bin.mp4");
         // Each printable character c goes to 33 + (c + 14) % 94: the inverse of the player's encoding.
         let enc: String = "vwaw.cda.pl/abc".chars().map(|c| char::from_u32(33 + ((c as u32) + 94 - 33 - 47) % 94).unwrap()).collect();
         assert_eq!(decrypt_file(&format!("{enc}_XDDD")), "https://vwaw.cda.pl/abc.mp4");
