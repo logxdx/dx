@@ -3,7 +3,7 @@
 //! `config.json`, or its JavaScript). Pages with an in-page `<video-js data-video-id>` player or a Brightcove iframe
 //! are sent here by the generic extractor. DRM-protected sources are left out.
 
-use crate::extract::util::{enc, host, jnum, jstr, path_parts, query_param, unix_from_iso, unsmuggle_referer};
+use crate::extract::util::{base64_decode, enc, host, jnum, jstr, path_parts, query_param, unix_from_iso, unsmuggle_referer};
 use crate::extract::{ExtractError, Extracted, Entry, Format, Http, Media, Playlist, Result, Subtitle, Thumbnail};
 use regex::Regex;
 use serde_json::Value;
@@ -19,7 +19,75 @@ struct Ref {
 }
 
 pub fn matches(url: &str) -> bool {
-    parse_ref(url).is_some()
+    parse_ref(url).is_some() || legacy_query(url).is_some()
+}
+
+/// The query of an old Brightcove (Flash era) player link: `c.brightcove.com/services/viewer/htmlFederated?...`,
+/// `link.brightcove.com/services/player/bcpid<n>?bctid=...`, or `brightcove:<query>`, with the video id names
+/// (`videoId`, `videoID`, `idVideo`, `bctid`) spelled `@videoPlayer` and `bckey` spelled `playerKey`, as yt-dlp does.
+fn legacy_query(url: &str) -> Option<Vec<(String, String)>> {
+    let url = unsmuggle_referer(url).0;
+    let query = if let Some(q) = url.strip_prefix("brightcove:") {
+        q.to_string()
+    } else {
+        let h = host(&url);
+        if !(h == "brightcove.com" || h.ends_with(".brightcove.com")) {
+            return None;
+        }
+        let u = url::Url::parse(&url).ok()?;
+        if !(u.path().starts_with("/services") || u.path().starts_with("/viewer")) {
+            return None;
+        }
+        u.query()?.to_string()
+    };
+    let pairs = url::form_urlencoded::parse(query.as_bytes())
+        .map(|(k, v)| {
+            let k = match k.as_ref() {
+                "videoId" | "videoID" | "idVideo" | "bctid" => "@videoPlayer".to_string(),
+                "bckey" => "playerKey".to_string(),
+                k => k.to_string(),
+            };
+            (k, v.into_owned())
+        })
+        .collect();
+    Some(pairs)
+}
+
+/// The publisher (account) id a legacy `playerKey` carries: its second comma-separated part, base64 of a big-endian
+/// 64-bit number (`~` standing for `=`).
+fn publisher_from_key(key: &str) -> Option<u64> {
+    let part = key.split(',').nth(1)?.replace('~', "=");
+    let b = base64_decode(&part)?;
+    Some(u64::from_be_bytes(b.try_into().ok()?))
+}
+
+/// An old player link as the new player's link (`players.brightcove.net/<publisher>/default_default`), as yt-dlp does.
+async fn legacy(http: &Http, url: &str) -> Result<Extracted> {
+    let (url, smuggled) = unsmuggle_referer(url);
+    let q = legacy_query(&url).ok_or_else(|| ExtractError::unsupported(&url))?;
+    let get = |k: &str| q.iter().find(|(n, _)| n == k).map(|(_, v)| v.trim().to_string()).filter(|v| !v.is_empty());
+    let Some(video) = get("@videoPlayer") else {
+        return Err(ExtractError::unsupported(&url));
+    };
+    let referer = get("linkBaseURL").or(smuggled).unwrap_or_else(|| url.clone());
+    static BCPID: OnceLock<Regex> = OnceLock::new();
+    let player_id = get("playerID").or_else(|| BCPID.get_or_init(|| Regex::new(r"/bcpid(\d+)").unwrap()).captures(&url).map(|c| c[1].to_string()));
+    let mut publisher = get("publisherId").or_else(|| get("publisherID")).filter(|p| p.chars().all(|c| c.is_ascii_digit()));
+    if publisher.is_none() {
+        let mut key = get("playerKey").filter(|k| k.contains(','));
+        if key.is_none() {
+            if let Some(pid) = player_id.filter(|p| p.chars().all(|c| c.is_ascii_digit())) {
+                if let Ok((_, page)) = http.get_text(&format!("https://link.brightcove.com/services/player/bcpid{pid}"), &[("Referer", &referer)]).await {
+                    static KEY: OnceLock<Regex> = OnceLock::new();
+                    key = KEY.get_or_init(|| Regex::new(r#"<param\s+name="playerKey"\s+value="([\w~,-]+)""#).unwrap()).captures(&page).map(|c| c[1].to_string());
+                }
+            }
+        }
+        publisher = key.as_deref().and_then(publisher_from_key).map(|p| p.to_string());
+    }
+    let publisher = publisher.ok_or_else(|| ExtractError::unavailable("Brightcove: this old player link names no account, and its player page is gone"))?;
+    let new = format!("https://players.brightcove.net/{publisher}/default_default/index.html?videoId={}", enc(&video));
+    Ok(Extracted::Url { url: crate::extract::util::smuggle_referer(&new, &referer) })
 }
 
 fn parse_ref(url: &str) -> Option<Ref> {
@@ -146,6 +214,9 @@ fn media_from(v: &Value, r: &Ref, headers: &BTreeMap<String, String>) -> Result<
 }
 
 pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
+    if parse_ref(&unsmuggle_referer(url).0).is_none() && legacy_query(url).is_some() {
+        return legacy(http, url).await;
+    }
     let (url, embedder) = unsmuggle_referer(url);
     let r = parse_ref(&url).ok_or_else(|| ExtractError::unsupported(&url))?;
     let api = format!("https://edge.api.brightcove.com/playback/v1/accounts/{}/{}s/{}", r.account, r.kind, enc(&r.id));
@@ -242,5 +313,21 @@ mod tests {
         assert_eq!(m.subtitles.len(), 1);
         let drm = json!({"id":"2","sources":[{"src":"https://x/a.mpd","type":"application/dash+xml","key_systems":{"com.widevine.alpha":{}}}]});
         assert_eq!(media_from(&drm, &r, &BTreeMap::new()).unwrap_err().code, "DRM_PROTECTED");
+    }
+
+    #[test]
+    fn legacy_links() {
+        let q = legacy_query("http://c.brightcove.com/services/viewer/htmlFederated?playerID=1654948606001&flashID=myExperience&%40videoPlayer=2371591881001").unwrap();
+        assert!(q.contains(&("@videoPlayer".into(), "2371591881001".into())));
+        let q = legacy_query("http://link.brightcove.com/services/player/bcpid756015033001?bckey=AQ~~,AAAApYJi_Ck~,GxhXCegT1Dp39ilhXuxMJxasUhVNZiil&bctid=2878862109001").unwrap();
+        assert!(q.contains(&("@videoPlayer".into(), "2878862109001".into())));
+        let key = &q.iter().find(|(k, _)| k == "playerKey").unwrap().1;
+        assert_eq!(publisher_from_key(key), Some(710_857_129_001));
+        let q = legacy_query("http://c.brightcove.com/services/viewer/federated_f9?&playerID=1265504713001&publisherID=AQ%7E%7E%2CAAABBzUwv1E%7E%2CxP-xFHVUstiMFlNYfvF4G9yFnNaqCw_9&videoID=2750934548001").unwrap();
+        assert!(q.contains(&("@videoPlayer".into(), "2750934548001".into())));
+        assert!(legacy_query("brightcove:playerID=1&%40videoPlayer=2").is_some());
+        assert!(matches("https://link.brightcove.com/services/player/bcpid1722935254001/?bctid=5360463607001&autoStart=false"));
+        assert!(!matches("https://www.brightcove.com/en/customers/"));
+        assert!(legacy_query("https://players.brightcove.net/1/x_default/index.html?videoId=2").is_none());
     }
 }
