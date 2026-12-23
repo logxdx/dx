@@ -218,7 +218,7 @@ mod tests {
         assert_eq!(page_media_urls(html), vec!["https://streaming-vod.rtp.pt/hls/a.mp4/master.m3u8".to_string()]);
         assert_eq!(page_subtitles(html)["pt"][0].url, "https://cdn/a.vtt");
         // "https://x/y.m3u8" base64-encoded, split and percent-encoded the way the page obfuscates it.
-        let ob = r#"var f = {hls: atob(decodeURIComponent(["aHR0cHM6Ly94L3kubTN1OA", "%3D%3D"].join("")))}"#;
+        let ob = r#"var f = {hls: atob(decodeURIComponent(["aHR0cHM6Ly94L3kubTN1OA","%3D%3D"].join("")))}"#;
         assert_eq!(page_media_urls(ob), vec!["https://x/y.m3u8".to_string()]);
         assert!(cleanup("https://streaming-ondemand.rtp.pt/x.m3u8").is_none());
         assert_eq!(cleanup("https://a/drm-fps/x.m3u8").as_deref(), Some("https://a/hls/x.m3u8"));
