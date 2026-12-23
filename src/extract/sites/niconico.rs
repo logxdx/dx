@@ -15,6 +15,7 @@
 
 use crate::extract::util::{date_from_unix, enc, host, html_unescape, jnum, jstr, ju64, path_parts, query_param, unix_from_iso};
 use crate::extract::{Entry, ExtractError, Extracted, Format, Http, Media, Playlist, Result, Thumbnail};
+use crate::extract::ws;
 use regex::Regex;
 use serde_json::{json, Value};
 
@@ -365,181 +366,6 @@ async fn extract_video(http: &Http, url: &str) -> Result<Extracted> {
     }))
 }
 
-/// A minimal WebSocket client (RFC 6455) over TLS: text frames out (masked), text frames in, pings answered.
-mod ws {
-    use std::sync::Arc;
-    use std::time::Duration;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpStream;
-    use tokio_rustls::client::TlsStream;
-
-    pub struct Ws {
-        s: TlsStream<TcpStream>,
-        buf: Vec<u8>,
-    }
-
-    /// A few random bytes (the frame masks and the handshake key need not be secret).
-    fn rand_bytes<const N: usize>() -> [u8; N] {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static CTR: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
-        let mut out = [0u8; N];
-        for chunk in out.chunks_mut(8) {
-            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
-            let mut z = t ^ CTR.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
-            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            z ^= z >> 31;
-            chunk.copy_from_slice(&z.to_le_bytes()[..chunk.len()]);
-        }
-        out
-    }
-
-    fn b64(data: &[u8]) -> String {
-        const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut out = String::new();
-        for c in data.chunks(3) {
-            let n = (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
-            for k in 0..4 {
-                out.push(if k <= c.len() { A[((n >> (18 - 6 * k)) & 63) as usize] as char } else { '=' });
-            }
-        }
-        out
-    }
-
-    /// One client frame: FIN, `opcode`, masked `payload`.
-    pub fn frame(opcode: u8, payload: &[u8], mask: [u8; 4]) -> Vec<u8> {
-        let mut f = vec![0x80 | opcode];
-        let n = payload.len();
-        if n < 126 {
-            f.push(0x80 | n as u8);
-        } else if n < 65536 {
-            f.push(0x80 | 126);
-            f.extend_from_slice(&(n as u16).to_be_bytes());
-        } else {
-            f.push(0x80 | 127);
-            f.extend_from_slice(&(n as u64).to_be_bytes());
-        }
-        f.extend_from_slice(&mask);
-        f.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
-        f
-    }
-
-    /// A whole frame at the start of `buf`: (FIN, opcode, payload, bytes used), or None if more bytes are needed.
-    pub fn parse(buf: &[u8]) -> Option<(bool, u8, Vec<u8>, usize)> {
-        if buf.len() < 2 {
-            return None;
-        }
-        let (fin, op, masked) = (buf[0] & 0x80 != 0, buf[0] & 0x0f, buf[1] & 0x80 != 0);
-        let (mut len, mut at) = (u64::from(buf[1] & 0x7f), 2usize);
-        if len == 126 {
-            len = u64::from(u16::from_be_bytes(buf.get(2..4)?.try_into().ok()?));
-            at = 4;
-        } else if len == 127 {
-            len = u64::from_be_bytes(buf.get(2..10)?.try_into().ok()?);
-            at = 10;
-        }
-        let mask: Option<[u8; 4]> = if masked {
-            let m = buf.get(at..at + 4)?.try_into().ok()?;
-            at += 4;
-            Some(m)
-        } else {
-            None
-        };
-        let end = at.checked_add(usize::try_from(len).ok()?)?;
-        let mut payload = buf.get(at..end)?.to_vec();
-        if let Some(m) = mask {
-            payload.iter_mut().enumerate().for_each(|(i, b)| *b ^= m[i % 4]);
-        }
-        Some((fin, op, payload, end))
-    }
-
-    impl Ws {
-        pub async fn connect(url: &str, origin: &str, user_agent: &str) -> Result<Ws, String> {
-            let u = url::Url::parse(url).map_err(|e| e.to_string())?;
-            if u.scheme() != "wss" {
-                return Err(format!("not a wss link: {url}"));
-            }
-            let host = u.host_str().ok_or("no host")?.to_string();
-            let port = u.port().unwrap_or(443);
-            let path = match u.query() {
-                Some(q) => format!("{}?{q}", u.path()),
-                None => u.path().to_string(),
-            };
-            let tcp = tokio::time::timeout(Duration::from_secs(20), TcpStream::connect((host.as_str(), port)))
-                .await
-                .map_err(|_| "connection timed out".to_string())?
-                .map_err(|e| e.to_string())?;
-            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-            let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
-            let config = rustls::ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .map_err(|e| e.to_string())?
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-            let name = rustls::pki_types::ServerName::try_from(host.clone()).map_err(|e| e.to_string())?;
-            let s = tokio::time::timeout(Duration::from_secs(20), tokio_rustls::TlsConnector::from(Arc::new(config)).connect(name, tcp))
-                .await
-                .map_err(|_| "TLS handshake timed out".to_string())?
-                .map_err(|e| e.to_string())?;
-            let mut ws = Ws { s, buf: Vec::new() };
-            let key = b64(&rand_bytes::<16>());
-            let req = format!(
-                "GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nOrigin: {origin}\r\nUser-Agent: {user_agent}\r\n\r\n"
-            );
-            ws.s.write_all(req.as_bytes()).await.map_err(|e| e.to_string())?;
-            loop {
-                if let Some(end) = ws.buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                    let head = String::from_utf8_lossy(&ws.buf[..end]).to_string();
-                    ws.buf.drain(..end + 4);
-                    let status = head.lines().next().unwrap_or("");
-                    if !status.contains(" 101") {
-                        return Err(format!("the server refused the WebSocket ({status})"));
-                    }
-                    return Ok(ws);
-                }
-                ws.fill().await?;
-            }
-        }
-
-        async fn fill(&mut self) -> Result<(), String> {
-            let mut chunk = [0u8; 8192];
-            let n = tokio::time::timeout(Duration::from_secs(60), self.s.read(&mut chunk)).await.map_err(|_| "timed out".to_string())?.map_err(|e| e.to_string())?;
-            if n == 0 {
-                return Err("connection closed".into());
-            }
-            self.buf.extend_from_slice(&chunk[..n]);
-            Ok(())
-        }
-
-        pub async fn send(&mut self, text: &str) -> Result<(), String> {
-            self.s.write_all(&frame(0x1, text.as_bytes(), rand_bytes::<4>())).await.map_err(|e| e.to_string())
-        }
-
-        /// The next text message (pings answered on the way); None once the server closes.
-        pub async fn recv(&mut self) -> Result<Option<String>, String> {
-            let mut msg: Vec<u8> = Vec::new();
-            loop {
-                let Some((fin, op, payload, used)) = parse(&self.buf) else {
-                    self.fill().await?;
-                    continue;
-                };
-                self.buf.drain(..used);
-                match op {
-                    0x8 => return Ok(None),
-                    0x9 => self.s.write_all(&frame(0xA, &payload, rand_bytes::<4>())).await.map_err(|e| e.to_string())?,
-                    0x0..=0x2 => {
-                        msg.extend_from_slice(&payload);
-                        if fin {
-                            return Ok(Some(String::from_utf8_lossy(&msg).into_owned()));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-}
-
 /// Keeps a live watch seat: `keepSeat` every `interval` seconds and `pong` for each `ping`, until the socket closes.
 async fn keep_seat(mut sock: ws::Ws, interval: u64) {
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(interval.clamp(10, 120)));
@@ -634,7 +460,7 @@ async fn live(http: &Http, url: &str, id: &str) -> Result<Extracted> {
         _ => "9".into(),
     };
     let ws_url = format!("{ws_url}{}frontend_id={}", if ws_url.contains('?') { '&' } else { '?' }, enc(&frontend));
-    let mut sock = ws::Ws::connect(&ws_url, "https://live.nicovideo.jp", &http.user_agent).await.map_err(|e| ExtractError::new("NETWORK", format!("Niconico Live WebSocket: {e}")))?;
+    let mut sock = ws::Ws::connect(&ws_url, "https://live.nicovideo.jp", &http.user_agent, http.proxy.as_deref()).await.map_err(|e| ExtractError::new("NETWORK", format!("Niconico Live WebSocket: {e}")))?;
     let start = json!({"type": "startWatching", "data": {
         "reconnect": false,
         "room": {"commentable": true, "protocol": "webSocket"},

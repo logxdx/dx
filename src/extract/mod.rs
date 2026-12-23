@@ -10,6 +10,7 @@ pub mod select;
 pub mod sites;
 pub mod template;
 pub mod util;
+pub mod ws;
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

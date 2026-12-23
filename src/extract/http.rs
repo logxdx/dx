@@ -57,6 +57,8 @@ pub struct Http {
     /// The same client without redirects followed, for reading share links hop by hop.
     no_redirect: reqwest::Client,
     pub user_agent: String,
+    /// `--proxy`, for the few requests made outside reqwest (the live sites' WebSockets).
+    pub proxy: Option<String>,
     cookies: Vec<Cookie>,
     pub extra_headers: Vec<(String, String)>,
 }
@@ -103,6 +105,7 @@ impl Http {
             client,
             no_redirect,
             user_agent: opts.user_agent.clone().unwrap_or_else(|| BROWSER_UA.to_string()),
+            proxy: opts.proxy.clone().filter(|p| !p.trim().is_empty()),
             cookies,
             extra_headers: opts.headers.clone(),
         })
@@ -463,7 +466,7 @@ mod tests {
         let txt = "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tabc\n#HttpOnly_www.x.com\tFALSE\t/\tFALSE\t0\tauth\t1\n";
         let c = parse_cookies_txt(txt);
         assert_eq!(c.len(), 2);
-        let http = Http { client: reqwest::Client::new(), no_redirect: reqwest::Client::new(), user_agent: String::new(), cookies: c, extra_headers: vec![] };
+        let http = Http { client: reqwest::Client::new(), no_redirect: reqwest::Client::new(), user_agent: String::new(), proxy: None, cookies: c, extra_headers: vec![] };
         assert_eq!(http.cookie_header("https://www.youtube.com/watch").as_deref(), Some("SID=abc"));
         assert_eq!(http.cookie_header("http://www.youtube.com/watch"), None, "secure cookie over http");
         assert_eq!(http.cookie_header("https://www.x.com/a").as_deref(), Some("auth=1"));
@@ -477,7 +480,7 @@ mod tests {
         let c = parse_cookies_txt(txt);
         assert_eq!(c[0].expires, Some(1000));
         assert_eq!(c[1].expires, None);
-        let http = Http { client: reqwest::Client::new(), no_redirect: reqwest::Client::new(), user_agent: String::new(), cookies: c, extra_headers: vec![] };
+        let http = Http { client: reqwest::Client::new(), no_redirect: reqwest::Client::new(), user_agent: String::new(), proxy: None, cookies: c, extra_headers: vec![] };
         assert_eq!(http.cookie_header("https://a.com/").as_deref(), Some("session=2; later=3"));
     }
 
