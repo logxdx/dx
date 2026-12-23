@@ -1050,6 +1050,10 @@ pub fn guess_kind(link: &str) -> Kind {
     if l.starts_with("sftp://") {
         return Kind::Sftp;
     }
+    // A site's own pseudo-link that carries a URL (`teachable:https://...`): an extractor that claims it takes it.
+    if !l.starts_with("http://") && !l.starts_with("https://") && dx_core::extract::sites::claims(link) {
+        return Kind::Site;
+    }
     if l.starts_with("http://") || l.starts_with("https://") {
         if path.ends_with(".m3u8") || path.ends_with(".mpd") {
             return Kind::Stream;
@@ -1280,6 +1284,7 @@ mod tests {
         assert_eq!(guess_kind("sftp://me@host:2222/srv/a.iso"), Kind::Sftp);
         assert_eq!(guess_kind("https://x.org/a.meta4"), Kind::Metalink);
         assert_eq!(guess_kind("ytsearch3:rust lang"), Kind::Site);
+        assert_eq!(guess_kind("teachable:https://learn.vrdev.school/p/gear-vr-developer-mini"), Kind::Site);
         assert_eq!(parse_rate("1.5M").unwrap(), 1_572_864);
     }
 }
