@@ -1,7 +1,8 @@
 //! IBM Video Streaming, formerly Ustream: public recorded videos (`video.ibm.com/recorded/<id>`,
 //! `video.ibm.com/embed/recorded/<id>`, the old `ustream.tv` links). Metadata comes from `api.ustream.tv`; the stream
 //! from the player's long-polling media service (UMS), which answers with the recording's HLS playlist. Channel
-//! embeds (`/embed/<channel id>`) list the channel's off-air recordings. Live channels are not recorded.
+//! embeds (`/embed/<channel id>`) list the channel's off-air recordings, channel pages (`/channel/<slug>`) the
+//! channel's recordings from the public API. Live channels are not recorded.
 
 use crate::extract::util::{enc, host, jnum, jstr, path_parts, unsmuggle_referer};
 use crate::extract::{Entry, ExtractError, Extracted, Format, Http, Media, Playlist, Result, Thumbnail};
@@ -14,6 +15,8 @@ pub fn matches(url: &str) -> bool {
 enum Ref {
     Recorded(String),
     Channel(String),
+    /// A channel page (`ustream.tv/channel/<slug>`, `video.ibm.com/channel/<slug>`).
+    ChannelPage(String),
 }
 
 fn parse_ref(url: &str) -> Option<Ref> {
@@ -27,8 +30,44 @@ fn parse_ref(url: &str) -> Option<Ref> {
         ["recorded", ..] => digits(p.get(1)).map(Ref::Recorded),
         ["embed", "recorded", ..] => digits(p.get(2)).map(Ref::Recorded),
         ["embed", ..] => digits(p.get(1)).map(Ref::Channel),
+        ["channel", slug, ..] => Some(Ref::ChannelPage(slug.to_string())),
         _ => None,
     }
+}
+
+/// A channel page's recordings: the channel id from its `ustream:channel_id` meta tag, then the public API's video
+/// list, page by page (yt-dlp's `socialstream` listing is gone).
+async fn channel_page(http: &Http, url: &str, slug: &str) -> Result<Extracted> {
+    let (page_url, html) = http.get_text(url, &[]).await?;
+    let cid = crate::extract::util::meta(&html, &["ustream:channel_id"]).ok_or_else(|| ExtractError::unavailable("IBM Video: no channel on this page"))?;
+    let title = http
+        .get_json(&format!("https://api.ustream.tv/channels/{cid}.json"), &[])
+        .await
+        .ok()
+        .and_then(|c| jstr(&c, &["channel", "title"]))
+        .unwrap_or_else(|| slug.to_string());
+    let mut entries: Vec<Entry> = Vec::new();
+    for page in 1..=100 {
+        let d = http.get_json(&format!("https://api.ustream.tv/channels/{cid}/videos.json?page={page}"), &[]).await?;
+        let before = entries.len();
+        for v in d["videos"].as_array().into_iter().flatten() {
+            let Some(id) = jstr(v, &["id"]).or_else(|| v["id"].as_u64().map(|n| n.to_string())) else { continue };
+            if entries.iter().any(|e| e.id.as_deref() == Some(id.as_str())) {
+                continue;
+            }
+            entries.push(Entry {
+                url: format!("https://video.ibm.com/recorded/{id}"),
+                id: Some(id),
+                title: jstr(v, &["title"]),
+                duration: jnum(v, &["length"]),
+                uploader: None,
+            });
+        }
+        if entries.len() == before || jstr(&d, &["paging", "next"]).is_none() {
+            break;
+        }
+    }
+    Ok(Extracted::Playlist(Playlist { id: cid, title, extractor: "ustream:channel".into(), webpage_url: page_url, uploader: None, entries }))
 }
 
 /// A pseudo-random number below `n` (the UMS connection ids only need to differ between calls).
@@ -81,6 +120,7 @@ async fn hls_url(http: &Http, id: &str, page: &str) -> Result<Option<String>> {
 pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
     let (url, _) = unsmuggle_referer(url);
     match parse_ref(&url).ok_or_else(|| ExtractError::unsupported(&url))? {
+        Ref::ChannelPage(slug) => channel_page(http, &url, &slug).await,
         Ref::Channel(cid) => {
             let (_, html) = http.get_text(&url, &[]).await?;
             let ids = crate::extract::util::json_after(&html, "ustream.vars.offAirContentVideoIds=")
@@ -172,6 +212,8 @@ mod tests {
         assert!(matches!(parse_ref("http://www.ustream.tv/recorded/20274954"), Some(Ref::Recorded(_))));
         assert!(matches!(parse_ref("http://www.ustream.tv/embed/10299409"), Some(Ref::Channel(i)) if i == "10299409"));
         assert!(parse_ref("https://video.ibm.com/products").is_none());
+        assert!(matches!(parse_ref("http://www.ustream.tv/channel/channeljapan"), Some(Ref::ChannelPage(s)) if s == "channeljapan"));
+        assert!(matches!(parse_ref("https://video.ibm.com/channel/6540154"), Some(Ref::ChannelPage(_))));
         let msgs = json!([{"cmd":"moduleInfo","args":[{"stream":[{"name":"uhls","url":"https://x-lp-omega.ums.services.video.ibm.com/playlist/auditorium/recorded/1/playlist.m3u8?token=a"}]}]}]);
         assert!(find_m3u8(&msgs).unwrap().ends_with("playlist.m3u8?token=a"));
         assert!(rnd(10) < 10);

@@ -1,11 +1,16 @@
 //! RTVE Play (`rtve.es/play/videos/<programme>/<slug>/<id>/`, the older `alacarta` and `filmoteca` links, RTVE
 //! Infantil, and `rtve.es/play/audios/...`). The player's stream list hides in a PNG image (`ztnr/.../<id>.png`) whose
 //! text chunks spell the URLs in a per-image alphabet, decoded here as yt-dlp (and the player script) does; the HLS,
-//! DASH and MP4 links come out of it, and the subtitles from the API.
+//! DASH and MP4 links come out of it, and the subtitles from the API. Also the live channels (`rtve.es/directo/<ch>`,
+//! `rtve.es/play/videos/directo/.../<ch>`), programme pages (`rtve.es/play/videos/<programme>/`, every video through
+//! the programme API) and the old `rtve.es/television/<date>/<slug>/<id>.shtml` pages (which point to a Play video).
 
-use crate::extract::util::{base64_decode, date_from_unix, host, jnum, jstr, path_parts, unix_from_iso};
-use crate::extract::{ExtractError, Extracted, Format, Http, Media, Result, Subtitle, Thumbnail};
+use crate::extract::util::{base64_decode, date_from_unix, host, html_title, html_unescape, jnum, jstr, json_ld, meta, path_parts, unix_from_iso};
+use crate::extract::{Entry, ExtractError, Extracted, Format, Http, Media, Playlist, Result, Subtitle, Thumbnail};
+use regex::Regex;
 use serde_json::Value;
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 /// (media type `videos`/`audios`, id).
 fn ids(url: &str) -> Option<(&'static str, String)> {
@@ -26,8 +31,38 @@ fn ids(url: &str) -> Option<(&'static str, String)> {
     }
 }
 
+/// The other RTVE page kinds.
+#[derive(Debug, PartialEq)]
+enum Page {
+    /// A live channel page (its slug).
+    Live(String),
+    /// A programme page on RTVE Play (its slug).
+    Program(String),
+    /// An old `television/<date>/<slug>/<id>.shtml` page.
+    Television,
+}
+
+fn page(url: &str) -> Option<Page> {
+    if host(url) != "rtve.es" {
+        return None;
+    }
+    let p = path_parts(url);
+    let s: Vec<&str> = p.iter().map(String::as_str).collect();
+    let slug = |x: &str| !x.is_empty() && x.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    match s.as_slice() {
+        ["directo", ch, ..] if slug(ch) => Some(Page::Live(ch.to_string())),
+        ["play", "videos", "directo", ch] if slug(ch) => Some(Page::Live(ch.to_string())),
+        ["play", "videos", "directo", _, ch] if slug(ch) => Some(Page::Live(ch.to_string())),
+        ["play", "videos", prog] if slug(prog) && *prog != "directo" => Some(Page::Program(prog.to_string())),
+        ["television", _, _, last] if last.len() > 6 && last.ends_with(".shtml") && last[..last.len() - 6].chars().all(|c| c.is_ascii_digit()) => {
+            Some(Page::Television)
+        }
+        _ => None,
+    }
+}
+
 pub fn matches(url: &str) -> bool {
-    ids(url).is_some()
+    ids(url).is_some() || page(url).is_some()
 }
 
 /// The alphabet hidden in a text chunk's first half: every few characters, the gap growing 1, 2, 3, 0, 1, ...
@@ -99,18 +134,8 @@ fn decode_png(b64: &str) -> Vec<(String, String)> {
     out
 }
 
-pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
-    let (kind, id) = ids(url).ok_or_else(|| ExtractError::unsupported(url))?;
-    let meta_url = if kind == "videos" {
-        format!("https://www.rtve.es/api/videos/{id}/config/alacarta_videos.json")
-    } else {
-        format!("https://www.rtve.es/api/audios/{id}.json")
-    };
-    let meta: Value = http.get_json(&meta_url, &[]).await?;
-    let meta = meta["page"]["items"][0].clone();
-    if jstr(&meta, &["state"]).as_deref() == Some("DESPU") {
-        return Err(ExtractError::unavailable("RTVE: this video is no longer available"));
-    }
+/// The HLS, DASH and MP4 formats the players' PNG images list for asset `id`, and its subtitles.
+async fn png_formats(http: &Http, kind: &str, id: &str) -> (Vec<Format>, BTreeMap<String, Vec<Subtitle>>) {
     let mut formats = Vec::new();
     let mut seen = Vec::new();
     for manager in ["rtveplayw", "default"] {
@@ -146,10 +171,7 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
             }
         }
     }
-    if formats.is_empty() {
-        return Err(ExtractError::unavailable("RTVE: no streams for this video (it may play only in Spain)"));
-    }
-    let mut subtitles = std::collections::BTreeMap::new();
+    let mut subtitles = BTreeMap::new();
     if kind == "videos" {
         if let Ok(s) = http.get_json(&format!("https://api2.rtve.es/api/videos/{id}/subtitulos.json"), &[]).await {
             for it in s["page"]["items"].as_array().into_iter().flatten() {
@@ -158,6 +180,113 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
                 subtitles.entry(jstr(it, &["lang"]).unwrap_or_else(|| "es".into())).or_insert_with(Vec::new).push(Subtitle { url: u, ext: ext.into(), name: None });
             }
         }
+    }
+    (formats, subtitles)
+}
+
+/// The `data-setup` of the page's main video player.
+fn player_setup(html: &str) -> Option<Value> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r#"<div[^>]+class="[^"]*videoPlayer[^"]*"[^>]*\sdata-setup=(?:"([^"]*)"|'([^']*)')"#).unwrap());
+    let c = re.captures(html)?;
+    serde_json::from_str(&html_unescape(c.get(1).or(c.get(2))?.as_str())).ok()
+}
+
+async fn extract_live(http: &Http, url: &str, slug: &str) -> Result<Extracted> {
+    let (page_url, html) = http.get_text(url, &[]).await?;
+    let setup = player_setup(&html).ok_or_else(|| ExtractError::unavailable("RTVE: no player on this live page"))?;
+    let asset = jstr(&setup, &["idAsset"])
+        .or_else(|| setup["idAsset"].as_u64().map(|n| n.to_string()))
+        .ok_or_else(|| ExtractError::parse("RTVE: no asset id in the live player"))?;
+    let (formats, subtitles) = png_formats(http, "videos", &asset).await;
+    if formats.is_empty() {
+        if setup["hasDRM"].as_bool() == Some(true) {
+            return Err(ExtractError::drm("RTVE"));
+        }
+        return Err(ExtractError::new("GEO_BLOCKED", "RTVE: no stream for this channel (it may play only in Spain)"));
+    }
+    let ld = json_ld(&html).into_iter().find(|v| jstr(v, &["@type"]).is_some_and(|t| t.contains("Video") || t.contains("Broadcast")));
+    let thumb = jstr(&setup, &["imagen"]);
+    Ok(Extracted::Video(Media {
+        id: slug.to_string(),
+        title: html_title(&html).or_else(|| meta(&html, &["og:title"])).unwrap_or_else(|| slug.to_string()),
+        extractor: "rtve.es:live".into(),
+        webpage_url: page_url,
+        description: ld.as_ref().and_then(|v| jstr(v, &["description"])).or_else(|| meta(&html, &["og:description", "description"])),
+        is_live: Some(true),
+        thumbnails: thumb.iter().map(|u| Thumbnail { url: u.clone(), width: None, height: None }).collect(),
+        thumbnail: thumb,
+        formats,
+        subtitles,
+        ..Default::default()
+    }))
+}
+
+async fn extract_program(http: &Http, url: &str, slug: &str) -> Result<Extracted> {
+    let (page_url, html) = http.get_text(url, &[]).await?;
+    let program_id = meta(&html, &["dc.identifier"]).ok_or_else(|| ExtractError::parse("RTVE: no programme id on this page"))?;
+    let mut entries = Vec::new();
+    let mut page_num = 1u64;
+    loop {
+        let d = http.get_json(&format!("https://www.rtve.es/api/programas/{program_id}/videos?type=39816&page={page_num}&size=60"), &[]).await?;
+        for v in d["page"]["items"].as_array().into_iter().flatten() {
+            let Some(u) = jstr(v, &["htmlUrl"]).filter(|u| u.starts_with("http")) else { continue };
+            entries.push(Entry {
+                url: u,
+                id: jstr(v, &["id"]),
+                title: jstr(v, &["longTitle"]).or_else(|| jstr(v, &["title"])),
+                duration: jnum(v, &["duration"]).map(|ms| ms / 1000.0),
+                uploader: None,
+            });
+        }
+        let total = d["page"]["totalPages"].as_u64().unwrap_or(1);
+        if page_num >= total || page_num >= 200 {
+            break;
+        }
+        page_num += 1;
+    }
+    Ok(Extracted::Playlist(Playlist {
+        id: program_id,
+        title: html_title(&html).unwrap_or_else(|| slug.to_string()),
+        extractor: "rtve.es:program".into(),
+        webpage_url: page_url,
+        uploader: None,
+        entries,
+    }))
+}
+
+/// The RTVE Play link an old `television/...shtml` page points to.
+fn content_url(html: &str) -> Option<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r#""contentUrl"\s*:\s*"(https?://(?:www\.)?rtve\.es/[^"\\]+)"#).unwrap());
+    meta(html, &["contenturl"]).or_else(|| re.captures(html).map(|c| c[1].to_string()))
+}
+
+pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
+    match page(url) {
+        Some(Page::Live(slug)) => return extract_live(http, url, &slug).await,
+        Some(Page::Program(slug)) => return extract_program(http, url, &slug).await,
+        Some(Page::Television) => {
+            let (_, html) = http.get_text(url, &[]).await?;
+            let u = content_url(&html).ok_or_else(|| ExtractError::unavailable("RTVE: this page has no video"))?;
+            return Ok(Extracted::Url { url: u });
+        }
+        None => {}
+    }
+    let (kind, id) = ids(url).ok_or_else(|| ExtractError::unsupported(url))?;
+    let meta_url = if kind == "videos" {
+        format!("https://www.rtve.es/api/videos/{id}/config/alacarta_videos.json")
+    } else {
+        format!("https://www.rtve.es/api/audios/{id}.json")
+    };
+    let meta: Value = http.get_json(&meta_url, &[]).await?;
+    let meta = meta["page"]["items"][0].clone();
+    if jstr(&meta, &["state"]).as_deref() == Some("DESPU") {
+        return Err(ExtractError::unavailable("RTVE: this video is no longer available"));
+    }
+    let (formats, subtitles) = png_formats(http, kind, &id).await;
+    if formats.is_empty() {
+        return Err(ExtractError::unavailable("RTVE: no streams for this video (it may play only in Spain)"));
     }
     // `2024-07-07 10:00:00` style times, Madrid local time; taken as given.
     let ts = jstr(&meta, &["dateOfEmission"]).or_else(|| jstr(&meta, &["publicationDate"])).and_then(|s| unix_from_iso(&s.replace(' ', "T")));
@@ -192,6 +321,21 @@ mod tests {
         assert_eq!(ids("http://www.rtve.es/filmoteca/no-do/not-1-introduccion-primer-noticiario-espanol/1465256/"), Some(("videos", "1465256".into())));
         assert_eq!(ids("https://www.rtve.es/infantil/serie/agus-lui-churros-crafts/video/gusano/7048976/"), Some(("videos", "7048976".into())));
         assert_eq!(ids("https://www.rtve.es/play/videos/directo/canales-lineales/la-1/"), None);
+    }
+
+    #[test]
+    fn pages() {
+        assert_eq!(page("http://www.rtve.es/directo/la-1/"), Some(Page::Live("la-1".into())));
+        assert_eq!(page("https://www.rtve.es/play/videos/directo/deportes/tdp/"), Some(Page::Live("tdp".into())));
+        assert_eq!(page("http://www.rtve.es/play/videos/directo/canales-lineales/la-1/"), Some(Page::Live("la-1".into())));
+        assert_eq!(page("https://www.rtve.es/play/videos/saber-vivir/"), Some(Page::Program("saber-vivir".into())));
+        assert_eq!(page("https://www.rtve.es/television/20091103/video-inedito-del-8o-programa/299020.shtml"), Some(Page::Television));
+        assert_eq!(page("https://www.rtve.es/play/videos/telediario-1/15-horas-21-12-26/17369376/"), None);
+        assert!(matches("https://www.rtve.es/play/videos/saber-vivir/"));
+        let html = r#"<div class="theplayer videoPlayer x" data-setup="{&quot;idAsset&quot;:&quot;1688877&quot;,&quot;isLive&quot;:true}"></div>"#;
+        assert_eq!(jstr(&player_setup(html).unwrap(), &["idAsset"]).as_deref(), Some("1688877"));
+        let html = r#"<script>{"contentUrl": "https://www.rtve.es/play/videos/el-coro-de-la-carcel/coro-carcel-clase-inedita/572515/"}</script>"#;
+        assert_eq!(content_url(html).as_deref(), Some("https://www.rtve.es/play/videos/el-coro-de-la-carcel/coro-carcel-clase-inedita/572515/"));
     }
 
     #[test]
