@@ -1,7 +1,9 @@
-//! MAGLEV PATCH: extra outgoing peers over the phone's mobile data, next to the Wi-Fi ones ("Boost").
+//! Extra outgoing peers over the phone's mobile data, next to the Wi-Fi ones ("Boost").
 //!
 //! The app hands the session a [`MobileLine`]. While it gives a proxy URL, a torrent that is downloading and not
-//! private may dial a few extra peers through that SOCKS5 proxy, whose own sockets leave on mobile data. Everything
+//! private may dial a few extra peers through that SOCKS5 proxy, whose own sockets leave on mobile data. The proxy is
+//! the app's relay on 127.0.0.1, reached with librqbit's own SOCKS5 client (`SocksProxyConfig`), so Wi-Fi and mobile
+//! data add up for a downloading torrent. Everything
 //! about mobile data itself (which network, the cancel when it must stop, the data limit) stays on the app's side of
 //! the proxy; this side only decides which peers go there and makes sure they are only ever downloaded from:
 //!

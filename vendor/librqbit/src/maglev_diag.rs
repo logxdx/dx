@@ -1,4 +1,4 @@
-//! MAGLEV PATCH: counters that say why a torrent cannot reach its peers.
+//! Counters that say why a torrent cannot reach its peers.
 //!
 //! librqbit's own connect counters (`stream_connect::ConnectStatsAtomic`) are per session and count a timed-out
 //! connect as neither a success nor an error. These are per torrent and sort every failed outgoing connect into one
@@ -12,7 +12,8 @@ use std::{
 };
 
 pub use crate::torrent_state::half_open_limit;
-// MAGLEV PATCH (hunk 32): re-exported so maglev-core can test when the bitfield is saved.
+// Re-exported so the embedder can test when the bitfield is saved (this crate's own tests do not run in
+// the embedder's CI, but its code does).
 pub use crate::torrent_state::live::{FLUSH_BITV_EVERY, FLUSH_BITV_EVERY_BYTES, bitv_flush_due};
 use crate::{Error, stream_connect::ConnectionKind};
 

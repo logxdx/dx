@@ -86,7 +86,8 @@ librqbit-utp = "0.7"
 rcgen = "0.14"
 
 # Vendored from Maglev:
-# - librqbit adds `ManagedTorrent::set_file_priority_order` and `set_ratelimits` (vendor/librqbit/MAGLEV_PATCH.md).
+# - librqbit 9.1.0 with additions documented at the code: per-torrent file order, speed limits and trackers,
+#   web seeds, file removal, peer connection encryption (MSE), reachability counters, Boost peers.
 # - librqbit-core adds BEP 19 web seeds (rqbit PR #739).
 # - rustls-platform-verifier is replaced by one that verifies against the bundled Mozilla roots (webpki-roots).
 [patch.crates-io]

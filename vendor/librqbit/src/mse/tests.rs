@@ -3,7 +3,7 @@
 // commit 9b7877cbd884f77c8923e81287b6ed4bf2b2c67f, crates/librqbit/src/mse/tests.rs and the
 // `mse_fallback_tests` module of crates/librqbit/src/peer_connection.rs.
 // Licensed under the Apache License, Version 2.0 (see LICENSE in this crate).
-// Maglev changes: the upstream tests are adapted to `policy.rs` (`Policy`, `connect_outgoing`,
+// Changes from upstream: the upstream tests are adapted to `policy.rs` (`Policy`, `connect_outgoing`,
 // `accept_incoming`); the known-answer vectors, wire transcript, pad bounds, read counts,
 // crypto field, policy table, tarpit, half-open slot, incoming flood and the timing benchmark
 // are new.
@@ -95,8 +95,8 @@ fn boxed(half_read: ReadHalf<DuplexStream>, half_write: WriteHalf<DuplexStream>)
 
 #[test]
 fn default_policy_is_disable() {
-    // The default must stay Disable so the vendored crate behaves as upstream unless
-    // Maglev asks for encryption.
+    // The default must stay Disable so the crate behaves as upstream unless the embedder
+    // asks for encryption.
     assert_eq!(Policy::default(), Policy::Disable);
     assert_eq!(MseContext::default().policy(), Policy::Disable);
 }

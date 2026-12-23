@@ -2,7 +2,7 @@
 //!
 //! A torrent can sit at "Connecting to peers" because every address is behind a NAT (connects time out), because
 //! its peers insist on encryption (the socket connects, then the handshake fails), or because its peers only answer
-//! over uTP. The counters come from the librqbit patch (`vendor/librqbit/src/maglev_diag.rs`); this module decides
+//! over uTP. The counters come from the vendored librqbit (`vendor/librqbit/src/maglev_diag.rs`); this module decides
 //! when to log and writes the line. Info level, so release builds forward it (`android_log.rs`). No addresses and
 //! no torrent names: the torrent is the first 8 characters of its info hash.
 
@@ -212,7 +212,7 @@ mod tests {
         assert_eq!(classify(&Error::Timeout("connecting"), true), Outcome::AfterHandshake);
     }
 
-    /// The librqbit patch that saves completed pieces every few seconds (hunk 32), so a killed process (an app
+    /// The vendored librqbit saves completed pieces every few seconds (`bitv_flush_due`), so a killed process (an app
     /// update) loses at most that much, not up to 16 MiB.
     #[test]
     fn bitfield_is_saved_by_size_or_every_few_seconds() {

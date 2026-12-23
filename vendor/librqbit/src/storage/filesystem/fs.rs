@@ -62,7 +62,7 @@ impl TorrentStorage for FilesystemStorage {
         self.opened_files
             .get(file_id)
             .context("no such file")?
-            .lock_or_open(false)? // MAGLEV PATCH (hunk 25): a skipped file opens on first read
+            .lock_or_open(false)? // A skipped file opens on first read
             .pread_exact(offset, buf)
     }
 
@@ -70,7 +70,7 @@ impl TorrentStorage for FilesystemStorage {
         let of = self.opened_files.get(file_id).context("no such file")?;
         #[cfg(windows)]
         return of.try_mark_sparse()?.pwrite_all(offset, buf);
-        // MAGLEV PATCH (hunk 25): a skipped or closed file is created/opened by its path on first write.
+        // A skipped or closed file is created/opened by its path on first write.
         #[cfg(not(windows))]
         return of.lock_or_open(true)?.pwrite_all(offset, buf);
     }
@@ -85,7 +85,7 @@ impl TorrentStorage for FilesystemStorage {
         #[cfg(windows)]
         return of.try_mark_sparse()?.pwrite_all_vectored(offset, bufs);
         #[cfg(not(windows))]
-        return of.lock_or_open(true)?.pwrite_all_vectored(offset, bufs); // MAGLEV PATCH (hunk 25)
+        return of.lock_or_open(true)?.pwrite_all_vectored(offset, bufs);
     }
 
     fn remove_file(&self, _file_id: usize, filename: &Path) -> anyhow::Result<()> {
@@ -96,18 +96,21 @@ impl TorrentStorage for FilesystemStorage {
         let f = &self.opened_files.get(file_id).context("no such file")?;
         #[cfg(windows)]
         f.try_mark_sparse()?;
-        // MAGLEV PATCH (hunk 25): never creates a file just to cut or grow it.
+        // Never creates a file just to cut or grow it: a missing file is an error, which the initial
+        // check already reads as missing pieces.
         let f = f.lock_or_open(false)?;
-        // MAGLEV PATCH (hunk 26): leave a file that already has the right length alone. Every start calls this
-        // for every included file, and `set_len` stamps a new modified time even when the length does not
-        // change, so Maglev's file-health check read finished files as changed after each restart.
+        // Leave a file that already has the right length alone. Every start calls this
+        // for every included file (`TorrentStateInitializing`, "Ensure file lengths are correct"), and
+        // `ftruncate` stamps a new modified time on Linux/Android even when the length does not change,
+        // so the embedder's file-health check (size and mtime) read finished files as changed after
+        // each restart.
         if f.metadata().map(|m| m.len() == len).unwrap_or(false) {
             return Ok(());
         }
         Ok(f.set_len(len)?)
     }
 
-    /// MAGLEV PATCH (hunk 25): see `TorrentStorage::close_file`.
+    /// See `TorrentStorage::close_file`.
     fn close_file(&self, file_id: usize) -> anyhow::Result<()> {
         self.opened_files
             .get(file_id)
@@ -146,7 +149,9 @@ impl TorrentStorage for FilesystemStorage {
         metadata: &TorrentMetadata,
     ) -> anyhow::Result<()> {
         let mut files = Vec::<OpenedFile>::new();
-        // MAGLEV PATCH (hunk 25): only included files are created and opened here.
+        // Only included files are created and opened here. Opening every file used to leave a 0-byte
+        // file (and its folders) for each skipped one. The include set comes from
+        // `ManagedTorrentShared::init_only_files`, because this signature has no room for it.
         let only_files: Option<Vec<usize>> = shared.init_only_files.lock().clone();
         for (idx, file_details) in metadata.file_infos.iter().enumerate() {
             let mut full_path = self.output_folder.clone();
@@ -162,8 +167,12 @@ impl TorrentStorage for FilesystemStorage {
                 files.push(OpenedFile::new_lazy(full_path));
                 continue;
             }
-            // MAGLEV PATCH (hunk 27): a file deleted while the app was closed stays deleted until the user
-            // chooses what to do. Reads of it fail, which the initial check counts as missing pieces.
+            // A file deleted while the app was closed stays deleted until the user
+            // chooses what to do (`AddTorrentOptions::keep_missing_files`, set only for torrents in
+            // `SessionOptions::hold_on_restore`). Without this the restore re-created it empty, the fast
+            // resume check failed, and the torrent silently started over from 0%. Reads of it fail, which
+            // the initial check counts as missing pieces, and the torrent stays paused, so its first write
+            // (which creates it) only comes after the user's choice.
             // An empty file is still created: it has no pieces, so no write would ever make it, and a
             // missing one would stop the copy into the chosen folder. It holds no data to protect.
             if shared.options.keep_missing_files && file_details.len > 0 && !full_path.exists() {

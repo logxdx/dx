@@ -191,7 +191,7 @@ impl Accept for TcpListener {
     )> {
         loop {
             let (stream, addr) = self.accept().await.context("error accepting TCP")?;
-            // MAGLEV PATCH: a peer that reached us over mobile data (Boost holds it up next to Wi-Fi) would be
+            // A peer that reached us over mobile data (Boost holds it up next to Wi-Fi) would be
             // uploaded to over it. Closed at once; the next connection is waited for without the error path's pause.
             if crate::maglev_mobile::refuse_incoming(&stream) {
                 tracing::debug!(?addr, "refused an incoming peer on mobile data");

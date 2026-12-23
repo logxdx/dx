@@ -20,7 +20,7 @@ pub enum ConnectionKind {
     Utp,
     #[serde(rename = "socks")]
     Socks,
-    /// MAGLEV PATCH: an extra peer reached over mobile data through the app's relay. Download only.
+    /// An extra peer reached over mobile data through the app's relay. Download only.
     #[serde(rename = "mobile")]
     Mobile,
 }
@@ -43,7 +43,7 @@ pub struct ConnectionOptions {
     // TCP outgoing connections are enabled by default
     pub enable_tcp: bool,
     pub peer_opts: Option<PeerConnectionOptions>,
-    /// MAGLEV PATCH: whether peer connections are encrypted. `Disable` (the default) is upstream's
+    /// Whether peer connections are encrypted. `Disable` (the default) is upstream's
     /// plain behaviour, so nothing changes unless the caller asks.
     pub maglev_encryption: crate::mse::Policy,
 }
@@ -73,7 +73,7 @@ pub(crate) struct StreamConnectorArgs {
     pub utp_socket: Option<Arc<UtpSocketUdp>>,
     pub bind_device: Option<BindDevice>,
     pub ipv4_only: bool,
-    /// MAGLEV PATCH: the session's encryption policy, address memory and incoming limiter.
+    /// The session's encryption policy, address memory and incoming limiter.
     pub maglev_mse: Arc<crate::mse::MseContext>,
 }
 
@@ -145,9 +145,9 @@ pub(crate) struct StreamConnector {
     utp_socket: Option<Arc<librqbit_utp::UtpSocketUdp>>,
     stats: ConnectStatsAtomic,
     ipv4_only: bool,
-    /// MAGLEV PATCH: shared by every peer connection of the session, outgoing and incoming.
+    /// Shared by every peer connection of the session, outgoing and incoming.
     maglev_mse: Arc<crate::mse::MseContext>,
-    /// MAGLEV PATCH: connections go through the app's mobile data relay (`proxy_config`) and are tagged `Mobile`.
+    /// Connections go through the app's mobile data relay (`proxy_config`) and are tagged `Mobile`.
     maglev_mobile: bool,
 }
 
@@ -179,12 +179,12 @@ impl StreamConnector {
         })
     }
 
-    /// MAGLEV PATCH: the session's encryption context.
+    /// The session's encryption context.
     pub(crate) fn maglev_mse(&self) -> &Arc<crate::mse::MseContext> {
         &self.maglev_mse
     }
 
-    /// MAGLEV PATCH: a connector for one extra peer over mobile data: TCP through the app's relay only (uTP would
+    /// A connector for one extra peer over mobile data: TCP through the app's relay only (uTP would
     /// need its own socket on mobile data), tagged `Mobile` so the peer is never uploaded to.
     pub(crate) fn maglev_mobile(
         proxy_url: &str,
@@ -205,7 +205,7 @@ impl StreamConnector {
         })
     }
 
-    /// MAGLEV PATCH: true when the session's own connections go through a user proxy. Mobile data would go around
+    /// True when the session's own connections go through a user proxy. Mobile data would go around
     /// it, so Boost leaves such a session alone.
     pub(crate) fn maglev_has_proxy(&self) -> bool {
         self.proxy_config.is_some()

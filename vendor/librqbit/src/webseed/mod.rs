@@ -4,6 +4,12 @@
 //! [`WebSeeds`] is the list of a torrent's web seeds and what is known about each of them. It
 //! lives as long as the torrent, across pause / resume. The workers that download from them
 //! live in [`worker`], one per web seed in use, while the torrent is live.
+//!
+//! Ported from rqbit's web seed pull request (<https://github.com/ikatson/rqbit/pull/739>, head
+//! 272a3bf, "feat(webseed): download from BEP 19 web seeds") onto 9.1.0, together with the
+//! `librqbit-core` parts (`web_seed.rs`, `ws=` in magnets, `url-list` in metainfo). Not taken: Postgres
+//! persistence, the HTTP API, the `rqbit` CLI and the e2e tests (they need upstream test helpers 9.1.0
+//! does not have).
 
 mod worker;
 

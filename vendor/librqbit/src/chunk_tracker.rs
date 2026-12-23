@@ -43,7 +43,7 @@ pub struct ChunkTracker {
     // above (have/selected).
     hns: HaveNeededSelected,
 
-    // MAGLEV PATCH: per piece not yet checked, the bytes of its written chunks that came from peers on mobile data.
+    // Per piece not yet checked, the bytes of its written chunks that came from peers on mobile data.
     // Cleared whenever the piece's chunks are reset, taken when it passes its hash check.
     maglev_mobile_pending: std::collections::HashMap<ValidPieceIndex, u64>,
 }
@@ -309,22 +309,22 @@ impl ChunkTracker {
         self.hns.needed_bytes
     }
 
-    // return true if the whole piece is marked downloaded
-    /// MAGLEV PATCH: whether this chunk is already written (a second copy of it adds nothing).
+    /// Whether this chunk is already written (a second copy of it adds nothing).
     pub fn maglev_chunk_written(&self, chunk: &ChunkInfo) -> bool {
         self.chunk_status.get(chunk.absolute_index as usize).map(|b| *b).unwrap_or(false)
     }
 
-    /// MAGLEV PATCH: `n` bytes of a written chunk of `piece` came from a peer on mobile data.
+    /// `n` bytes of a written chunk of `piece` came from a peer on mobile data.
     pub fn maglev_add_mobile(&mut self, piece: ValidPieceIndex, n: u64) {
         *self.maglev_mobile_pending.entry(piece).or_default() += n;
     }
 
-    /// MAGLEV PATCH: the mobile bytes of `piece`, which just passed its hash check.
+    /// The mobile bytes of `piece`, which just passed its hash check.
     pub fn maglev_take_mobile(&mut self, piece: ValidPieceIndex) -> u64 {
         self.maglev_mobile_pending.remove(&piece).unwrap_or(0)
     }
 
+    // return true if the whole piece is marked downloaded
     pub fn mark_chunk_downloaded(
         &mut self,
         piece: &Piece<ByteBuf<'_>>,
@@ -397,7 +397,9 @@ impl ChunkTracker {
         Ok(self.hns)
     }
 
-    /// MAGLEV PATCH (hunk 24, see MAGLEV_PATCH.md): the data of `removed` files is being deleted.
+    /// The data of `removed` files is being deleted (or, from `forget_files_data`, is no longer trusted
+    /// while the files stay selected). Nothing else ever clears a have bit: the only other writers are
+    /// `mark_piece_downloaded` and `ChunkTracker::new`.
     ///
     /// 1. Narrows the selection to `new_only_files` (same as `update_only_files`).
     /// 2. Every piece that overlaps a removed file loses its have bit, wholly-inside and boundary

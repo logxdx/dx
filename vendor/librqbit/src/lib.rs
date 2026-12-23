@@ -60,12 +60,12 @@ pub mod http_api_types;
 mod ip_ranges;
 pub mod limits;
 mod listen;
-/// MAGLEV PATCH: per-torrent reachability counters.
+/// Per-torrent reachability counters.
 pub mod maglev_diag;
-/// MAGLEV PATCH: extra download-only peers over mobile data (Boost).
+/// Extra download-only peers over mobile data (Boost).
 pub mod maglev_mobile;
 mod merge_streams;
-/// MAGLEV PATCH: peer connection encryption (Message Stream Encryption).
+/// Peer connection encryption (Message Stream Encryption).
 pub mod mse;
 mod peer_connection;
 mod peer_info_reader;

@@ -175,9 +175,10 @@ pub trait TorrentStorage: Send + Sync {
     /// This is used to make the underlying object useless when e.g. pausing the torrent.
     fn take(&self) -> anyhow::Result<Box<dyn TorrentStorage>>;
 
-    /// MAGLEV PATCH (hunk 25): drops the open handle of one file, so the next write re-opens (and
+    /// Drops the open handle of one file, so the next write re-opens (and
     /// re-creates) it by path. Without it a handle to a file deleted from outside keeps writing to the
-    /// deleted inode. The default does nothing (a storage with no handles).
+    /// deleted inode. The default does nothing (a storage with no handles). The wrappers in
+    /// `storage/middleware` (feature `storage_middleware`) do not forward it.
     fn close_file(&self, _file_id: usize) -> anyhow::Result<()> {
         Ok(())
     }
@@ -236,7 +237,7 @@ impl<U: TorrentStorage + ?Sized> TorrentStorage for Box<U> {
     }
 
     fn close_file(&self, file_id: usize) -> anyhow::Result<()> {
-        (**self).close_file(file_id) // MAGLEV PATCH (hunk 25)
+        (**self).close_file(file_id)
     }
 }
 

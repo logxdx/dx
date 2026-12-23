@@ -119,7 +119,7 @@ pub struct Session {
     dht: Option<Dht>,
     pub(crate) connector: Arc<StreamConnector>,
     pub(crate) reqwest_client: reqwest::Client,
-    // MAGLEV PATCH: web seed URLs come from torrent files and magnet links nobody vetted, so the embedder can hand
+    // Web seed URLs come from torrent files and magnet links nobody vetted, so the embedder can hand
     // the workers a client of its own (public hosts only); None keeps `reqwest_client`.
     pub(crate) web_seed_client: Option<reqwest::Client>,
     pub(crate) web_seed_url_ok: Option<WebSeedUrlCheck>,
@@ -155,7 +155,7 @@ pub struct Session {
     #[cfg(feature = "disable-upload")]
     _disable_upload: bool,
     pub ipv4_only: bool,
-    /// MAGLEV PATCH: incoming connection counters.
+    /// Incoming connection counters.
     pub(crate) maglev_incoming: crate::maglev_diag::IncomingDiagAtomic,
     pub peer_limit: Option<usize>,
     client_name_and_version: String,
@@ -324,7 +324,7 @@ pub struct AddTorrentOptions {
     #[serde(default)]
     pub disable_web_seeds: bool,
 
-    /// MAGLEV PATCH (hunk 27): an included file that does not exist is left missing by
+    /// An included file that does not exist is left missing by
     /// `FilesystemStorage::init` (opened lazily, created by its first write) instead of being created
     /// empty. Not persisted: it only applies to this add.
     #[serde(skip)]
@@ -428,7 +428,7 @@ impl SessionPersistenceConfig {
     }
 }
 
-/// MAGLEV PATCH: see `SessionOptions::web_seed_url_ok`.
+/// See `SessionOptions::web_seed_url_ok`.
 pub type WebSeedUrlCheck = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// Configuration for the DHT subsystem.
@@ -472,11 +472,11 @@ pub struct SessionOptions {
     /// and persisted.
     pub disable_web_seeds: bool,
 
-    /// MAGLEV PATCH: the HTTP client the web seed workers use instead of the session's own. It must refuse local
+    /// The HTTP client the web seed workers use instead of the session's own. It must refuse local
     /// addresses itself (resolver and redirects), because a seed URL is chosen by whoever made the torrent.
     pub web_seed_client: Option<reqwest::Client>,
 
-    /// MAGLEV PATCH: asked before a worker requests anything from a web seed URL, including URLs restored from an
+    /// Asked before a worker requests anything from a web seed URL, including URLs restored from an
     /// earlier run. An IP literal never reaches a resolver, so the client can't vet those itself.
     pub web_seed_url_ok: Option<WebSeedUrlCheck>,
 
@@ -533,9 +533,11 @@ pub struct SessionOptions {
     /// peer extended handshakes. Defaults to "rqbit X.Y.Z".
     pub client_name_and_version: Option<String>,
 
-    /// MAGLEV PATCH (hunk 27, see MAGLEV_PATCH.md): torrents whose files were deleted while the app was
+    /// Torrents whose files were deleted while the app was
     /// closed. When the persisted session is restored they are added paused, and `FilesystemStorage::init`
-    /// leaves their missing files missing instead of creating them empty.
+    /// leaves their missing files missing instead of creating them empty. The embedder finds them by
+    /// checking each persisted torrent's files against its saved bitfield before the session starts,
+    /// then asks the user what to do. A torrent re-added later (recheck, move) creates its files as before.
     pub hold_on_restore: HashSet<Id20>,
 }
 
@@ -568,7 +570,7 @@ impl Default for SessionOptions {
             disable_local_service_discovery: false,
             ipv4_only: false,
             client_name_and_version: None,
-            hold_on_restore: HashSet::new(), // MAGLEV PATCH (hunk 27)
+            hold_on_restore: HashSet::new(),
         }
     }
 }
@@ -599,7 +601,7 @@ pub(crate) struct CheckedIncomingConnection {
     pub writer: BoxAsyncWrite,
     pub read_buf: ReadBuf,
     pub handshake: Handshake,
-    /// MAGLEV PATCH: the peer's handshake came over an encrypted stream.
+    /// The peer's handshake came over an encrypted stream.
     pub maglev_encrypted: bool,
 }
 
@@ -640,7 +642,7 @@ impl Session {
                 .peer_id
                 .unwrap_or_else(|| generate_azereus_style(*b"rQ", crate_version!()));
             let token = opts.cancellation_token.take().unwrap_or_default();
-            let hold_on_restore = std::mem::take(&mut opts.hold_on_restore); // MAGLEV PATCH (hunk 27)
+            let hold_on_restore = std::mem::take(&mut opts.hold_on_restore);
 
             #[cfg(feature = "disable-upload")]
             if opts.disable_upload {
@@ -785,7 +787,11 @@ impl Session {
                     b
                 };
 
-                // Maglev: HTTP/1.1 only (hunk H1 in MAGLEV_PATCH.md).
+                // HTTP/1.1 only. The embedder turns on reqwest's `http2` feature for its own
+                // downloads and cargo features unify, so without this the session's client (https
+                // trackers, the default web seed client, blocklist loads) would offer h2 in the TLS
+                // handshake. Some Cloudflare sites refuse an HTTP/2 client that isn't a browser, and
+                // this client has no way back to HTTP/1.1.
                 builder
                     .http1_only()
                     .user_agent(&client_name_and_version)
@@ -800,7 +806,8 @@ impl Session {
                     utp_socket: listen_result.as_ref().and_then(|l| l.utp_socket.clone()),
                     bind_device: bind_device.clone(),
                     ipv4_only: opts.ipv4_only,
-                    // MAGLEV PATCH: peer connection encryption, one context per session.
+                    // Peer connection encryption, one context per session (`Disable` when
+                    // `connect` is unset).
                     maglev_mse: Arc::new(crate::mse::MseContext::new(
                         opts.connect
                             .as_ref()
@@ -961,11 +968,11 @@ impl Session {
                                 Some(st) => {
                                     let (id, st) = st?;
                                     let span = add_torrent_span(st.info_hash());
-                                    let held = hold_on_restore.contains(st.info_hash()); // MAGLEV PATCH (hunk 27)
+                                    let held = hold_on_restore.contains(st.info_hash());
                                     let (add_torrent, mut opts) = st.into_add_torrent()?;
                                     opts.preferred_id = Some(id);
                                     if held {
-                                        // MAGLEV PATCH (hunk 27): stopped, and its deleted files are not made again.
+                                        // Stopped, and its deleted files are not made again.
                                         opts.paused = true;
                                         opts.keep_missing_files = true;
                                     }
@@ -1015,9 +1022,9 @@ impl Session {
             bail!("Incoming ip {incoming_ip} is not in allowlist");
         }
 
-        // MAGLEV PATCH: count incoming connections and whether their first bytes were a BitTorrent handshake.
+        // Count incoming connections and whether their first bytes were a BitTorrent handshake.
         self.maglev_incoming.accepted(kind);
-        // MAGLEV PATCH: the handshake is plain or encrypted, as the session's policy allows. The
+        // The handshake is plain or encrypted, as the session's policy allows. The
         // torrents' hashes are read only once an encrypted peer reaches the step that needs them.
         let accepted = crate::mse::policy::accept_incoming(
             self.connector.maglev_mse(),
@@ -1134,7 +1141,7 @@ impl Session {
         pf.run_forever().await
     }
 
-    /// MAGLEV PATCH: incoming connections since the session started, and how their handshakes went.
+    /// Incoming connections since the session started, and how their handshakes went.
     pub fn maglev_incoming_diag(&self) -> crate::maglev_diag::IncomingDiag {
         self.maglev_incoming.snapshot()
     }
@@ -1485,7 +1492,7 @@ impl Session {
                     peer_read_write_timeout: peer_opts.read_write_timeout,
                     peer_max_request_window: peer_opts.max_request_window,
                     allow_overwrite: opts.overwrite,
-                    keep_missing_files: opts.keep_missing_files, // MAGLEV PATCH (hunk 27)
+                    keep_missing_files: opts.keep_missing_files,
                     output_folder,
                     ratelimits: opts.ratelimits,
                     initial_peers: opts.initial_peers.clone().unwrap_or_default(),
@@ -1497,12 +1504,12 @@ impl Session {
                 session: Arc::downgrade(self),
                 magnet_name: name,
                 client_name_and_version: self.client_name_and_version.clone(),
-                file_priority_order: Default::default(), // MAGLEV PATCH
-                ratelimits_override: Default::default(), // MAGLEV PATCH
-                maglev_no_seed: Default::default(), // MAGLEV PATCH (hunk 33)
-                web_seeds: WebSeeds::new(web_seeds, opts.disable_web_seeds, self.disable_web_seeds), // MAGLEV PATCH
-                trackers_override: Default::default(), // MAGLEV PATCH (T2)
-                init_only_files: parking_lot::Mutex::new(only_files.clone()), // MAGLEV PATCH (hunk 25)
+                file_priority_order: Default::default(),
+                ratelimits_override: Default::default(),
+                maglev_no_seed: Default::default(),
+                web_seeds: WebSeeds::new(web_seeds, opts.disable_web_seeds, self.disable_web_seeds),
+                trackers_override: Default::default(),
+                init_only_files: parking_lot::Mutex::new(only_files.clone()),
             });
 
             let initializing = Arc::new(TorrentStateInitializing::new(
@@ -1655,7 +1662,7 @@ impl Session {
         announce: bool,
     ) -> Option<PeerStream> {
         let is_private = t.with_metadata(|m| m.info.info().private).unwrap_or(false);
-        // MAGLEV PATCH (T4): the user-edited list when there is one.
+        // The user-edited list when there is one.
         let trackers: Vec<url::Url> = {
             let edited = t.shared().trackers_override.lock();
             let current = edited.as_ref().unwrap_or(&t.shared().trackers);
@@ -1772,7 +1779,7 @@ impl Session {
         Ok(())
     }
 
-    /// MAGLEV PATCH (hunk 24): `ManagedTorrent::remove_files_data`, then the persisted metadata
+    /// `ManagedTorrent::remove_files_data`, then the persisted metadata
     /// (the include set) is refreshed like `update_only_files` does. The torrent must be paused.
     pub async fn remove_files_data(
         self: &Arc<Self>,

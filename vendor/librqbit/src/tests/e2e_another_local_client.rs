@@ -86,7 +86,7 @@ async fn test_tcp_with_another_client() {
 // The canary file is created from librqbit_utp, then served from the other torrent client:
 // cargo run --release --example create_canary_file /tmp/canary_4096m 4096
 //
-// MAGLEV PATCH: E2E_ENCRYPTION=prefer|require|disable picks our encryption policy (default
+// E2E_ENCRYPTION=prefer|require|disable picks our encryption policy (default
 // disable), to check the handshake against a client set to require encryption. With prefer or
 // require the test also checks that the peer's handshake came over an encrypted stream.
 fn maglev_encryption_from_env() -> crate::mse::Policy {

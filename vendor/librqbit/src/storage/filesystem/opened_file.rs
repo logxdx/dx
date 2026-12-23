@@ -176,8 +176,9 @@ impl OpenedFile {
         }
     }
 
-    /// MAGLEV PATCH (hunk 25, see MAGLEV_PATCH.md): a file that is not opened yet. It is opened on first
-    /// use (`lock_or_open`) by its path. Used for files the user skipped.
+    /// A file that is not opened yet. It is opened on first
+    /// use (`lock_or_open`) by its path. Used for files the user skipped, and for missing files held on
+    /// restore (`keep_missing_files`).
     pub fn new_lazy(path: PathBuf) -> Self {
         Self {
             file: RwLock::new(OpenedFileLocked {
@@ -189,14 +190,14 @@ impl OpenedFile {
         }
     }
 
-    /// MAGLEV PATCH (hunk 25): drops the open handle but keeps the path, so the next `lock_or_open`
+    /// Drops the open handle but keeps the path, so the next `lock_or_open`
     /// opens (and, for writes, creates) the file by path again. Waits for readers and writers that
     /// hold the handle. A no-op for a padding file or a file that was taken on pause.
     pub fn close(&self) {
         self.file.write().fd = None;
     }
 
-    /// MAGLEV PATCH (hunk 25): opens the file by its path when it has no handle. `create` makes a
+    /// Opens the file by its path when it has no handle. `create` makes a
     /// missing file (and its folders); without it a missing file is an error. A file with no path
     /// (padding, or the old storage after `take`) stays closed and gives `FsFileIsNone`.
     fn reopen(&self, create: bool) -> anyhow::Result<()> {
@@ -224,7 +225,7 @@ impl OpenedFile {
         Ok(())
     }
 
-    /// MAGLEV PATCH (hunk 25): `lock_read`, but a closed file is opened first. Writes pass
+    /// `lock_read`, but a closed file is opened first. Writes pass
     /// `create = true`; reads and truncation pass `false` so they never make an empty file appear.
     pub fn lock_or_open(&self, create: bool) -> anyhow::Result<impl Deref<Target = File>> {
         if self.file.read().fd.is_none() {

@@ -1,9 +1,9 @@
-// MAGLEV PATCH: when to encrypt, the plain redial, and the limits around it.
+// When to encrypt, the plain redial, and the limits around it.
 // The redial and plain-detection logic is adapted from rqbit's "feat(mse): Message Stream
 // Encryption (MSE) support" by lingdianshiren (commit 9b7877cbd884f77c8923e81287b6ed4bf2b2c67f,
 // `connect_with_handshake` and `accept_with_handshake` in crates/librqbit/src/stream_connect.rs),
 // Apache License 2.0. The per-address memory, the incoming limiter and the callback timing are
-// Maglev's.
+// new here.
 
 //! When to encrypt a peer connection, and what to do when the other side can't.
 //!

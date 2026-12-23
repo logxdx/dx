@@ -16,7 +16,7 @@ pub struct TorrentStatePaused {
     pub(crate) streams: Arc<TorrentStreams>,
 }
 
-/// MAGLEV PATCH (hunk 24): what `TorrentStatePaused::remove_files_data` did.
+/// What `TorrentStatePaused::remove_files_data` did.
 pub struct RemovedFilesData {
     /// Verified bytes the removed files held.
     pub freed_bytes: u64,
@@ -36,7 +36,7 @@ impl TorrentStatePaused {
         self.chunk_tracker.get_hns()
     }
 
-    /// MAGLEV PATCH (hunk 25): the bytes of `files` are gone or no longer trusted, but the files stay in
+    /// The bytes of `files` are gone or no longer trusted, but the files stay in
     /// the selection. Their pieces (boundary pieces included) lose their have bits and are queued again,
     /// and each file's open handle is dropped so the next write re-creates it by path. Returns the
     /// verified bytes the files held. Nothing is deleted from disk.
@@ -57,12 +57,20 @@ impl TorrentStatePaused {
         Ok(freed)
     }
 
-    /// MAGLEV PATCH (hunk 24): drops the data of `remove` (see MAGLEV_PATCH.md).
+    /// Drops the data of `remove`.
     ///
     /// Order: chunk tracker first (selection, have bits, per-file bytes, totals), then the files on
     /// disk, then a flush of the persisted bitfield. Each removed file is first cut to length 0 through
     /// its open handle, so the space returns at once even if a descriptor outlives the unlink, and then
     /// unlinked. A file that is already gone is not an error. Subfolders left empty are removed.
+    ///
+    /// Boundary pieces (shared with a kept file) lose their have bits too: they cannot be verified
+    /// without the deleted bytes, so they download again, rewriting the kept file's bytes unchanged. The
+    /// removed file's share of such a piece is written too (a piece is one write stream); it lands in the
+    /// unlinked inode, whose descriptor the storage keeps (`take()` hands descriptors over on
+    /// pause/unpause), and vanishes when the torrent is dropped. After a restart `init` may create an
+    /// empty file at that path again and a boundary download can leave up to one piece of bytes in it;
+    /// the file is not selected, so nothing else is downloaded into it.
     pub(crate) fn remove_files_data(
         &mut self,
         new_only_files: &HashSet<usize>,

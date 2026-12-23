@@ -114,7 +114,7 @@ pub(crate) struct ManagedTorrentOptions {
     pub peer_read_write_timeout: Option<Duration>,
     pub peer_max_request_window: Option<usize>,
     pub allow_overwrite: bool,
-    /// MAGLEV PATCH (hunk 27): see `AddTorrentOptions::keep_missing_files`.
+    /// See `AddTorrentOptions::keep_missing_files`.
     pub keep_missing_files: bool,
     pub output_folder: PathBuf,
     pub ratelimits: LimitsConfig,
@@ -198,26 +198,40 @@ pub struct ManagedTorrentShared {
 
     pub(crate) client_name_and_version: String,
 
-    // MAGLEV PATCH: user-chosen download order of file indices (see MAGLEV_PATCH.md).
+    // User-chosen download order of file indices. Upstream always downloads files sorted by file
+    // name; the embedder's "Download first" changes the order at run time.
+    // `ChunkTracker::iter_queued_pieces` walks `TorrentStateLocked::file_priorities` in list order, so
+    // replacing that list is enough. The list is rebuilt every time the torrent goes live, and
+    // `TorrentStateLive::new` only has `paused.shared` (not the `ManagedTorrent`), so the order is kept here.
     // Read when the torrent goes live; None means "keep the default sort by file name".
     pub(crate) file_priority_order: parking_lot::Mutex<Option<Vec<usize>>>,
 
-    // MAGLEV PATCH: per-torrent speed limits chosen by the user (see MAGLEV_PATCH.md).
+    // Per-torrent speed limits chosen by the user. The live limiter is built once, from the immutable
+    // `options.ratelimits`, when the live state is created; the embedder changes limits at run time, so
+    // the choice is kept here (for the same reason as `file_priority_order`) and the live limiter is
+    // updated in place.
     // Read when the torrent goes live; None means "use `options.ratelimits`".
     pub(crate) ratelimits_override: parking_lot::Mutex<Option<LimitsConfig>>,
 
-    // MAGLEV PATCH (hunk 33, "Stop when done"): once every selected piece is in, no piece data is sent to any peer.
+    // "Stop when done": once every selected piece is in, no piece data is sent to any peer.
     // Read on every chunk the writer sends, so it holds from the finishing piece on, whatever the embedder's
-    // own planning loop is doing.
+    // own planning loop is doing. That loop stops a finished torrent, but it runs about once a second and
+    // can wait longer on its own lock (a move, a recheck); peers that already had us unchoking them would
+    // keep pulling pieces in that gap. Kept in the shared state so it holds across pause and live.
     pub(crate) maglev_no_seed: std::sync::atomic::AtomicBool,
 
     /// The web seeds (BEP 19) of the torrent.
-    pub(crate) web_seeds: crate::webseed::WebSeeds, // MAGLEV PATCH (webseed backport)
-    // MAGLEV PATCH (T1): tracker list edited by the user (see MAGLEV_PATCH.md).
-    // `trackers` above never changes; `None` here means "use `trackers`".
+    pub(crate) web_seeds: crate::webseed::WebSeeds,
+    // Tracker list edited by the user. `trackers` above is filled once in `add_torrent` and never
+    // changes; it is handed to `TrackerComms::start` as a fixed set each time a peer stream is built
+    // (`Session::make_peer_rx_managed_torrent`), so an edit takes effect on the next start or unpause.
+    // `None` here means "use `trackers`"; `Some(empty)` means no trackers.
+    // Not persisted: the session JSON still stores `trackers`, so the embedder keeps its own edits and
+    // applies them again after every restore, recheck and move.
     pub(crate) trackers_override: parking_lot::Mutex<Option<HashSet<url::Url>>>,
-    // MAGLEV PATCH (hunk 25): the include set the next storage `init` opens files for. Set just before
-    // `create_and_init` (`Session::add_torrent`, and the restart from the error state in `start`).
+    // The include set the next storage `init` opens files for. Set just before
+    // `create_and_init` (`Session::add_torrent`, and the restart from the error state in `start`);
+    // it lives here because `StorageFactory::create_and_init(shared, metadata)` has no room for it.
     // `None` means every file.
     pub(crate) init_only_files: parking_lot::Mutex<Option<Vec<usize>>>,
 }
@@ -279,43 +293,51 @@ impl ManagedTorrent {
         self.locked.read().only_files.clone()
     }
 
-    /// MAGLEV PATCH: sets the order in which files are downloaded (file indices, most urgent first).
+    /// Sets the order in which files are downloaded (file indices, most urgent first).
     ///
     /// Indices that are out of range or repeated are ignored, and files missing from `order` are
     /// tried after the listed ones, in index order. The order is stored so that it also applies the
     /// next time the torrent goes live (after pause, or after initializing); if the torrent is live
     /// now, the live list is replaced at once.
+    ///
+    /// The order only changes which file's pieces are requested first: it does not weight bandwidth,
+    /// pieces already requested are not cancelled, and files outside `only_files` are still skipped
+    /// wherever they sit in the list.
     pub fn set_file_priority_order(&self, order: Vec<usize>) {
+        // Store first, then `live()` (which takes `locked.read()`). A concurrent paused-to-live
+        // transition holds `locked.write()` while it builds the live state, so either the new live
+        // state reads the stored order, or `live()` waits for it and then updates it.
         *self.shared.file_priority_order.lock() = Some(order.clone());
         if let Some(live) = self.live() {
             live.set_file_priority_order(order);
         }
     }
 
-    /// MAGLEV PATCH: sets this torrent's own speed limits (`None` = no per-torrent limit in that direction).
+    /// Sets this torrent's own speed limits (`None` = no per-torrent limit in that direction).
     ///
     /// The limits are stored so that they also apply the next time the torrent goes live (after pause,
     /// or after initializing); if the torrent is live now, its limiter is updated at once. The session
     /// limits (`Session::ratelimits`) still apply on top of these.
     pub fn set_ratelimits(&self, cfg: LimitsConfig) {
+        // Same ordering as `set_file_priority_order`, for the same race with going live.
         *self.shared.ratelimits_override.lock() = Some(cfg);
         if let Some(live) = self.live() {
             live.set_ratelimits(cfg);
         }
     }
 
-    /// MAGLEV PATCH (hunk 33): `true` stops all upload of this torrent once it is finished: no peer is unchoked
+    /// `true` stops all upload of this torrent once it is finished: no peer is unchoked
     /// after that, piece requests are dropped, and chunks already queued are not written. Downloading is untouched.
     pub fn set_maglev_no_seed(&self, on: bool) {
         self.shared.maglev_no_seed.store(on, Ordering::Release);
     }
 
-    /// MAGLEV PATCH (hunk 33): the value `set_maglev_no_seed` last stored.
+    /// The value `set_maglev_no_seed` last stored.
     pub fn maglev_no_seed(&self) -> bool {
         self.shared.maglev_no_seed.load(Ordering::Acquire)
     }
 
-    /// MAGLEV PATCH (T3): the announce URLs this torrent uses now, sorted. It is the edited list when
+    /// The announce URLs this torrent uses now, sorted. It is the edited list when
     /// `set_trackers` was called, otherwise the list the torrent was added with.
     pub fn trackers(&self) -> Vec<String> {
         let mut v: Vec<String> = match &*self.shared.trackers_override.lock() {
@@ -326,11 +348,14 @@ impl ManagedTorrent {
         v
     }
 
-    /// MAGLEV PATCH (T3): replaces the announce URLs. Entries that do not parse as URLs are dropped.
+    /// Replaces the announce URLs. Entries that do not parse as URLs are dropped.
     ///
-    /// The new list is read by `Session::make_peer_rx_managed_torrent` (T4), which runs each time the
+    /// The new list is read by `Session::make_peer_rx_managed_torrent`, which runs each time the
     /// torrent is started or unpaused. A torrent that is live keeps announcing to the old list until it
     /// is paused and unpaused; the caller does that when it wants the change to take effect at once.
+    ///
+    /// Takes strings so callers need no `url` dependency. A private torrent announces to only one
+    /// tracker picked from the set (`make_peer_rx`), so the embedder does not edit a private torrent's list.
     pub fn set_trackers(&self, urls: Vec<String>) {
         let set: HashSet<url::Url> = urls
             .iter()
@@ -339,9 +364,14 @@ impl ManagedTorrent {
         *self.shared.trackers_override.lock() = Some(set);
     }
 
-    /// MAGLEV PATCH (hunk 25, see MAGLEV_PATCH.md): drops the open handle of file `idx`, so the next
+    /// Drops the open handle of file `idx`, so the next
     /// write re-opens (re-creates) it by path. Works while the torrent is initializing, paused or live;
     /// in any other state there is no storage and it does nothing.
+    ///
+    /// A file deleted from outside keeps its open handle to the deleted inode, so writes would vanish
+    /// into it; the embedder calls this for every included file it finds gone. The live storage is the
+    /// same `Box<dyn TorrentStorage>` that `TorrentStatePaused::files` hands over on unpause, so a closed
+    /// handle stays closed across pause and unpause.
     pub fn close_file(&self, idx: usize) -> anyhow::Result<()> {
         let g = self.locked.read();
         match &g.state {
@@ -528,7 +558,7 @@ impl ManagedTorrent {
                 }
                 ManagedTorrentState::Error(_) => {
                     let metadata = t.metadata.load_full().expect("TODO");
-                    *t.shared.init_only_files.lock() = g.only_files.clone(); // MAGLEV PATCH (hunk 25)
+                    *t.shared.init_only_files.lock() = g.only_files.clone();
                     let initializing = Arc::new(TorrentStateInitializing::new(
                         t.shared.clone(),
                         metadata.clone(),
@@ -745,10 +775,11 @@ impl ManagedTorrent {
         Ok(())
     }
 
-    /// MAGLEV PATCH (hunk 25, see MAGLEV_PATCH.md): the data of `files` is gone or no longer trusted.
+    /// The data of `files` is gone or no longer trusted.
     /// Clears the have bits of every piece that overlaps them (boundary pieces too), keeps the files in the
     /// selection so they download again, and drops their open handles. Returns the verified bytes they held.
     /// Only works while the torrent is paused; the caller pauses a live torrent first and starts it again.
+    /// Nothing is deleted from disk ("Download again").
     pub fn forget_files_data(&self, files: &HashSet<usize>) -> anyhow::Result<u64> {
         let metadata = self.metadata.load();
         let metadata = metadata.as_ref().context("torrent is not resolved")?;
@@ -770,13 +801,23 @@ impl ManagedTorrent {
         }
     }
 
-    /// MAGLEV PATCH (hunk 24, see MAGLEV_PATCH.md): deletes the data of `remove` and stops downloading
+    /// Deletes the data of `remove` and stops downloading
     /// those files. Returns the verified bytes they held.
     ///
+    /// `update_only_files` alone only deselects: it never forgets pieces already had and never deletes a
+    /// file. The have bits must go too, or fast resume would claim bytes that are gone (and, since it
+    /// clears the whole bitfield when one checked piece fails, force a full recheck).
+    ///
     /// Only works while the torrent is paused (the caller pauses a live torrent first and starts it
-    /// again afterwards), because a live torrent has pieces in flight and open writers on the files.
+    /// again afterwards, unless no file is left selected: then there is nothing to download and it
+    /// stays paused), because a live torrent has pieces in flight and open writers on the files, and a
+    /// failed chunk write is fatal to the torrent.
     /// The selection shrinks by `remove`, and may become empty: `Some(vec![])` means "download nothing" (only
-    /// `None` means every file), so it must never be turned back into `None`. The chunk tracker
+    /// `None` means every file), so it must never be turned back into `None`. An empty set survives a
+    /// restart: the session JSON stores `[]`, `into_add_torrent` hands back `Some(vec![])` and
+    /// `compute_selected_pieces` selects no piece (only a magnet's `so=` reads `[]` as "none given", and
+    /// that form is used only when no `.torrent` bytes are stored; see
+    /// `session_persistence::tests::test_empty_only_files_round_trip`). The chunk tracker
     /// and the persisted bitfield are updated before the files are deleted, so if deleting fails
     /// part-way the error is returned but the torrent already agrees with what is on disk.
     pub fn remove_files_data(&self, remove: &HashSet<usize>) -> anyhow::Result<u64> {

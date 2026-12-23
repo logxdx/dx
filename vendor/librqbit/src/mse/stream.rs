@@ -2,7 +2,7 @@
 // Upstream: "feat(mse): Message Stream Encryption (MSE) support" by lingdianshiren,
 // commit 9b7877cbd884f77c8923e81287b6ed4bf2b2c67f, crates/librqbit/src/mse/stream.rs.
 // Licensed under the Apache License, Version 2.0 (see LICENSE in this crate).
-// Maglev changes: the writer no longer buffers ciphertext. Upstream's writer, on a
+// Changes from upstream: the writer no longer buffers ciphertext. Upstream's writer, on a
 // retry with ciphertext pending, flushed it and reported the *new* buffer as written,
 // so a caller that dropped a pending write and wrote different bytes lost those bytes.
 // This writer keeps keystream instead and only uses up what the inner writer accepted.

@@ -3,6 +3,9 @@
 //!
 //! The Hoffman style HTTP seeds of BEP 17 (`httpseeds`) are a different
 //! protocol and are not supported: that key is ignored.
+//!
+//! `url-list` sits outside the info dictionary, so it never changes the info hash.
+//! From rqbit's web seed pull request, <https://github.com/ikatson/rqbit/pull/739>.
 
 use std::fmt;
 

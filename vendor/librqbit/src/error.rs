@@ -41,7 +41,8 @@ pub enum Error {
     #[error("error reading: {0:#}")]
     Read(#[source] std::io::Error),
 
-    // MAGLEV PATCH: peer connection encryption.
+    // Peer connection encryption. `maglev_diag::classify` sorts `EncryptionRefused` into
+    // `Outcome::EncryptionRefused`; the incoming counters count `EncryptionBusy` as `shed`.
     /// Encryption is required and this peer did not do it.
     #[error("peer did not encrypt and encryption is required")]
     EncryptionRefused,

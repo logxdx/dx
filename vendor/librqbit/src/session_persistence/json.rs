@@ -136,6 +136,8 @@ impl JsonSessionPersistenceStore {
         }
 
         let st = SerializedTorrent {
+            // The list the torrent was added with, not `trackers_override`: run-time tracker edits are
+            // not persisted here, the embedder stores and re-applies them itself.
             trackers: torrent
                 .shared()
                 .trackers

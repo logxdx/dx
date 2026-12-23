@@ -35,12 +35,13 @@ use crate::{
 
 pub trait PeerConnectionHandler {
     fn on_connected(&self, _connection_time: Duration) {}
-    /// MAGLEV PATCH: which transport won the outgoing connect race (counted per torrent).
+    /// Which transport won the outgoing connect race (counted per torrent).
     fn maglev_on_connect_kind(&self, _kind: ConnectionKind) {}
-    /// MAGLEV PATCH: the peer's handshake was accepted; `encrypted` says how the stream runs,
+    /// The peer's handshake was accepted; `encrypted` says how the stream runs,
     /// `fell_back` that an encrypted try failed first and this is the plain redial.
     fn maglev_on_encrypted(&self, _encrypted: bool, _fell_back: bool) {}
-    /// MAGLEV PATCH: false for a peer reached over mobile data: it is never unchoked and gets no piece data.
+    /// False for a peer reached over mobile data, and for every peer of a finished torrent set to stop
+    /// when done: it is never unchoked and gets no piece data.
     fn maglev_upload_allowed(&self) -> bool {
         true
     }
@@ -200,7 +201,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
         // What the peer supports is in the peer's handshake, not in ours.
         let handshake_supports_extended = incoming.handshake.supports_extended();
 
-        // MAGLEV PATCH: peer connection encryption.
+        // Peer connection encryption.
         self.handler
             .maglev_on_encrypted(incoming.maglev_encrypted, false);
         self.handler
@@ -234,7 +235,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             .connect_timeout
             .unwrap_or_else(|| Duration::from_secs(10));
 
-        // MAGLEV PATCH: connect and send our handshake, encrypted or plain as the session's
+        // Connect and send our handshake, encrypted or plain as the session's
         // policy says, with at most one plain redial. The callback runs right after each socket
         // opens, before any handshake byte, so the half-open slot is freed and the connect
         // counted exactly when they were before encryption existed.
@@ -270,8 +271,9 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             let h = match read_buf.read_handshake(&mut read, rwtimeout).await {
                 Ok(h) => h,
                 Err(e) => {
-                    // MAGLEV PATCH: the memory said plain and plain failed too; the peer may
+                    // The memory said plain and plain failed too; the peer may
                     // have switched to requiring encryption, so the next try is encrypted.
+                    // (`connect_outgoing` itself forgets on a failed connect or handshake write.)
                     if plain_from_memory {
                         mse.forget(self.addr);
                     }
@@ -292,7 +294,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                 return Err(Error::ConnectingToOurselves);
             }
 
-            // MAGLEV PATCH: peer connection encryption.
+            // Peer connection encryption.
             self.handler.maglev_on_encrypted(encrypted, fell_back);
             if fell_back {
                 mse.plain_worked(self.addr, Instant::now());
@@ -375,8 +377,8 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                 trace!("sent bitfield");
             }
 
-            // MAGLEV PATCH: a peer on mobile data stays choked (the state every connection starts in), so it never
-            // asks for pieces in the first place.
+            // A peer on mobile data (or of a finished stop-when-done torrent) stays choked, the state
+            // every connection starts in, so it never asks for pieces in the first place.
             if self.handler.maglev_upload_allowed() {
                 let len = Message::Unchoke.serialize(&mut *write_buf, &Default::default)?;
                 with_timeout(
@@ -441,8 +443,9 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                         Message::Extended(ExtendedMessage::UtPex(ut_pex.as_borrowed()))
                             .serialize(&mut *write_buf, ext_msg_ids)?
                     }
-                    // MAGLEV PATCH: the last guard: piece data is never written to a peer on mobile data, whoever
-                    // queued it.
+                    // The last guard: piece data is never written to a peer on mobile data, whoever
+                    // queued it, nor by a finished stop-when-done torrent (this drops chunks queued
+                    // before it finished).
                     WriterRequest::ReadChunkRequest(_) if !self.handler.maglev_upload_allowed() => {
                         continue;
                     }

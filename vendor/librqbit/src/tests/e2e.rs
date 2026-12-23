@@ -378,7 +378,7 @@ async fn _test_e2e_download(mode: ListenerMode, drop_checks: &DropChecks) {
     }
 }
 
-// MAGLEV PATCH: peer connection encryption end to end. One seeder and one leecher on loopback,
+// Peer connection encryption end to end. One seeder and one leecher on loopback,
 // each with its own policy, for every pair over TCP and the two encrypting pairs over uTP. Over
 // TCP the leecher dials a tap that forwards both ways and keeps every byte, so the test can check
 // what was on the wire.

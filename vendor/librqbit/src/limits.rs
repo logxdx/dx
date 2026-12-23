@@ -12,14 +12,19 @@ pub struct LimitsConfig {
     pub download_bps: Option<NonZeroU32>,
 }
 
-/// MAGLEV PATCH: largest single `until_n_ready` request librqbit makes (one BitTorrent chunk,
-/// `librqbit_core::constants::CHUNK_SIZE` = 16 KiB). The burst must never be below this or governor
-/// returns `InsufficientCapacity`.
+/// Largest single `until_n_ready` request librqbit makes (one BitTorrent chunk,
+/// `librqbit_core::constants::CHUNK_SIZE` = 16 KiB; peer download and upload, and each web seed chunk).
+/// The burst must never be below this or governor returns `InsufficientCapacity`
+/// (<https://docs.rs/governor/0.10.0/governor/struct.RateLimiter.html>: `until_n_ready` fails when n > capacity).
+/// A consequence: a per-torrent limit under 16 KiB/s would refuse every request and end the peer
+/// task, so the embedder raises smaller non-zero limits to 16 KiB/s before setting them.
 pub const CHUNK_MAX: u32 = 16 * 1024;
 
-/// MAGLEV PATCH: token-bucket burst for a limit of `bps` bytes per second.
-/// `Quota::per_second(bps)` alone allows a full second of burst, which made a 512 KB/s limit peak near
-/// 1 MB/s. The burst is `max(CHUNK_MAX, bps / 8)` (about 125 ms of traffic), clamped to `bps`.
+/// Token-bucket burst for a limit of `bps` bytes per second.
+/// `Quota::per_second(bps)` alone allows a full second of burst, which made a 512 KB/s limit average
+/// 630 KB/s with peaks near 1 MB/s. The burst is `max(CHUNK_MAX, bps / 8)` (about 125 ms of traffic),
+/// clamped to `bps`. Session and per-torrent limits share `Limit`, so both get it.
+/// See <https://docs.rs/governor/0.10.0/governor/struct.Quota.html> (`per_second`, `allow_burst`).
 pub fn burst_for(bps: NonZeroU32) -> NonZeroU32 {
     let b = CHUNK_MAX.max(bps.get() / 8).min(bps.get());
     NonZeroU32::new(b).unwrap_or(bps)

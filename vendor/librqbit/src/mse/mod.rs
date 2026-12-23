@@ -2,7 +2,7 @@
 // Upstream: "feat(mse): Message Stream Encryption (MSE) support" by lingdianshiren,
 // commit 9b7877cbd884f77c8923e81287b6ed4bf2b2c67f, crates/librqbit/src/mse/mod.rs.
 // Licensed under the Apache License, Version 2.0 (see LICENSE in this crate).
-// Maglev changes:
+// Changes from upstream:
 // - The pad, VC and req1 scans read into a buffer (one read takes up to a full pad) instead
 //   of one byte per await; bytes read past the handshake are kept and replayed.
 // - Upstream's `MseMode` is replaced by `policy::Policy`; the redial and plain-detection
@@ -17,10 +17,11 @@
 //!
 //! MSE obfuscates the BitTorrent handshake and stream with RC4 and a DH-768
 //! key exchange (Azureus protocol encryption). Some peers refuse plaintext
-//! handshakes, so MSE is required to talk to them.
+//! handshakes, so MSE is required to talk to them. Released librqbit has no MSE; if a
+//! release adds it, this module can go and the hooks (`stream_connect.rs`, `session.rs`,
+//! `peer_connection.rs`) be pointed at upstream's.
 
-// The session hooks that call the policy are a separate patch; until they land, parts of
-// this module are only reached from its tests.
+// Parts of this module are only reached from its tests.
 #![allow(dead_code)]
 
 pub mod dh768;

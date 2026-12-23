@@ -31,7 +31,9 @@ pub struct SerializedTorrent {
     only_files: Option<Vec<usize>>,
     is_paused: bool,
     // The web seeds of the torrent, including the ones added at run time and without the ones
-    // removed. Missing in older state: the torrent's own.
+    // removed, so a seed removed at run time stays removed after a restart (`replace_web_seeds`
+    // is set when the list was stored). Missing in older state: the torrent's own.
+    // Only the JSON store saves these; `postgres.rs` does not set them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     web_seeds: Option<Vec<String>>,
     // Web seeds are disabled for this torrent (AddTorrentOptions::disable_web_seeds).

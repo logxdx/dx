@@ -289,12 +289,12 @@ impl PieceTracker {
         self.chunks.mark_chunk_downloaded(piece)
     }
 
-    /// MAGLEV PATCH: see `ChunkTracker::maglev_add_mobile`.
+    /// See `ChunkTracker::maglev_add_mobile`.
     pub fn maglev_add_mobile(&mut self, piece: ValidPieceIndex, n: u64) {
         self.chunks.maglev_add_mobile(piece, n);
     }
 
-    /// MAGLEV PATCH: see `ChunkTracker::maglev_take_mobile`.
+    /// See `ChunkTracker::maglev_take_mobile`.
     pub fn maglev_take_mobile(&mut self, piece: ValidPieceIndex) -> u64 {
         self.chunks.maglev_take_mobile(piece)
     }
@@ -486,7 +486,7 @@ mod tests {
             _ => panic!("Expected Reserved"),
         };
 
-        // MAGLEV PATCH: chunks from a mobile peer and one from Wi-Fi (nothing added for it).
+        // Chunks from a mobile peer and one from Wi-Fi (nothing added for it).
         tracker.maglev_add_mobile(piece, 16384);
         tracker.maglev_add_mobile(piece, 16384);
 
@@ -528,7 +528,7 @@ mod tests {
 
         assert!(tracker.is_inflight(piece));
 
-        // MAGLEV PATCH: a mobile chunk of a piece that then fails its check never counts.
+        // A mobile chunk of a piece that then fails its check never counts.
         tracker.maglev_add_mobile(piece, 16384);
 
         // Fail the piece (take_inflight + hash check fails + mark_piece_hash_failed)
@@ -616,7 +616,7 @@ mod tests {
         assert!(tracker.is_inflight(piece_a2));
         assert!(tracker.is_inflight(piece_b));
 
-        // MAGLEV PATCH: mobile chunks of a released piece are reset with it; others' stay.
+        // Mobile chunks of a released piece are reset with it; others' stay.
         tracker.maglev_add_mobile(piece_a1, 16384);
         tracker.maglev_add_mobile(piece_b, 100);
 

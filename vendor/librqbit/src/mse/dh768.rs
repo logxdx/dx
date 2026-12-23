@@ -2,7 +2,7 @@
 // Upstream: "feat(mse): Message Stream Encryption (MSE) support" by lingdianshiren,
 // commit 9b7877cbd884f77c8923e81287b6ed4bf2b2c67f, crates/librqbit/src/mse/dh768.rs.
 // Licensed under the Apache License, Version 2.0 (see LICENSE in this crate).
-// Maglev changes: `crypto_bigint::U768` instead of `Uint<12>` with 64-bit words, which is only
+// Changes from upstream: `crypto_bigint::U768` instead of `Uint<12>` with 64-bit words, which is only
 // 384 bits on 32-bit ARM, where limbs are 32 bits.
 
 //! 768-bit Diffie-Hellman key exchange for BitTorrent MSE.

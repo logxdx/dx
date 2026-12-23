@@ -32,6 +32,8 @@ impl TorrentsTableRecord {
     fn into_serialized_torrent(self) -> Option<(TorrentId, SerializedTorrent)> {
         Some((
             self.id as TorrentId,
+            // Web seeds are persisted by the JSON store only: with the `postgres` feature on, this
+            // literal would also need `web_seeds` and `disable_web_seeds`.
             SerializedTorrent {
                 info_hash: Id20::from_bytes(&self.info_hash).ok()?,
                 torrent_bytes: self.torrent_bytes.into(),
