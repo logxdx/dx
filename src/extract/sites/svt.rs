@@ -1,10 +1,122 @@
 //! SVT Play (`svtplay.se/video/<id>/...`, `/klipp/<id>`, live `/kanaler/<channel>`, `svtbarn.se`), through SVT's
 //! video player API: the HLS (CMAF) and DASH manifests and the WebVTT subtitles. Programmes cleared only for Sweden
 //! answer GEO_BLOCKED from elsewhere.
+//!
+//! Also SVT Play show pages (`svtplay.se/<show>[?tab=<season>]`, through SVT's content GraphQL API) and `svt.se`
+//! news pages (the videos named in the page's URQL data) as playlists of those videos.
 
-use crate::extract::util::{date_from_unix, host, jnum, jstr, meta, path_parts, unix_from_iso};
-use crate::extract::{ExtractError, Extracted, Format, Http, Media, Result, Subtitle, Thumbnail};
+use crate::extract::util::{date_from_unix, find_values, host, jnum, jstr, json_after, meta, path_parts, query_param, unix_from_iso};
+use crate::extract::{Entry, ExtractError, Extracted, Format, Http, Media, Playlist, Result, Subtitle, Thumbnail};
 use serde_json::Value;
+
+/// A show page on SVT Play: (slug, season tab).
+fn series(url: &str) -> Option<(String, Option<String>)> {
+    if host(url) != "svtplay.se" || video_id(url).is_some() {
+        return None;
+    }
+    let p = path_parts(url);
+    let [slug] = p.as_slice() else { return None };
+    const NAV: &[&str] = &["sok", "kategori", "kanaler", "program", "genre", "mitt-svt-play", "barn", "nyheter", "sport", "start", "tv-tabla"];
+    (!NAV.contains(&slug.as_str()) && slug.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        .then(|| (slug.clone(), query_param(url, "tab").filter(|t| !t.is_empty())))
+}
+
+/// An `svt.se` page (news, sport) whose videos are listed.
+fn svt_page(url: &str) -> Option<String> {
+    if host(url) != "svt.se" {
+        return None;
+    }
+    path_parts(url).pop().filter(|s| !s.is_empty())
+}
+
+async fn extract_series(http: &Http, url: &str, slug: &str, season: Option<&str>) -> Result<Extracted> {
+    let query = format!(
+        "{{ listablesBySlug(slugs: [\"{slug}\"]) {{ associatedContent(include: [productionPeriod, season]) {{ items {{ item {{ ... on Episode {{ videoSvtId name }} }} }} id name }} id longDescription name shortDescription }} }}"
+    );
+    let v = http.get_json(&format!("https://api.svt.se/contento/graphql?query={}", crate::extract::util::enc(&query)), &[]).await?;
+    let s = v["data"]["listablesBySlug"].get(0).cloned().ok_or_else(|| ExtractError::unavailable("SVT Play: show not found"))?;
+    let (entries, season_name) = series_entries(&s, season);
+    if entries.is_empty() {
+        return Err(ExtractError::unavailable("SVT Play: no episodes online for this show"));
+    }
+    let name = jstr(&s, &["name"]);
+    let title = match (name, season_name.or(season.map(str::to_string))) {
+        (Some(n), Some(sn)) => format!("{n} - {sn}"),
+        (Some(n), None) => n,
+        (None, sn) => sn.unwrap_or_else(|| slug.to_string()),
+    };
+    Ok(Extracted::Playlist(Playlist {
+        id: season.map(str::to_string).or_else(|| jstr(&s, &["id"])).unwrap_or_else(|| slug.to_string()),
+        title,
+        extractor: "svt:play:series".into(),
+        webpage_url: url.to_string(),
+        entries,
+        ..Default::default()
+    }))
+}
+
+/// The episodes of a show (or of one season of it) and the season's name.
+fn series_entries(s: &Value, season: Option<&str>) -> (Vec<Entry>, Option<String>) {
+    let mut entries = Vec::new();
+    let mut season_name = None;
+    for c in s["associatedContent"].as_array().into_iter().flatten() {
+        if let Some(want) = season {
+            if jstr(c, &["id"]).as_deref() != Some(want) {
+                continue;
+            }
+            season_name = jstr(c, &["name"]);
+        }
+        for it in c["items"].as_array().into_iter().flatten() {
+            let Some(id) = jstr(it, &["item", "videoSvtId"]) else { continue };
+            entries.push(Entry { url: format!("https://www.svtplay.se/video/{id}"), title: jstr(it, &["item", "name"]), id: Some(id), ..Default::default() });
+        }
+    }
+    (entries, season_name)
+}
+
+/// The video ids an `svt.se` page names in its URQL data (`window.__URQL_DATA__` or the older `urqlState`).
+fn page_video_ids(html: &str) -> Vec<String> {
+    let state = json_after(html, "__URQL_DATA__ =").or_else(|| json_after(html, "urqlState =")).or_else(|| json_after(html, "urqlState\":"));
+    let mut out: Vec<String> = Vec::new();
+    for entry in state.iter().filter_map(|s| s.as_object()).flat_map(|m| m.values()) {
+        let Some(data) = entry["data"].as_str().and_then(|d| serde_json::from_str::<Value>(d).ok()) else { continue };
+        // The page's main video first, then the others in the body.
+        let mut found = vec![&data["page"]["topMedia"]["svtId"]];
+        find_values(&data["page"], "svtId", &mut found);
+        for v in found {
+            if let Some(id) = v.as_str().filter(|i| !i.is_empty()) {
+                if !out.iter().any(|o| o == id) {
+                    out.push(id.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+async fn extract_svt_page(http: &Http, url: &str, display_id: &str) -> Result<Extracted> {
+    let (_, html) = http.get_text(url, &[]).await?;
+    let ids = page_video_ids(&html);
+    let title = meta(&html, &["og:title"]);
+    match ids.as_slice() {
+        [] => Err(ExtractError::unavailable("SVT: no video on this page")),
+        [one] => {
+            let mut r = extract_id(http, url, one, false).await?;
+            if let (Extracted::Video(m), Some(t)) = (&mut r, &title) {
+                m.title = t.clone();
+            }
+            Ok(r)
+        }
+        many => Ok(Extracted::Playlist(Playlist {
+            id: display_id.to_string(),
+            title: title.unwrap_or_else(|| display_id.to_string()),
+            extractor: "svt:page".into(),
+            webpage_url: url.to_string(),
+            entries: many.iter().map(|i| Entry { url: format!("https://www.svtplay.se/video/{i}"), id: Some(i.clone()), ..Default::default() }).collect(),
+            ..Default::default()
+        })),
+    }
+}
 
 /// The player API's id for `url` (`ch-<channel>` for live channels).
 fn video_id(url: &str) -> Option<String> {
@@ -22,7 +134,7 @@ fn video_id(url: &str) -> Option<String> {
 }
 
 pub fn matches(url: &str) -> bool {
-    video_id(url).is_some()
+    video_id(url).is_some() || series(url).is_some() || svt_page(url).is_some()
 }
 
 /// Formats from the API's `videoReferences`: one HLS and one DASH manifest (the `full` ones, with HEVC when there is
@@ -76,7 +188,19 @@ fn subtitles_from(info: &Value) -> std::collections::BTreeMap<String, Vec<Subtit
 }
 
 pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
-    let id = video_id(url).ok_or_else(|| ExtractError::unsupported(url))?;
+    if let Some(id) = video_id(url) {
+        return extract_id(http, url, &id, true).await;
+    }
+    if let Some((slug, season)) = series(url) {
+        return extract_series(http, url, &slug, season.as_deref()).await;
+    }
+    let display_id = svt_page(url).ok_or_else(|| ExtractError::unsupported(url))?;
+    extract_svt_page(http, url, &display_id).await
+}
+
+/// The video `id` of the player API; `read_page`: also read `url` (an SVT Play page) for its title and picture.
+async fn extract_id(http: &Http, url: &str, id: &str, read_page: bool) -> Result<Extracted> {
+    let id = id.to_string();
     let info: Value = http.get_json(&format!("https://api.svt.se/videoplayer-api/video/{id}"), &[]).await?;
     let formats = formats_from(&info);
     let rights = &info["rights"];
@@ -98,7 +222,7 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
         return Err(ExtractError::drm("SVT Play"));
     }
     // The page gives the title, description and picture the API lacks.
-    let page = if url.contains("svtplay.se") { http.get_text(url, &[]).await.ok().map(|(_, h)| h) } else { None };
+    let page = if read_page && url.contains("svtplay.se") { http.get_text(url, &[]).await.ok().map(|(_, h)| h) } else { None };
     let og = |k: &str| page.as_deref().and_then(|h| meta(h, &[k]));
     let series = jstr(&info, &["programTitle"]);
     let episode = jstr(&info, &["episodeTitle"]);
@@ -145,5 +269,23 @@ mod tests {
         let f = formats_from(&info);
         assert_eq!(f.iter().map(|f| f.format_id.as_str()).collect::<Vec<_>>(), vec!["hls-cmaf-full", "dash-avc"]);
         assert!(subtitles_from(&info).contains_key("sv-forced"));
+    }
+
+    #[test]
+    fn series_and_pages() {
+        assert_eq!(series("https://www.svtplay.se/rederiet"), Some(("rederiet".into(), None)));
+        assert_eq!(series("https://www.svtplay.se/rederiet?tab=season-2-jpmQYgn"), Some(("rederiet".into(), Some("season-2-jpmQYgn".into()))));
+        assert_eq!(series("https://www.svtplay.se/video/8y22MvV/aktuellt"), None);
+        assert_eq!(series("https://www.svtplay.se/kategori/drama"), None);
+        assert_eq!(svt_page("https://www.svt.se/nyheter/svtforum/2023-tungt-ar-for-svensk-media").as_deref(), Some("2023-tungt-ar-for-svensk-media"));
+        assert!(svt_page("https://www.svt.se/").is_none());
+        let s = serde_json::json!({"name": "Rederiet", "associatedContent": [
+            {"id": "season-1-x", "name": "Säsong 1", "items": [{"item": {"videoSvtId": "eyBd9aj"}}]},
+            {"id": "season-2-jpmQYgn", "name": "Säsong 2", "items": [{"item": {"videoSvtId": "jNgEavK"}}, {"item": {}}]}]});
+        let (e, name) = series_entries(&s, Some("season-2-jpmQYgn"));
+        assert_eq!((e.len(), e[0].url.as_str(), name.as_deref()), (1, "https://www.svtplay.se/video/jNgEavK", Some("Säsong 2")));
+        assert_eq!(series_entries(&s, None).0.len(), 2);
+        let html = r#"<script>window.__URQL_DATA__ = {"1":{"hasNext":false,"data":"{\"page\":{\"topMedia\":{\"svtId\":\"ewqAZv4\"},\"body\":[{\"video\":{\"svtId\":\"jXvk42E\"}},{\"video\":{\"svtId\":\"ewqAZv4\"}}]}}"}};</script>"#;
+        assert_eq!(page_video_ids(html), vec!["ewqAZv4".to_string(), "jXvk42E".into()]);
     }
 }

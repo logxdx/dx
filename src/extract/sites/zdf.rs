@@ -3,14 +3,110 @@
 //! uses; each stream's PTMD document lists the MP4/WebM files and the HLS ladder, with subtitles. News clips on the
 //! sister sites aren't in GraphQL and come from the app's document API instead. Many films play only in Germany
 //! (or Germany, Austria and Switzerland): those answer GEO_BLOCKED from elsewhere.
+//!
+//! Any other `zdf.de` page is read as a show (yt-dlp's ZDFChannel): its smart collection's episodes, of every season
+//! or of the one `?staffel=<n>` names, as a playlist; a collection that is a single film gives that film.
 
-use crate::extract::util::{date_from_unix, host, jnum, jstr, path_parts, unix_from_iso};
-use crate::extract::{ExtractError, Extracted, Format, Http, Media, Protocol, Result, Subtitle, Thumbnail};
+use crate::extract::util::{date_from_unix, enc, host, jnum, jstr, path_parts, query_param, unix_from_iso};
+use crate::extract::{Entry, ExtractError, Extracted, Format, Http, Media, Playlist, Protocol, Result, Subtitle, Thumbnail};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 pub fn matches(url: &str) -> bool {
-    canonical(url).is_some()
+    canonical(url).is_some() || channel_id(url).is_some()
+}
+
+/// A show / collection page: `zdf.de/<section>/.../<canonical>` that isn't a video link.
+fn channel_id(url: &str) -> Option<String> {
+    if host(url) != "zdf.de" || canonical(url).is_some() {
+        return None;
+    }
+    let p = path_parts(url);
+    let last = p.last()?;
+    (!last.is_empty() && !last.contains('.') && last.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')).then(|| last.clone())
+}
+
+/// GET a persisted GraphQL query (the hashes the ZDF web app sends).
+async fn persisted(http: &Http, auth: &str, op: &str, vars: &Value, hash: &str) -> Result<Value> {
+    let ext = json!({"persistedQuery": {"version": 1, "sha256Hash": hash}});
+    let u = format!("https://api.zdf.de/graphql?operationName={op}&variables={}&extensions={}", enc(&vars.to_string()), enc(&ext.to_string()));
+    let v = http.get_json(&u, &[("Api-Auth", auth), ("Apollo-Require-Preflight", "true")]).await?;
+    Ok(v["data"]["smartCollectionByCanonical"].clone())
+}
+
+const COLLECTION_HASH: &str = "f9cd12864be90dd97d015b59fb515ea9d464b14db543ae349fc474a96e49de0b";
+const SEASON_HASH: &str = "729eaf9b7dc4d3b4540366dec086729b56b467fd45a4ff900a260d739004ba11";
+
+/// The episodes of one page of a season (`seasonByCanonical`): (entries, next cursor).
+fn season_page_entries(page: &Value) -> (Vec<Entry>, Option<String>) {
+    let nodes = page["seasons"]["nodes"].as_array().cloned().unwrap_or_default();
+    let mut out = Vec::new();
+    for n in &nodes {
+        for e in n["episodes"]["nodes"].as_array().into_iter().flatten() {
+            let Some(u) = jstr(e, &["sharingUrl"]).filter(|u| u.starts_with("http")) else { continue };
+            out.push(Entry { url: u, id: jstr(e, &["canonical"]), title: jstr(e, &["teaser", "title"]).or_else(|| jstr(e, &["title"])), ..Default::default() });
+        }
+    }
+    let info = nodes.last().map(|n| &n["episodes"]["pageInfo"]);
+    let next = info.filter(|i| i["hasNextPage"].as_bool() == Some(true)).and_then(|i| jstr(i, &["endCursor"]));
+    (out, next)
+}
+
+async fn extract_channel(http: &Http, url: &str) -> Result<Extracted> {
+    // Old show links redirect to the current canonical one.
+    let final_url = http.get_text(url, &[]).await.map(|(u, _)| u).unwrap_or_else(|_| url.to_string());
+    let id = channel_id(&final_url).or_else(|| channel_id(url)).ok_or_else(|| ExtractError::unsupported(url))?;
+    let season: Option<i64> = query_param(url, "staffel").and_then(|s| s.parse().ok());
+    let auth = token(http).await?;
+    let coll = persisted(http, &auth, "GetSmartCollectionByCanonical", &json!({"canonical": id, "videoPageSize": 100}), COLLECTION_HASH).await?;
+    if !coll.is_object() {
+        return Err(ExtractError::unavailable("ZDF: no show or video at this address"));
+    }
+    let seasons: Vec<i64> = coll["seasons"]["seasons"].as_array().into_iter().flatten().filter_map(|s| s["number"].as_i64()).collect();
+    if seasons.is_empty() {
+        if let Some(u) = jstr(&coll, &["video", "sharingUrl"]).filter(|u| u.starts_with("http")) {
+            return Ok(Extracted::Url { url: u });
+        }
+        return Err(ExtractError::unavailable("ZDF: this show has no episodes online"));
+    }
+    if let Some(s) = season.filter(|s| !seasons.contains(s)) {
+        return Err(ExtractError::unavailable(format!("ZDF: season {s} was not found")));
+    }
+    let mut entries = Vec::new();
+    for (idx, number) in seasons.iter().enumerate() {
+        if season.is_some_and(|s| s != *number) {
+            continue;
+        }
+        let mut cursor: Option<String> = None;
+        for _ in 0..100 {
+            let mut vars = json!({"seasonIndex": idx, "canonical": id, "episodesPageSize": 24});
+            if let Some(c) = &cursor {
+                vars["episodesAfter"] = json!(c);
+            }
+            let page = persisted(http, &auth, "seasonByCanonical", &vars, SEASON_HASH).await?;
+            let (e, next) = season_page_entries(&page);
+            entries.extend(e);
+            match next {
+                Some(n) => cursor = Some(n),
+                None => break,
+            }
+        }
+    }
+    let title = jstr(&coll, &["title"]).unwrap_or_else(|| id.clone());
+    Ok(Extracted::Playlist(Playlist {
+        id: match season {
+            Some(s) => format!("{id}-s{s}"),
+            None => id.clone(),
+        },
+        title: match season {
+            Some(s) => format!("{title} - Season {s}"),
+            None => title,
+        },
+        extractor: "zdf:channel".into(),
+        webpage_url: url.to_string(),
+        entries,
+        ..Default::default()
+    }))
 }
 
 fn canonical(url: &str) -> Option<String> {
@@ -141,6 +237,9 @@ async fn from_ptmd(
 }
 
 pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
+    if canonical(url).is_none() && channel_id(url).is_some() {
+        return extract_channel(http, url).await;
+    }
     let id = canonical(url).ok_or_else(|| ExtractError::unsupported(url))?;
     let auth = token(http).await?;
     let body = json!({"operationName": "VideoByCanonical", "query": QUERY, "variables": {"canonical": id}});
@@ -234,6 +333,23 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn channels() {
+        assert_eq!(channel_id("https://www.zdf.de/sport/das-aktuelle-sportstudio").as_deref(), Some("das-aktuelle-sportstudio"));
+        assert_eq!(channel_id("https://www.zdf.de/magazine/heute-journal-104?staffel=2026").as_deref(), Some("heute-journal-104"));
+        assert_eq!(channel_id("https://www.zdf.de/serien/die-bergretter-104").as_deref(), Some("die-bergretter-104"));
+        assert!(channel_id("https://www.zdf.de/video/serien/die-bergretter-104/stimmen-der-vergangenheit-100").is_none());
+        assert!(channel_id("https://www.zdf.de/").is_none());
+        assert!(channel_id("https://www.zdfheute.de/politik").is_none());
+        assert!(matches("https://www.zdf.de/gesellschaft/aktenzeichen-xy-ungeloest"));
+        let page = serde_json::json!({"seasons": {"nodes": [{"episodes": {"nodes": [
+            {"canonical": "a-100", "sharingUrl": "https://www.zdf.de/video/serien/x/a-100", "teaser": {"title": "A"}},
+            {"canonical": "b-100", "sharingUrl": null}],
+            "pageInfo": {"hasNextPage": true, "endCursor": "Wy"}}}]}});
+        let (e, next) = season_page_entries(&page);
+        assert_eq!((e.len(), e[0].title.as_deref(), next.as_deref()), (1, Some("A"), Some("Wy")));
+    }
 
     #[test]
     fn ids_and_ptmd() {
