@@ -1,30 +1,44 @@
+<p align="center"><img src="docs/poster.png" alt="dx: download anything. One Rust binary for video sites, streams, torrents and files." width="720"></p>
+
 # dx: download anything
 
-One Rust binary for torrents, magnet links, file links (HTTP, FTP/FTPS, SFTP, mirrors, Metalink), HLS/DASH streams
-and video sites. It covers the everyday jobs of yt-dlp and aria2c, takes most of their flags, and serves aria2's
-JSON-RPC. Made for scripts and AI agents: every call prints exactly one JSON object.
+dx is one Rust binary that downloads from video sites, HLS/DASH streams, torrents, magnet links, HTTP, FTP/FTPS,
+SFTP and Metalink. It does the everyday jobs of **yt-dlp** and **aria2c**, takes most of their flags, and serves
+aria2's JSON-RPC. It is built for scripts and AI agents: every call prints exactly one JSON object. dx is an internal
+tool, meant for internal use.
+
+- **1,018 site extractors**, native Rust ports of every working yt-dlp extractor (Shahid is the one left out), plus a
+  generic scan that finds the video in any other page.
+- **No Python, no ffmpeg.** Joining video and audio, rewrapping, audio conversion, subtitles, chapters, tags and
+  SponsorBlock cuts are all done in Rust.
+- **One file:** a 35.8 MB stripped release binary (15.6 MB gzipped) that needs only the system C library.
 
 ```bash
-dx 'https://www.youtube.com/watch?v=jNQXAC9IVRw'          # best video + audio, joined in Rust (no ffmpeg)
+dx 'https://www.youtube.com/watch?v=jNQXAC9IVRw'          # best video + audio, joined in Rust
 dx -f 'bv[height<=720]+ba/b' -o '%(title)s.%(ext)s' URL   # yt-dlp format selector and output template
-dx -x 'https://soundcloud.com/...'                         # audio only, as it comes (m4a/opus/mp3)
-dx -x --audio-format mp3 --embed-metadata --embed-thumbnail URL  # converted, tagged, with cover art
+dx -x --audio-format mp3 --embed-metadata --embed-thumbnail URL  # audio, converted, tagged, with cover art
 dx -F URL      dx -j URL      dx --print '%(title)s' URL   # formats, info JSON, templates
 dx https://example.org/big.iso -s 16 --checksum sha-256=…  # 16 connections, verified
 dx -i links.txt --jobs 4                                   # aria2 input file
-dx file.meta4                                              # Metalink: mirrors + hash
-dx ftp://ftp.gnu.org/gnu/hello/hello-2.12.1.tar.gz
-dx sftp://me@nas.local/srv/backup.tar -s 4                 # SFTP: ~/.ssh keys or ssh-agent, known_hosts checked
 dx 'magnet:?xt=urn:btih:…' --files 0,3                     # torrent, chosen files
-dx serve --rpc-secret s3cret                               # aria2 RPC on :6800 (AriaNg etc. work)
+dx sftp://me@nas.local/srv/backup.tar -s 4                 # SFTP with ~/.ssh keys or ssh-agent
+dx serve --rpc-secret s3cret                               # aria2 RPC on :6800 (AriaNg and others work)
 ```
 
-`dx --help` lists every option.
+## Contents
+
+- [Install](#install)
+- [Commands](#commands)
+- [What it downloads](#what-it-downloads)
+- [Flags](#flags)
+- [Output](#output)
+- [Speed against aria2c](#speed-against-aria2c)
+- [How it behaves](#how-it-behaves)
+- [Limits](#limits)
 
 ## Install
 
-Needs Rust (stable) and a C compiler (for aws-lc, the TLS crypto). Nothing else at run time: joining, rewrapping,
-audio conversion and tagging are all done in Rust, and dx never looks for ffmpeg.
+You need stable Rust and a C compiler (for aws-lc, the TLS crypto). Nothing else is needed at run time.
 
 ```bash
 git clone https://github.com/logxdx/dx && cd dx
@@ -32,208 +46,323 @@ cargo build --release
 cp target/release/dx ~/.local/bin/
 ```
 
-## What it handles
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `dx [get] <link>... [flags]` | Download every link and wait until all are done. `get` is optional. |
+| `dx info <link> [flags]` | Show what a link holds without downloading: a torrent's files, a stream's qualities, a site's formats. |
+| `dx serve [--rpc-listen-port N]` | Run an aria2-compatible JSON-RPC server over HTTP and WebSocket. |
+| `dx mux <video> <audio> <out>` | Join a video and an audio file without re-encoding (mp4 or webm out). |
+| `dx mux <in> <out>` | Rewrap a file without re-encoding: TS, MP4, MKV or WebM in; mp4, mkv or webm out. |
+| `dx audio <file>` | Take the audio out of a media file, copied or converted (`--audio-format`, `--audio-quality`, `--embed-metadata`). |
+| `dx extractors [url...]` | List the site extractors, or say which of the given links one claims. |
+| `dx version` | Print dx's version and its torrent engine's. |
+
+## What it downloads
+
+dx guesses what a link is from its text. `--as torrent|file|stream|site|ftp|sftp|metalink` overrides the guess.
 
 | Link | Handled as |
 | --- | --- |
-| A page on a supported site, or any page with a `<video>`/player/manifest in it | Site extraction, then the chosen format(s) |
+| A page on a supported site, or any page with a video in it | Site extraction, then the chosen format(s) |
 | `ytsearchN:query` | The first N YouTube results |
-| `http(s)://….m3u8` / `….mpd` | HLS / DASH stream: picks a quality, decrypts AES-128 HLS, saves one MP4; a live HLS stream is recorded |
-| `magnet:?…`, a 40-hex info hash, a `.torrent` path or URL | Torrent (librqbit): DHT, trackers, web seeds, `--files` |
-| `….meta4` / `….metalink` (file or URL) | Metalink 3/4: every file, mirrors by priority, strongest hash checked |
-| `ftp://[user[:pass]@]host/path` | FTP: passive, split over several connections, resumable |
-| `ftps://…`, `ftpes://…` | FTPS: implicit TLS on port 990, `AUTH TLS` on any other port (`ftpes://` always); data connections under TLS too, resuming the control connection's session |
-| `sftp://[user[:pass]@]host[:port]/path` | SFTP over pure-Rust SSH: several handles with pipelined reads, resumable (`/~/path` is relative to the login folder) |
-| Any other `http(s)://` URL | File: parallel connections with work stealing, resumable, mirrors |
+| `….m3u8`, `….mpd` | HLS or DASH stream: picks a quality, decrypts AES-128 HLS, saves one file; a live stream is recorded |
+| `magnet:?…`, a 40-hex info hash, a `.torrent` path or URL | Torrent: DHT, trackers, web seeds, chosen files |
+| `….meta4`, `….metalink` | Metalink 3/4: every file, mirrors by priority, the strongest hash checked |
+| `ftp://`, `ftps://`, `ftpes://` | FTP and FTPS: split over several connections, resumable |
+| `sftp://[user[:pass]@]host[:port]/path` | SFTP over pure-Rust SSH: several handles with pipelined reads, resumable |
+| Any other `http(s)://` link | A file: parallel connections with work stealing, resumable, mirrors |
 
-`--as torrent|file|stream|site|ftp|sftp|metalink` overrides the guess.
+### Sites
 
-**Sites:** YouTube (videos, playlists, channels, search), Vimeo (videos, showcases, channels, users), Dailymotion,
-Twitch (VODs, clips, live), Kick (VODs, clips, live), Streamable, X/Twitter, Reddit, Bluesky, TikTok, Instagram,
-Facebook (public videos and reels), Tumblr, Pinterest, 9GAG, Telegram (public channel posts), SoundCloud, Bandcamp,
-Mixcloud, archive.org, Bilibili, Niconico, Imgur, Coub, TED, Odysee/LBRY, BitChute, PeerTube (any instance),
-Mastodon (any instance), Threads, LinkedIn (public posts), Patreon (public posts), Substack (video and podcast posts),
-Medal.tv, GIPHY, Tenor, VK Video (vk.com, vkvideo.ru), OK.ru, Rutube, Dzen, Naver TV, SOOP (AfreecaTV) VODs,
-Vidio, public broadcasters and news (ARD Mediathek, ZDF with zdfheute, Arte, France TV, RaiPlay/RaiNews, RTVE
-Play, SVT Play, NRK TV, DR TV, Yle Areena, CBC player, PBS, NHK World, CNN, BBC News clips), and the player platforms
-sites embed: JW Player, Brightcove, Wistia, Kaltura, Vidyard and Loom.
+`dx extractors` lists all 1,018. They cover:
 
-The generic extractor reads any other page: a player of any site above embedded in it is handed to that site's
-extractor (several make a playlist), then JSON-LD `VideoObject`/`AudioObject`, `og:video`/`og:audio`,
-`<video>`/`<audio>` tags, HLS/DASH links in its scripts, and its oEmbed document. `dx extractors` lists them. Reddit
-and Instagram need `--cookies cookies.txt`; TikTok answers `GEO_BLOCKED` in some countries (use `--proxy`). A site
-behind a bot check (Cloudflare and the like, e.g. Rumble from some networks) answers `BLOCKED`; DRM-protected media
-answers `DRM_PROTECTED`. Many broadcasters' programmes play only in their own country: those answer `GEO_BLOCKED`
-from elsewhere (dx doesn't fake a location; use `--proxy`).
+- **Video platforms:** YouTube (videos, playlists, channels, search, live), Vimeo, Dailymotion, Twitch, Kick,
+  Bilibili, Niconico, Odysee, PeerTube and Mastodon (any instance), VK, OK.ru, Rutube and hundreds more.
+- **Social:** X/Twitter, Reddit, Bluesky, TikTok, Instagram, Facebook, Threads, Tumblr, Pinterest, Snapchat
+  Spotlight, Telegram public posts.
+- **Broadcasters and news:** ARD, ZDF, Arte, France TV, RaiPlay, RTVE, SVT, NRK, DR, Yle, CBC, PBS, NHK, BBC clips,
+  CNN, NBC, CBS, ABC, Fox and many national and regional channels.
+- **Audio and podcasts:** SoundCloud, Bandcamp, Mixcloud, Audius, Apple Podcasts, any RSS/Atom feed, radio stations
+  and their live streams.
+- **File hosts:** Google Drive, Dropbox, OneDrive/SharePoint, MediaFire, Pixeldrain, WeTransfer, Mega (decrypted in
+  Rust).
+- **Player platforms sites embed:** JW Player, Brightcove, Kaltura, Wistia, Vidyard, ThePlatform, Mux, Bunny Stream,
+  Cloudflare Stream, VideoPress and others. A page that embeds one of these is handed to it, with the page as Referer.
 
-**Podcasts and audio:** any RSS/Atom podcast feed (a playlist of its episodes with title, date, duration, description
-and artwork; a podcast's own web page that names its feed works too, e.g. Podbean, Libsyn and Anchor-hosted shows),
-Apple Podcasts (shows and episodes), Pocket Casts, Castbox, Spreaker, Buzzsprout, Libsyn's player, Audioboom,
-iHeartRadio podcasts, TuneIn (stations and podcasts), Audius, hearthis.at, Jamendo and Freesound (previews).
+Some sites need more than a link. They answer with a clear error code instead of a half-finished file:
 
-**File hosts:** Google Drive (including files too large for Drive's virus scan), Dropbox, OneDrive/SharePoint,
-MediaFire, Pixeldrain (files and lists), Catbox/Litterbox (files and collections), WeTransfer and Mega (files and
-folders; stored end-to-end encrypted, decrypted in Rust with the key in the link). The file keeps the name the host
-gives it unless `-o` names it, and `dx -j` shows that name, the size and the address before anything is downloaded.
+- `LOGIN_REQUIRED`: pass a signed-in browser's cookies with `--cookies` or `--cookies-from-browser`.
+- `GEO_BLOCKED`: the site plays only in some countries; dx doesn't fake a location, so use `--proxy`.
+- `BLOCKED`: a bot check answered; dx doesn't solve them.
+- `DRM_PROTECTED`: the media is encrypted with DRM; dx doesn't remove it.
 
-**Player platforms and hosts:** Cloudflare Stream, Mux (`player.mux.com`, `stream.new`, `<mux-player>` elements),
-Bunny Stream (`iframe.mediadelivery.net`; MediaCage-protected libraries answer `DRM_PROTECTED`), api.video, VideoPress
-(WordPress/Jetpack video), Panopto (public sessions and playlists), Vimeo OTT/VHX (free videos), Dacast (videos and
-playlists, iframe and script embeds), YuJa (public videos), Viloud (channels and their videos), SproutVideo (its
-signed HLS streams, and the owner's downloads), Box (shared files: the original when the owner allows downloading,
-else Box's DASH preview), iCloud shared albums, IBM Video/Ustream recordings and Google Photos (shared albums and items: the videos in them, original or transcoded).
-Pages that embed any of these are handed to them by the generic extractor, with the page as Referer where the player
-checks it. SharePoint/OneDrive-for-Business video links (`/:v:/`) download through the OneDrive file-host support.
+## Flags
 
-**Live, social and education:** Picarto (live channels and recordings), Bilibili live rooms, AcFun, Huya videos,
-Steam store trailers (a game page is a playlist of its trailers), Snapchat Spotlight, RedGifs, iFunny, Imgflip GIFs,
-CapCut template previews, the NASA Image and Video Library and NASA+, Nebula (videos offered as free samples without
-an account; the rest with `--cookies` from a signed-in browser, else `LOGIN_REQUIRED`) and Big Think. Picarto and
-Bilibili live channels list their progressive MP4/FLV stream first; their HLS can be recorded too (`-f hls...`). MIT OpenCourseWare and Smithsonian Magazine pages go to YouTube
-through the generic extractor. Huya live rooms answer `BLOCKED` (their stream links need a signature the web player
-computes).
+dx takes yt-dlp's and aria2c's flag names. Where the two disagree, the table says which meaning dx uses. Sizes take
+`K`, `M` and `G` (`500K`, `1.5G`); rates are bytes per second.
 
-**News:** NBC News and TODAY (video pages and articles with a lead video), CBS News (national videos, and the local stations' videos
-from Anvato/Lura), ABC News (video pages and stories), Fox News and Fox Business
-(video pages and articles), Yahoo video pages (news, finance, entertainment...), The Washington Post and The New York
-Times (video links; their articles answer `BLOCKED`), The Guardian (videos, which it hosts on YouTube; podcast
-episodes and series), Al Jazeera, DW (Deutsche Welle), Bloomberg (video pages, also as MP3), the Daily Mail, The
-Independent and CNBC (also as MP3). Vice's videos are YouTube embeds, which the generic extractor hands on.
+### Where files go
 
-## As a yt-dlp replacement
+| Flag | What it does |
+| --- | --- |
+| `-d`, `--dir`, `-P`, `--paths DIR` | Folder to save into. Default: the current folder. `-P home:DIR` works too. |
+| `-P TYPE:DIR` | Put extra files elsewhere. `TYPE` is `subtitle`, `thumbnail`, `description`, `infojson`, `link` or `chapter`. `-P temp:` is refused: dx keeps `<name>.part` beside the file it becomes. |
+| `-o`, `--output TEMPLATE` | File name. For sites, a yt-dlp template such as `'%(title)s [%(id)s].%(ext)s'`, with `%(field)05d`-style formats. |
+| `-o chapter:TEMPLATE` | Names the files `--split-chapters` writes. |
+| `-i`, `-a`, `--input-file FILE` | Read links from `FILE` (`-` for stdin) in aria2's format: tab-separated mirrors, then indented `dir=`, `out=`, `checksum=` and `select-file=` lines. `-i` with no existing file after it means yt-dlp's `--ignore-errors`. |
+| `-M`, `--metalink-file FILE` | Read a Metalink file (`-` for stdin). |
+| `--follow-metalink=false` | Save a remote Metalink file as it is instead of downloading what it lists. |
+| `--restrict-filenames` | ASCII names only, with no spaces or `&`. |
+| `--windows-filenames` | Names that are valid on Windows. |
+| `--trim-filenames N` | Cut file names to `N` characters. |
+| `--load-info-json FILE` | Download from a saved info JSON (from `--write-info-json`, `-j` or `-J`) without reading the page again. Its links must still work. |
 
-- **Format selection:** yt-dlp's selector language (`bv*+ba/b`, `[height<=720]`, `[ext=mp4]`, `best`/`worst`,
-  `/` fallbacks, `+` merges), `--quality 720` as a shortcut, `-F` to list. `-S`/`--format-sort` takes yt-dlp's sort
-  fields and limits (`res:720`, `+size`, `vcodec:h264`, `ext:mp4:m4a`) on top of its default order, with
-  `--format-sort-force` and `--prefer-free-formats`. `--check-formats` tries each picked file with a one-byte request
-  and picks again without a dead one. The audio half of a `+` join is always an audio-only format, and a video
-  variant and an audio track of the same HLS/DASH manifest are joined in one stream download.
-- **Live streams:** a live HLS stream (a YouTube, Twitch or Kick live, a `.m3u8` with no end) is recorded from a few
-  segments behind the live edge, as ffmpeg starts, until the stream ends, `--timeout` (it stops a little before, to
-  join the tracks in time) or Ctrl-C (a second Ctrl-C quits at once). The quality is picked like any stream's, a
-  separate audio rendition is recorded alongside, AES-128 segments are decrypted, and the tracks are joined into one
-  MP4/MKV that goes through the post-processors. The result has `live: {ended, stopped, seconds, segments,
-  skipped_segments}`. Like yt-dlp without `--live-from-start`, nothing before the live edge is fetched.
-- **Output templates:** `-o '%(title)s [%(id)s].%(ext)s'` with yt-dlp's field names, `%(field)05d`-style formats,
-  `-P/--paths` (also `-P subtitle:`, `thumbnail:`, `description:`, `infojson:`, `link:`, `chapter:`),
-  `-o chapter:TEMPLATE`, `--restrict-filenames`, `--windows-filenames` and `--trim-filenames`.
-- **Info without downloading:** `-j`, `-J`, `-g`, `--print`, `--print-to-file`, `-s`, `--skip-download`,
-  `--list-subs`; the info JSON uses yt-dlp's field names, and `--load-info-json` downloads from a saved one.
-- **Playlists:** `-I 1,3-5`, `--playlist-start/end`, `--playlist-reverse`, `--playlist-random`, `--flat-playlist`,
-  `--match-title`, `--yes-playlist`/`--no-playlist`. Entries are always read lazily (`--lazy-playlist` is accepted).
-- **Filters and stopping:** `--match-filters` and `--break-match-filters` in yt-dlp's language,
-  `--date`/`--datebefore`/`--dateafter`, `--min-filesize`/`--max-filesize`, `--age-limit`, `--download-archive` (the
-  same `extractor id` lines, so an archive is shared with yt-dlp) with `--force-download-archive`,
-  `--break-on-existing` and `--break-per-input`, `--max-downloads` (exit 101 as yt-dlp), `-i`/`--ignore-errors`,
-  `--abort-on-error`, `--wait-for-video MIN[-MAX]`.
-- **Extras:** `--write-info-json`, `--write-subs`, `--write-auto-subs`, `--sub-langs`, `--write-thumbnail`,
-  `--write-description`, `--write-link` (and the url/webloc/desktop forms), `--convert-subs srt|vtt|ass|lrc` and
-  `--convert-thumbnails jpg|png|webp` (in Rust).
-- **Existing files:** `--no-overwrites`, `--force-overwrites`, `-c`/`--no-continue`, `--mtime` (off by default, as
-  in current yt-dlp). `--no-part` is accepted and changes nothing: dx always downloads into `<name>.part`.
-- **Network:** `--cookies`, `--proxy` (http/https/socks5), `-U`, `--referer`, `--header`, `--limit-rate`,
-  `--retries`/`-m`, `--retry-wait`, `--socket-timeout`/`--connect-timeout`, `--sleep-interval`,
-  `--max-sleep-interval`, `--sleep-requests`, `--sleep-subtitles`. `-u`/`-p` and `--netrc` give the login for plain
-  file, FTP and SFTP links (dx has no site logins). A signed site link that expires mid-download (YouTube's) is read
-  again from the page and the download carries on.
-  `--cookies-from-browser BROWSER[+KEYRING][:PROFILE][::CONTAINER]` reads your signed-in cookies straight from a
-  browser profile, as yt-dlp does: Firefox, LibreWolf and Zen (with Multi-Account Containers, `::none` for none),
-  Chrome, Chromium, Brave, Edge, Opera, Vivaldi and Whale, and Safari (`Cookies.binarycookies`). Linux reads
-  Chromium's v10 and v11 cookies, v11 with the password from the Secret Service (GNOME Keyring, KeePassXC, KDE) or
-  KWallet (`+GNOMEKEYRING`, `+KWALLET6`, ... or picked from the desktop); macOS asks the Keychain through `security`;
-  Windows uses DPAPI (Chrome's newer app-bound `v20` cookies can't be read). The databases are read by a small
-  SQLite reader in Rust, `-wal` included, while the browser keeps them open. With `--cookies FILE` as well, the merged
-  cookies are saved to FILE. dx prints only how many cookies it read, never their values.
-- **Muxing in Rust, no ffmpeg:** a general stream-copy remuxer. It reads MP4 (progressive or fragmented, edit
-  lists), Matroska/WebM (any lacing, CodecDelay, DiscardPadding) and MPEG-TS (H.264, HEVC, AAC, MP3, AC-3, E-AC-3).
-  It writes MP4, MKV or WebM, picking the container the codecs allow, as yt-dlp does (a VP9 + AAC pair becomes MKV).
-  Priming and padding carry over, so every output decodes frame-for-frame like its sources. This was checked on 11
-  codec and container pairs, including H.264 with B-frames, HEVC, AV1, VP8/VP9, AAC, Opus, Vorbis, FLAC, MP3 and
-  (E-)AC-3. A 30-minute 720p HLS stream downloads and rewraps with no ffmpeg on the machine. `dx mux` runs the muxer
-  on its own.
-- **Audio extraction and conversion, in Rust:** `-x` takes the audio out after the download (`-k` keeps the
-  download). `--audio-format` takes yt-dlp's values: `best` (the default) copies the stream into its own file
-  (`.m4a`, `.opus`, `.ogg`, `.mp3`, `.flac`), and `mp3`, `aac`/`m4a`, `opus`, `vorbis`, `flac`, `alac` or `wav`
-  convert, as do rules like `webm>opus/mp3`. A source already in the wanted codec is copied, not re-encoded.
-  - Decoding: AAC of every kind sites use (LC, HE-AAC v1/v2, by rusty_aac; matches ffmpeg's decode at 90 dB SNR),
-    AC-3 and E-AC-3 (filmcraft-ac3), Opus (rusty-opus), MP3, Vorbis, FLAC and ALAC (symphonia).
-  - Encoding: MP3 (sori-mp3, with a gapless LAME/Info tag), AAC (ferrite-aac), Opus (rusty-opus), Vorbis
-    (vorbis-enc), FLAC (flacenc), ALAC (alac-encoder).
-  - `--audio-quality` works as in yt-dlp: 0–10 VBR (default 5) or a bit rate like `128K`.
-  - The source's priming and padding are cut, and the encoder's are signalled (edit list, Opus pre-skip and end
-    granule, LAME tag). Every conversion is the source's length to the sample, with no time shift.
-  - `dx audio FILE` converts a file on its own.
-- **Metadata:** `--embed-metadata` writes the title, artist, date, description and link into MP4/M4A (also a
-  fragmented MP4, rewritten plain first), Matroska/WebM (segment title and Tags), MP3 (ID3v2.4), Ogg Opus/Vorbis and
-  FLAC files. `--embed-thumbnail` adds the thumbnail as cover art (JPEG or PNG; an attachment in MKV).
-- **Subtitles and chapters:** `--embed-subs` puts the `--sub-langs` picks (automatic captions too with
-  `--write-auto-subs`) into the video as soft tracks: tx3g in MP4, `S_TEXT/UTF8` in MKV, WebVTT in WebM.
-  `--embed-chapters` (on with `--embed-metadata`, as in yt-dlp) writes the site's chapters, or the timestamps listed in
-  the description, into MP4, Matroska/WebM or Ogg; `-j` shows them as `chapters`. `--split-chapters` writes each
-  chapter to its own file and `--remove-chapters REGEX` cuts chapters out, both without re-encoding (cuts at
-  keyframes). `--embed-info-json` attaches the info JSON to MKV/MKA files.
-- **SponsorBlock:** `--sponsorblock-mark` adds the video's segments as chapters (`[SponsorBlock]: Sponsor`, splitting
-  the chapter they fall in), `--sponsorblock-remove` cuts them out without re-encoding: each end moves to the nearest
-  keyframe, and chapters and subtitles move with the cut. Categories as in yt-dlp (`all`, `default`, `-name`);
-  `--sponsorblock-api` picks the server. The video id is sent only as a 4-character hash prefix.
-- **Other post-processors:** `--remux-video mkv` (or rules like `webm>mkv/mp4`) copies the streams into another
-  container; `--exec CMD` runs a command on each finished file (`{}` is the quoted path).
+### Files already there
 
-## As an aria2c replacement
+| Flag | What it does |
+| --- | --- |
+| *(default)* | A site video already downloaded is skipped. A plain file that matches (size and validators) is kept; a different one is saved as `name (1).ext` (aria2 would write `name.1.ext`). |
+| `-w`, `--no-overwrites` | Keep whatever is there; it is reported as already downloaded. |
+| `--force-overwrites`, `--allow-overwrite[=true]` | Replace it. |
+| `--auto-file-renaming=false` | Fail with `FILE_EXISTS` instead of picking a free name. |
+| `-c`, `--continue` | Continue a part file. This is the default. |
+| `--no-continue`, `--continue=false` | Start over. |
+| `--no-part` | Accepted, no effect: dx always writes `<name>.part` and renames it when done, because resume and connection splitting need that file. |
+| `--conditional-get` | Plain files: download only when the server's copy is newer than the local file (If-Modified-Since). |
+| `--mtime`, `-R`, `--remote-time` | Give the file the server's Last-Modified time. Off by default, as in current yt-dlp. |
+| `--no-mtime` | Leave the file's time as the download time. |
 
-- **aria2's flag names:** `-x`/`-s`/`--split`, `-k`/`--min-split-size`, `-i`, `-d`, `-M`/`--metalink-file`,
-  `--max-concurrent-downloads`, `--max-download-limit`, `--lowest-speed-limit`, `--checksum`, `--select-file`,
-  `--seed-ratio`, `--seed-time`, `--bt-tracker`, `--bt-max-peers`, `--dht-listen-port`, `--follow-torrent`,
-  `--follow-metalink`, `--all-proxy`, `--ca-certificate`, `--check-certificate=false` (the last two for FTPS),
-  `--http-user`/`--http-passwd`/`--ftp-user`/`--ftp-passwd`.
-- **Files and sessions:** `--file-allocation none|trunc|prealloc|falloc`, `--allow-overwrite`,
-  `--auto-file-renaming=false` (fails with `FILE_EXISTS`; with renaming on, dx names a different file
-  `name (1).ext`, where aria2 writes `name.1.ext`), `--conditional-get`, `--remote-time`/`-R`, `-c`/`--continue`,
-  `--save-session FILE` (failed and unfinished downloads in aria2's input format), and the event hooks
-  `--on-download-complete`/`--on-download-error` (run directly, with aria2's three arguments: id, file count, path).
-  `--uri-selector` and `--stream-piece-selector` are accepted and change nothing: mirrors are tried in order, and
-  connections split the file evenly and take over the slowest part.
-- **FTP, FTPS and SFTP:** split over several connections (SFTP: several open handles, each with 1 MiB of reads in
-  flight) and resumable. FTPS checks certificates against the bundled Mozilla roots and resumes the control
-  connection's TLS session on every data connection, which servers like vsftpd (`require_ssl_reuse`) insist on.
-  SFTP logs in with the password in the link, else `~/.ssh/id_ed25519`, `id_ecdsa` or `id_rsa` (unencrypted), else
-  `ssh-agent`. A host listed in `~/.ssh/known_hosts` must show a listed key (`HOST_KEY_MISMATCH` otherwise); an
-  unlisted host is accepted and the result says `"host_key":"new"` with its fingerprint. dx never writes to
-  `known_hosts`.
-- **Input files** in aria2's format: tab-separated mirrors, then indented `dir=`, `out=`, `checksum=` and
-  `select-file=` lines.
-- **Mirrors:** a link that fails, or is refused at once, moves on to the next mirror and keeps the bytes it already has.
-- **Work stealing:** a connection that finishes early takes the far half of the slowest connection's range, so one
-  slow connection doesn't hold up the end of the download.
-- **`dx serve`:** aria2's JSON-RPC on `/jsonrpc`, over POST, the GET form or WebSocket (`ws://host:6800/jsonrpc`),
-  with CORS and `--rpc-secret` tokens. WebSocket clients get aria2's notifications as downloads change state:
-  `aria2.onDownloadStart`, `onDownloadPause`, `onDownloadStop`, `onDownloadComplete`, `onDownloadError`,
-  `onBtDownloadComplete`. Supported methods:
-  - adding: `addUri`, `addTorrent`, `addMetalink`;
-  - control: `pause`/`unpause` (and `…All`), `remove`, `shutdown`;
-  - status: `tellStatus`, `tellActive`, `tellWaiting`, `tellStopped`, `getFiles`, `getUris`, `getGlobalStat`;
-  - options: `getOption`/`getGlobalOption`, `changeGlobalOption`;
-  - results: `purgeDownloadResult`, `removeDownloadResult`;
-  - info: `getVersion`, `getSessionInfo`;
-  - `system.multicall`, `system.listMethods`, `system.listNotifications`.
+### Format and quality (sites and streams)
 
-  `addUri` takes any link dx handles: a YouTube URL downloads the video, and a playlist adds one download per entry.
-  Downloads left unfinished come back when the server restarts.
+| Flag | What it does |
+| --- | --- |
+| `-f`, `--format SPEC` | yt-dlp's format selector. Default `bv*+ba/b`. Examples: `'bv[height<=720]+ba/b'`, `'b[ext=mp4]'`, `worst`. |
+| `--quality Q` | Shortcut for `-f`: `best`, `worst`, or a height such as `720`. |
+| `-S`, `--format-sort FIELDS` | yt-dlp's sort fields and limits, ahead of its default order: `res:720`, `+size`, `vcodec:h264`, `ext:mp4:m4a`, `fps`, `br`, `proto`, `lang`. |
+| `--format-sort-force` | Use only your `-S` order, ignoring the site's preferred formats. |
+| `--prefer-free-formats` | At equal quality, prefer WebM/Opus over MP4/M4A. |
+| `--check-formats` | Try each picked file with a one-byte request; drop a dead one and choose again. HLS/DASH variants are checked when their playlist is read. |
+| `--merge-output-format EXT` | Container for joined video and audio: `mp4`, `mkv` or `webm`. |
 
-### Speed against aria2c
+### Audio
 
-Measured in December 2026 on one machine, dx and aria2c alternating, `-x N -s N -k 1M` for aria2c and `-s N` for dx.
-Both tools produced identical files every time (same SHA-256).
+| Flag | What it does |
+| --- | --- |
+| `-x`, `--extract-audio` | Download the best audio only and save it as an audio file: copied into its own container (m4a, opus, ogg, mp3, flac), or converted with `--audio-format`. |
+| `--audio-format F` | `best` (default: copy as it comes), `mp3`, `aac`, `m4a`, `opus`, `vorbis`, `flac`, `alac` or `wav`, or rules such as `webm>opus/mp3`. Converted in Rust. A source already in that codec is copied, not re-encoded. |
+| `--audio-quality Q` | `0` (best) to `10` VBR, or a bit rate such as `128K`. Default `5`. |
+| `-k`, `--keep-video` | Keep the downloaded video after `-x`. (`-k SIZE` with a size is aria2's `--min-split-size`.) |
 
-A local server sending 256 MiB at 8 MiB/s per connection, every third connection 5× slower:
+### Post-processing (all in Rust, no re-encoding of video)
+
+| Flag | What it does |
+| --- | --- |
+| `--embed-metadata` | Write title, artist, date, description, link and chapters into the file (MP4/M4A, MKV/WebM, MP3, Opus/Ogg, FLAC). |
+| `--embed-thumbnail` | Add the thumbnail as cover art (MP4/M4A, MKV, MP3, Opus/Ogg). |
+| `--embed-subs` | Add subtitles as soft tracks (MP4, MKV, WebM). `--sub-langs` picks the languages. |
+| `--embed-chapters` | Write chapters: the site's, or timestamps found in the description. On with `--embed-metadata`, as in yt-dlp. |
+| `--no-embed-chapters` | Leave chapters out. |
+| `--embed-info-json` | Attach the info JSON to MKV and MKA files. |
+| `--remux-video FMT` | Copy the streams into `mp4`, `mkv`, `webm` or `mov`, or rules such as `webm>mkv/mp4`. |
+| `--split-chapters` | Also write each chapter to its own file. Cuts land on keyframes. |
+| `--remove-chapters REGEX` | Cut out the chapters whose title matches. Repeatable. |
+| `--sponsorblock-mark CATS` | YouTube: add SponsorBlock segments as chapters. Categories: `sponsor`, `intro`, `outro`, `selfpromo`, `preview`, `filler`, `interaction`, `music_offtopic`, `poi_highlight`, `chapter`, `all`, or `-name` to exclude one. |
+| `--sponsorblock-remove CATS` | YouTube: cut those segments out. Each cut moves to the nearest keyframe; chapters and subtitles move with it. |
+| `--sponsorblock-api URL` | SponsorBlock server. Default `https://sponsor.ajay.app`. Only a 4-character hash prefix of the video id is sent. |
+| `--no-sponsorblock` | Turn SponsorBlock off. |
+| `--exec CMD` | Run `CMD` on each finished file; `{}` is the quoted path. Repeatable. |
+
+### Playlists and filters
+
+| Flag | What it does |
+| --- | --- |
+| `-I`, `--playlist-items 1,3-5` | Only these entries. |
+| `--playlist-start N`, `--playlist-end N` | First and last entry to take. |
+| `--yes-playlist` | A YouTube watch link with `&list=` downloads the whole playlist. |
+| `--no-playlist` | Only the video. This is dx's default (yt-dlp's default is the playlist). |
+| `--playlist-reverse`, `--playlist-random` | Take the entries in reverse or random order. |
+| `--flat-playlist` | List the entries without reading each one. |
+| `--lazy-playlist` | Accepted, no effect: entries are always read one at a time as their turn comes. |
+| `--match-title REGEX` | Only entries whose title matches. |
+| `--match-filters FILTER` | yt-dlp's filter language, e.g. `'duration > 60 & !is_live'`, `'like_count >=? 100'`. Repeatable; passing any one is enough. |
+| `--break-match-filters FILTER` | Stop the whole run at the first video that fails it. |
+| `--date`, `--datebefore`, `--dateafter DATE` | `YYYYMMDD`, or `now`, `today`, `yesterday`, with `-N(day\|week\|month\|year)s`. |
+| `--min-filesize`, `--max-filesize SIZE` | The size the site gives, or the size the bit rate implies. |
+| `--age-limit YEARS` | Skip videos rated above it. |
+| `--download-archive FILE` | Record each finished video as `extractor id` and skip those already listed. The format is yt-dlp's, so an archive can be shared. |
+| `--force-download-archive` | Record videos even with `-s`, `--skip-download` or `--print`. |
+| `--break-on-existing` | Stop at the first video already in the archive. |
+| `--break-per-input` | Make `--break-on-existing` stop only the current link. |
+| `--max-downloads N` | Stop after `N` videos (exit code 101). |
+| `-i`, `--ignore-errors` | A failed post-processing step leaves the download a success with a warning. Failed downloads never stop the others. |
+| `--abort-on-error` | Start no further download after one fails. `--no-abort-on-error` turns it off. |
+| `--wait-for-video MIN[-MAX]` | A premiere or live stream that hasn't started: read the page again after a wait (random within the range) until it does. |
+
+### Information only (nothing downloaded)
+
+| Flag | What it does |
+| --- | --- |
+| `-j`, `--dump-json` | One info JSON per video, with yt-dlp's field names. |
+| `-J`, `--dump-single-json` | One JSON for the whole link, playlists included. |
+| `-F`, `--list-formats` | Format table on stderr, JSON on stdout. |
+| `--list-subs` | Subtitle table on stderr, JSON on stdout. |
+| `-g`, `--get-url` | The media links. |
+| `--print TEMPLATE` | Print a yt-dlp template per video. |
+| `--print-to-file TEMPLATE FILE` | Append the template's line to `FILE` (itself a template), and still download. |
+| `-s`, `--simulate`, `--skip-download` | Do everything except the download. |
+
+### Extra files
+
+| Flag | What it does |
+| --- | --- |
+| `--write-info-json` | Save the info JSON beside the file. |
+| `--write-subs`, `--write-auto-subs` | Save subtitles, and automatic captions too. |
+| `--sub-langs LANGS` | Languages to take, e.g. `en,de`, or `all`. |
+| `--sub-format FMT` | Preferred subtitle format: `vtt`, `srv3` or `json3`. |
+| `--convert-subs FMT` | Convert saved subtitles to `srt`, `vtt`, `ass` or `lrc` (styling is dropped). |
+| `--write-thumbnail` | Save the thumbnail. |
+| `--convert-thumbnails FMT` | Convert it to `jpg`, `png` or `webp` (webp is written lossless). |
+| `--write-description` | Save the description as a `.description` file. |
+| `--write-link`, `--write-url-link`, `--write-webloc-link`, `--write-desktop-link` | Save an internet shortcut to the page. |
+| `--sleep-subtitles SECS` | Pause before each subtitle download. |
+
+### Network
+
+| Flag | What it does |
+| --- | --- |
+| `--proxy`, `--all-proxy URL` | `http://`, `https://` or `socks5://` proxy for every request. |
+| `--cookies FILE` | A Netscape `cookies.txt` file. |
+| `--cookies-from-browser BROWSER[+KEYRING][:PROFILE][::CONTAINER]` | Read cookies straight from a browser profile: Firefox, LibreWolf, Zen, Chrome, Chromium, Brave, Edge, Opera, Vivaldi, Whale or Safari. With `--cookies FILE` as well, the merged cookies are saved there. dx prints how many cookies it read, never their values. |
+| `-U`, `--user-agent UA` | User-Agent for every request. |
+| `--referer URL` | Referer for every request. |
+| `--header 'Name: value'` | Extra request header. Repeatable. It is also sent with every segment of a stream. |
+| `-r`, `--limit-rate`, `--max-download-limit RATE` | Speed cap, e.g. `500K`, `4M`. |
+| `-m`, `--max-tries`, `--retries N` | Tries per connection before giving up. Default 10; `0` means no limit. |
+| `--retry-wait SECS` | Fixed wait between tries. Default: backoff of 1 s, 2 s, 4 s … up to 60 s. |
+| `--connect-timeout`, `--socket-timeout SECS` | Time allowed per connection attempt. Default 15. |
+| `--ca-certificate FILE` | FTPS: also trust the CA certificates in this PEM file. |
+| `--check-certificate=false`, `--no-check-certificate` | FTPS: don't check the server's certificate. |
+| `-u`, `--username`, `--http-user`, `--ftp-user USER` | Login for plain file, FTP and SFTP links (HTTP basic auth). Not used for site logins. |
+| `-p`, `--password`, `--http-passwd`, `--ftp-passwd PASS` | The password that goes with it. |
+| `-n`, `--netrc` | Take the login from `~/.netrc`. (aria2's `-n` means the opposite; dx reads `.netrc` only when asked.) |
+| `--netrc-location PATH` | Read this `.netrc` instead. |
+| `--sleep-interval`, `--min-sleep-interval SECS` | Pause before each download. |
+| `--max-sleep-interval SECS` | With `--sleep-interval`, pause a random time up to this. |
+| `--sleep-requests SECS` | Pause between a site's page and API requests. |
+
+### Speed
+
+| Flag | What it does |
+| --- | --- |
+| `-x`, `--max-connection-per-server`, `-s`, `--split`, `--segments N` | Connections per file link. Default 8; FTP and SFTP default 4 (SFTP: handles on one SSH connection). |
+| `-k`, `--min-split-size SIZE` | 1M to 1024M. A file under twice this size takes one connection, and no part is smaller. |
+| `-N`, `--concurrent-fragments N` | Stream segments downloaded at once. Default 6. If the server refuses that many (YouTube's does above about 4), dx halves the number and carries on. |
+| `--jobs`, `--max-concurrent-downloads N` | Downloads at once. Default 5. |
+| `--file-allocation MODE` | How the part file gets its length: `none` grows it as bytes arrive, `trunc` (default) sets it, `prealloc` and `falloc` reserve the blocks. |
+| `--lowest-speed-limit RATE` | At or under this speed for 5 s (after the first 10 s): move to the next mirror, else fail with `TOO_SLOW`. |
+| `--uri-selector`, `--stream-piece-selector` | Accepted, no effect. Mirrors are tried in order, the next on failure, and a free connection takes over the slowest one's remaining range. |
+
+### Torrents
+
+| Flag | What it does |
+| --- | --- |
+| `--files`, `--select-file 0,2` | Download only these files (indexes from `dx info`). |
+| `--seed-ratio R`, `--seed-time MIN` | Keep seeding until this ratio or time. Default: stop when done. |
+| `--bt-tracker URL[,URL]` | Add trackers. |
+| `--listen-port N` | Port for incoming peers. |
+| `--enable-upnp` | Open that port on the router with UPnP. |
+| `--bt-max-peers N` | Peers per torrent. Default 200; `0` means no limit. |
+| `--dht-listen-port PORT` | DHT's UDP port (the first of a list or range). |
+| `--follow-torrent=true\|mem\|false` | For a `.torrent` link: `true` saves the `.torrent` and downloads its contents, `mem` (default) only downloads the contents, `false` only saves the `.torrent`. |
+
+### Control
+
+| Flag | What it does |
+| --- | --- |
+| `--checksum ALG=HEX` | Check the finished file: `md5`, `sha-1`, `sha-256` or `sha-512`. |
+| `--timeout SECS` | Stop after this long (exit code 3). A live recording ends a little before, to join its tracks in time. |
+| `--progress SECS` | One JSON progress line on stderr every `SECS`. Default 5; `0` turns it off. |
+| `--state DIR` | Where resume state is kept. Default `$DX_STATE`, else `~/.local/state/dx`. |
+| `--keep-state` | Keep the state after a success. |
+| `--as KIND` | Treat the links as `torrent`, `file`, `stream`, `site`, `ftp`, `sftp` or `metalink`. |
+| `--on-download-complete CMD` | Run `CMD` (no shell) with aria2's three arguments: id, number of files, first file. |
+| `--on-download-error CMD` | The same, for a failed download. |
+| `--save-session FILE` | Write failed and unfinished downloads to `FILE` in aria2's input format, ready for `-i FILE`. |
+
+### Server (`dx serve`)
+
+| Flag | What it does |
+| --- | --- |
+| `--rpc-listen-port N` | Port to listen on. Default 6800. |
+| `--rpc-listen-all` | Listen on every interface, not just localhost. |
+| `--rpc-secret TOKEN` | Require aria2's `token:` secret on every call. |
+
+The server answers on `http://host:N/jsonrpc` (POST and the GET form) and `ws://host:N/jsonrpc`, with CORS.
+WebSocket clients get aria2's notifications: `onDownloadStart`, `onDownloadPause`, `onDownloadStop`,
+`onDownloadComplete`, `onDownloadError` and `onBtDownloadComplete`. Supported methods:
+
+- adding: `addUri`, `addTorrent`, `addMetalink`;
+- control: `pause`, `unpause` (and their `…All` forms), `remove`, `shutdown`;
+- status: `tellStatus`, `tellActive`, `tellWaiting`, `tellStopped`, `getFiles`, `getUris`, `getGlobalStat`;
+- options: `getOption`, `getGlobalOption`, `changeGlobalOption`;
+- results: `purgeDownloadResult`, `removeDownloadResult`;
+- info: `getVersion`, `getSessionInfo`;
+- `system.multicall`, `system.listMethods`, `system.listNotifications`.
+
+`addUri` takes any link dx handles: a YouTube URL downloads the video, and a playlist adds one download per entry.
+Downloads left unfinished come back when the server restarts.
+
+### Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Done |
+| 1 | Failed |
+| 2 | Bad usage |
+| 3 | Timed out (`--timeout`) |
+| 101 | Stopped early by `--max-downloads`, `--break-on-existing` or `--break-match-filters`, as in yt-dlp |
+
+## Output
+
+- **stdout:** exactly one JSON object.
+  - Success: `{"ok":true,"kind","id","name","folder","files":[absolute paths],"bytes","secs",…}`. Site downloads add
+    yt-dlp's info fields (`title`, `uploader`, `duration`, `format_id`, …). With `-x` there is an `audio` object; after
+    post-processing, `chapters`, `subtitles`, `sponsorblock`, `remuxed` and `warnings`.
+  - Several links: `{"ok","count","failed","results":[…]}`.
+  - Failure: `{"ok":false,"code","message"}`. Codes:
+    - transfer: `HTTP_STATUS`, `NETWORK`, `NOT_FOUND`, `NEEDS_LINK`, `CHECKSUM_MISMATCH`, `FTP_FAILED`,
+      `SFTP_FAILED`, `TLS_CERTIFICATE`, `HOST_KEY_MISMATCH`, `TOO_SLOW`, `FILE_EXISTS`;
+    - site: `LOGIN_REQUIRED`, `GEO_BLOCKED`, `BLOCKED`, `DRM_PROTECTED`, `VIDEO_UNAVAILABLE`, `FORMAT_UNAVAILABLE`,
+      `NOT_LIVE`, `EXTRACTOR_FAILED`, `UNSUPPORTED_URL`;
+    - after the download: `POSTPROCESS_FAILED` (the downloaded file stays and is listed), `EXEC_FAILED`, `AUDIO_FAILED`;
+    - the call itself: `USAGE`, `TIMEOUT`.
+- **stderr:** with `--progress N`, one JSON progress line every N seconds.
+
+## Speed against aria2c
+
+All on one machine, dx and aria2c alternating: `-x N -s N -k 1M --file-allocation=none` for aria2c (1.37.0) and
+`-s N` for dx. Both tools produced identical files every time (same SHA-256).
+
+**Local server, 24 December 2026.** 256 MiB at 8 MiB/s per TCP connection, every third connection 5× slower, a fresh
+server for every run, median of 3 runs:
 
 | Connections | dx | aria2c |
 | --- | --- | --- |
-| 4 | 11.2 s | 24.6 s |
-| 8 | 7.0 s | 13.6 s |
-| 16 | 5.4 s | 5.7 s |
+| 4 | 9.99 s | 10.24 s |
+| 8 | 5.31 s | 5.65 s |
+| 16 | 3.14 s | 3.14 s |
 
-Real servers, 8 connections, median of 4 runs each (the internet link, not either tool, sets most of these):
+**cdn.kernel.org, linux-6.6.tar.xz (140 MB), 8 connections, 24 December 2026, 5 alternating runs each:** dx 6.5–7.8 s
+(median 7.7, mean 7.4), aria2c 7.3–8.1 s (median 7.5, mean 7.6). The internet link is the limit here (one curl
+connection takes 8.0 s), so the two are level within its swings.
+
+A free connection takes over the far end of the slowest one's range until the last fraction of a second, so no
+connection holds the end of the file alone, and the probe's connection carries the first part. A tiny file costs dx about 0.1 s against aria2c's 0.02 s: dx first asks
+its 1,018 extractors whether one of them takes the link.
+
+**Real servers, earlier in December 2026**, 8 connections, median of 4 runs each:
 
 | File | dx | aria2c |
 | --- | --- | --- |
@@ -242,93 +371,41 @@ Real servers, 8 connections, median of 4 runs each (the internet link, not eithe
 | download.blender.org, Blender 4.2 (352 MB) | 16.0 s | 15.9 s |
 | GitHub release asset (12 MB) | 0.9 s | 31.4 s |
 
-GitHub's asset host answers on four addresses, one of which is black-holed from this network. aria2c waited 61 s on it
-in two of four runs; dx races a host's addresses once and keeps the one that answers. A tiny file costs dx about
-0.15 s in all against aria2c's 0.08 s (dx starts its engine and probes the link first; from a local server, 50 ms
-against 20 ms).
+GitHub's asset host answers on four addresses, one of which was unreachable from this network. aria2c waited 61 s on
+it in two of four runs; dx races a host's addresses once and keeps the one that answers.
 
-BitTorrent, the Debian 13.8 netinst ISO (795 MB, from `.torrent`), whole file to a verified SHA-256: dx 41 s, 48 s,
-42 s and 57 s; aria2c 122 s, and in two other runs it got no data within 240–300 s (same machine, same hour).
+**BitTorrent, earlier in December 2026:** the Debian 13.8 netinst ISO (795 MB, from `.torrent`), whole file to a
+verified SHA-256. dx took 41 s, 48 s, 42 s and 57 s; aria2c took 122 s, and in two other runs got no data within
+240–300 s.
 
-YouTube's file servers answer parallel ranges of one link with 403 and then refuse the link, so YouTube files go over
-one connection each, as yt-dlp fetches them: a 1080p video and its audio (146 MB) took 8.9 s.
+## How it behaves
 
-## Output contract
+- **Resumable.** Each call keeps its state under `$DX_STATE` (default `~/.local/state/dx`). Run the same command
+  again after a timeout or a kill and it picks up where it stopped. A download that failed is given a fresh try. After
+  a success the state is removed (`--keep-state` keeps it).
+- **Links that expire.** A signed site link that expires mid-download (YouTube's) is read again from the page, and the
+  download carries on.
+- **Work stealing.** A connection that finishes early takes the far half of the slowest connection's range, so one
+  slow connection doesn't hold up the end.
+- **Mirrors.** A link that fails moves on to the next mirror and keeps the bytes it already has.
+- **No seeding by default.** A finished torrent stops; `--seed-ratio` or `--seed-time` keep it seeding.
+- **Parallel-safe.** Every call listens on its own random port, so several can run at once.
+- **Muxing in Rust.** A stream-copy remuxer reads MP4 (progressive or fragmented), Matroska/WebM and MPEG-TS, and
+  writes MP4, MKV or WebM, picking the container the codecs allow. Priming and padding carry over, so the output
+  decodes frame for frame like its sources.
+- **Audio in Rust.** Decoders for AAC (LC, HE-AAC v1/v2), AC-3, E-AC-3, Opus, MP3, Vorbis, FLAC and ALAC; encoders
+  for MP3, AAC, Opus, Vorbis, FLAC and ALAC. Every conversion keeps the source's length to the sample.
 
-- **stdout:** one JSON object.
-  - Success: `{"ok":true,"kind","id","name","folder","files":[absolute paths],"bytes","secs",…}`. Site downloads add
-    yt-dlp's info fields (`title`, `uploader`, `duration`, `format_id`, …), with `-x` an `audio` object
-    (`codec`, `converted`), and after post-processing `chapters` (how many), `subtitles` (languages), `sponsorblock`
-    (`marked`, `removed` ranges), `remuxed`, `warnings`; SFTP adds `host_key` (`known` or `new`) and `host_key_fingerprint`.
-  - Several links: `{"ok","count","failed","results":[…]}`.
-  - Failure: `{"ok":false,"code","message"}`. `code` is one of:
-    - engine and transfer codes: `HTTP_STATUS`, `NETWORK`, `NOT_FOUND`, `NEEDS_LINK`, `CHECKSUM_MISMATCH`,
-      `FTP_FAILED`, `SFTP_FAILED`, `TLS_CERTIFICATE`, `HOST_KEY_MISMATCH`, `LOGIN_REQUIRED` (FTP/SFTP login refused);
-    - site codes: `LOGIN_REQUIRED`, `GEO_BLOCKED`, `VIDEO_UNAVAILABLE`, `FORMAT_UNAVAILABLE`;
-    - after the download: `POSTPROCESS_FAILED` (audio extraction or tagging failed; the downloaded file stays and is
-      listed), `EXEC_FAILED` (an `--exec` command failed), `AUDIO_FAILED` (`dx audio`);
-    - call codes: `USAGE`, `TIMEOUT`.
-- **stderr:** with `--progress N` (default 5, 0 = off), one JSON progress line every N seconds.
-- **Exit codes:** 0 done, 1 failed, 2 bad usage, 3 timed out.
+## Limits
 
-## Behaviour
-
-- **Resumable.** Each call keeps its state under `$DX_STATE` (default `~/.local/state/dx`). Run the same command again
-  after a timeout or a kill and it picks up where it stopped. After a success the state is removed (`--keep-state`
-  keeps it). FTP and SFTP keep a small `.dx-ftp.json` sidecar next to the file until it is done.
-- **No seeding by default.** A finished torrent stops; `--seed-ratio` / `--seed-time` keep it seeding.
-- **Parallel-safe.** Every call listens on a random port, so several can run at once.
-- **Torrent file picks:** BitTorrent writes whole pieces, so small files next to the ones you picked may be written
-  too. `files` in the result lists only what you asked for.
-
-## Not done yet
-
-- **Video re-encoding:** `--recode-video` and `--sponsorblock-remove` with `--force-keyframes-at-cuts` would need
-  H.264/VP9/AV1 decoders and encoders; Rust has no mature pure-Rust H.264 or VP9 ones, so dx only stream-copies video
-  (`--remux-video`) and cuts at keyframes.
-- **yt-dlp options left out:** `--video-password` (no extractor here reads one), `--live-from-start`, site logins
-  with `-u`/`-p` (they apply to plain file, FTP and SFTP links only), `-P temp:` (the `.part` file always sits next
-  to its final name), `--geo-bypass*`. `--no-playlist` is dx's default (yt-dlp's default is `--yes-playlist`), and
-  `.netrc` is read only with `--netrc` (aria2 reads it unless `-n`; dx's `-n` is yt-dlp's `--netrc`).
-  `--load-info-json` takes dx's own info JSON; one written by yt-dlp works when its formats' fields fit dx's.
-- **Decoding limits:** multichannel sources are folded to stereo for MP3, AAC and Opus. E-AC-3 frames using the
-  adaptive hybrid transform or enhanced coupling (rare) are skipped as silence; surround Opus decodes with
-  rusty-opus's multistream decoder (front and surround channels match libopus; the centre channel less closely).
-- **Sites:** only the ones above, plus the players they embed. yt-dlp has well over a thousand extractors; dx
-  covers the popular sites and player platforms plus a generic page scan. Not done: Rumble and Newgrounds (bot
-  checks), Audiomack (signed API), Gofile (its API wants a token made by an obfuscated page script), Radio Garden
-  (its API is behind a Cloudflare block), Spotify (DRM; answers `DRM_PROTECTED`), Google Drive folders, C-SPAN and
-  Euronews (bot checks in front of their media), ABC iview and SBS On Demand (Australia only, sign-in),
-  Trovo and DLive (shut down), Triller (domain gone), Douyu, Kuaishou and Huya live (stream links signed by
-  obfuscated page scripts), Truth Social media, Gab, Minds, Khan Academy, Library of Congress, si.edu and Udemy (bot
-  checks), Snapchat public stories (profile pages answer 403), Likee (not reachable from India, so untested), Coursera
-  lectures (login), Reuters, AP News, Axios and Politico (bot checks), Sky News, NPR and France 24
-  (they answer 403 to dx), Vimeo videos streamed with FairPlay/Widevine (answer `DRM_PROTECTED`) or that ask this
-  network's location to sign in (Vimeo error 5460: `LOGIN_REQUIRED`; cookies of a signed-in browser get past it), and
-  anything
-  that needs a login form or a JavaScript challenge. Flickr's REST API answers 502 from some networks; its videos
-  then can't be read. Podcast audio served through Triton Digital's ad stitching (iHeartRadio and other
-  Omny-hosted shows) extracts, but its download stops with `FILE_CHANGED`: every request gets a differently stitched
-  file, and dx checks that each connection reads the same one. Player platforms not done: Echo360 (its stream API
-  wants a token only its web app obtains), Spotlightr's own streams (AES key obfuscated in the player; answers
-  `DRM_PROTECTED`, while its YouTube-hosted videos are handed to YouTube), Uplynk (no
-  public asset left to test), and Streamff (clips expire; none to test).
-- **FTP and SFTP extras:** `--limit-rate` doesn't apply to them, `dx info` doesn't read them, and `dx serve` can't
-  pause them (remove and add again: they resume). SFTP keys with a passphrase work only through `ssh-agent`.
-
-## Credits and licence
-
-dx's download engine comes from [Maglev](https://github.com/Kaos599/Maglev), the Android app by Harsh Dayal
-([@Kaos599](https://github.com/Kaos599)) and contributors, taken out of the app without its Android and JNI parts. The
-command line, the extractors (`src/extract/`), the muxers (`src/mux/`), FTP/FTPS (`src/ftp.rs`), SFTP (`src/sftp.rs`,
-on [russh](https://github.com/warp-tech/russh)) and the RPC server with its WebSocket were written for dx, with
-yt-dlp's and aria2's behaviour as the reference. Audio goes through
-[symphonia](https://github.com/pdeljanov/Symphonia), rusty_aac, filmcraft-ac3, rusty-opus, sori-mp3, ferrite-aac, vorbis-enc, flacenc and
-alac-encoder, all pure Rust.
-
-- Maglev: GPL-3.0
-- [librqbit](https://github.com/ikatson/rqbit): Apache-2.0, vendored with Maglev's patches in `vendor/` (see `vendor/librqbit/MAGLEV_PATCH.md`)
-- [adblock-rust](https://github.com/brave/adblock-rust): MPL-2.0
-- LAME, through `mp3lame-sys`: LGPL-2.0-or-later
-
-Because it is built from Maglev, dx is licensed under **GPL-3.0** ([LICENSE](LICENSE)).
+- **No site logins with a password.** Sign-in works through cookies only. `-u`/`-p` apply to plain file, FTP and SFTP
+  links.
+- **No video re-encoding.** `--recode-video` and frame-accurate cuts would need H.264/VP9/AV1 encoders, which Rust
+  doesn't have in pure-Rust form yet. Video is stream-copied and cut at keyframes.
+- **Left out on purpose:** solving bot checks or captchas, faking browser fingerprints or locations
+  (`--geo-bypass*`), and removing DRM.
+- **yt-dlp options not supported:** `--video-password`, `--live-from-start`, `-P temp:`.
+- **Sites:** many of yt-dlp's sites have closed, changed or block automated clients since their extractors were
+  written. dx's ports answer those with a clear error code. Shahid is not ported.
+- **FTP and SFTP:** `--limit-rate` doesn't apply to them, `dx info` doesn't read them, and `dx serve` can't pause
+  them (remove and add again: they resume). SFTP keys with a passphrase work only through `ssh-agent`.

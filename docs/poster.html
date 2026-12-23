@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>dx poster</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..900&family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;600&display=swap">
+<style>
+/* Poster, 1200x1600: a cool grey sheet, ink type, one rust-orange signal used for transfer progress only. */
+:root {
+  --paper: #e8ebed;
+  --ink: #0d161e;
+  --muted: #4b5a66;
+  --rule: #c3cbd1;
+  --signal: #e0521c;
+  --steel: #24506c;
+  --term: #0f1c26;
+  --term-fg: #d7e1e8;
+  --display: "Archivo", "Arial Narrow", Arial, sans-serif;
+  --body: "IBM Plex Sans", "Helvetica Neue", Arial, sans-serif;
+  --mono: "JetBrains Mono", "DejaVu Sans Mono", Menlo, monospace;
+  color-scheme: light;
+}
+* { box-sizing: border-box; margin: 0; }
+html, body { background: var(--paper); }
+.sheet {
+  width: 1200px; height: 1600px; padding: 64px 72px 56px;
+  background: var(--paper); color: var(--ink);
+  font-family: var(--body);
+  display: flex; flex-direction: column; gap: 34px;
+  position: relative; overflow: hidden;
+}
+.top { display: flex; justify-content: space-between; font: 500 18px/1 var(--mono); color: var(--muted); letter-spacing: .02em; }
+.top b { color: var(--ink); font-weight: 600; }
+
+.mast { display: grid; grid-template-columns: auto 1fr; align-items: end; gap: 40px; margin-top: -8px; }
+.logo {
+  font-family: var(--display); font-weight: 900; font-stretch: 125%;
+  font-size: 380px; line-height: .74; letter-spacing: -0.045em; color: var(--ink);
+}
+.claim { padding-bottom: 6px; display: flex; flex-direction: column; gap: 18px; }
+.claim h1 {
+  font-family: var(--display); font-weight: 800; font-stretch: 100%;
+  font-size: 76px; line-height: .95; letter-spacing: -0.02em;
+}
+.claim h1 span { color: var(--signal); }
+.claim p { font-size: 24px; line-height: 1.35; color: var(--muted); max-width: 30ch; }
+
+/* Eight connections of one file: the fast ones done, a free one taking the far half of the slowest. */
+.lanes { display: flex; flex-direction: column; gap: 8px; }
+.lanes .cap { display: flex; justify-content: space-between; font: 500 16px/1 var(--mono); color: var(--muted); }
+.lane { position: relative; height: 12px; background: #d6dce0; }
+.lane i { position: absolute; top: 0; bottom: 0; left: 0; background: var(--ink); }
+.lane i.slow { background: var(--steel); }
+.lane i.steal { background: var(--signal); }
+
+.term {
+  background: var(--term); color: var(--term-fg);
+  font: 400 20px/1.55 var(--mono); padding: 24px 30px; border-radius: 6px;
+}
+.term .p { color: #7f97a8; }
+.term .cmd { color: #ffffff; }
+.term .k { color: #8fc1df; }
+.term .s { color: #f0a27f; }
+.term .n { color: #d9e7a8; }
+
+.stats { display: grid; grid-template-columns: repeat(4, 1fr); border-top: 2px solid var(--ink); }
+.stat { padding: 20px 20px 0 0; display: flex; flex-direction: column; gap: 8px; }
+.stat + .stat { padding-left: 20px; border-left: 1px solid var(--rule); }
+.stat b { font-family: var(--display); font-weight: 800; font-stretch: 110%; font-size: 56px; line-height: 1; letter-spacing: -0.02em; white-space: nowrap; }
+.stat b small { font-size: .5em; letter-spacing: 0; margin-left: 4px; }
+.stat span { font-size: 18px; line-height: 1.3; color: var(--muted); }
+
+.cols { display: grid; grid-template-columns: 1fr 1fr; gap: 48px; }
+.col h2 { font: 600 16px/1 var(--mono); letter-spacing: .12em; text-transform: uppercase; color: var(--muted); margin-bottom: 14px; }
+.col ul { list-style: none; padding: 0; display: flex; flex-direction: column; gap: 7px; }
+.col li { font-size: 20px; line-height: 1.3; padding-left: 20px; position: relative; }
+.col li::before { content: ""; position: absolute; left: 0; top: .55em; width: 9px; height: 2px; background: var(--ink); }
+
+.bench h2 { font: 600 16px/1 var(--mono); letter-spacing: .12em; text-transform: uppercase; color: var(--muted); margin-bottom: 16px; }
+.rows { display: flex; flex-direction: column; gap: 12px; }
+.row { display: grid; grid-template-columns: 320px 1fr; align-items: center; gap: 20px; }
+.row .what { font-size: 18px; line-height: 1.25; }
+.row .what small { display: block; color: var(--muted); font-size: 15px; }
+.bars { display: flex; flex-direction: column; gap: 5px; }
+.bar { display: flex; align-items: center; gap: 10px; font: 500 15px/1 var(--mono); }
+.bar i { display: block; height: 14px; }
+.bar.dx i { background: var(--signal); }
+.bar.ar i { background: #9aa8b2; }
+.bar em { font-style: normal; color: var(--muted); white-space: nowrap; }
+
+.foot { margin-top: auto; display: flex; justify-content: space-between; align-items: end; border-top: 2px solid var(--ink); padding-top: 20px; }
+.foot .url { font: 600 34px/1 var(--mono); letter-spacing: -0.01em; }
+.foot .note { font: 500 17px/1.4 var(--mono); color: var(--muted); text-align: right; }
+</style>
+</head>
+<body>
+<div class="sheet">
+  <div class="top"><span><b>dx</b> 0.1.0</span><span>written in Rust · one binary · one JSON per call</span></div>
+
+  <div class="mast">
+    <div class="logo">dx</div>
+    <div class="claim">
+      <h1>download<br>anything<span>.</span></h1>
+      <p>Video sites, streams, torrents and files. The jobs of yt-dlp and aria2c in one Rust binary.</p>
+    </div>
+  </div>
+
+  <div class="lanes" aria-label="Eight connections downloading one file">
+    <div class="cap"><span>8 connections, one file</span><span>a free connection takes over the slowest one's last half</span></div>
+    <div class="lane"><i style="width:100%"></i></div>
+    <div class="lane"><i style="width:100%"></i></div>
+    <div class="lane"><i class="slow" style="width:41%"></i><i class="steal" style="left:70.5%;width:16%"></i></div>
+    <div class="lane"><i style="width:100%"></i></div>
+    <div class="lane"><i style="width:92%"></i></div>
+    <div class="lane"><i style="width:100%"></i></div>
+    <div class="lane"><i style="width:88%"></i></div>
+    <div class="lane"><i style="width:100%"></i></div>
+  </div>
+
+  <div class="term"><span class="p">$</span> <span class="cmd">dx -f worst 'https://www.youtube.com/watch?v=aqz-KE-bpKQ'</span>
+<br>{<span class="k">"ok"</span>:<span class="n">true</span>,<span class="k">"extractor"</span>:<span class="s">"youtube"</span>,<span class="k">"format_id"</span>:<span class="s">"hls-144p"</span>,
+<br>&nbsp;<span class="k">"duration"</span>:<span class="n">635.0</span>,<span class="k">"bytes"</span>:<span class="n">8474140</span>,<span class="k">"files"</span>:[<span class="s">"…/Big Buck Bunny 60fps 4K….mp4"</span>]}</div>
+
+  <div class="stats">
+    <div class="stat"><b>1,018</b><span>site extractors, ported from yt-dlp</span></div>
+    <div class="stat"><b>35.8<small>MB</small></b><span>stripped release binary</span></div>
+    <div class="stat"><b>0</b><span>Python or ffmpeg needed to join, convert or tag</span></div>
+    <div class="stat"><b>6800</b><span>aria2 JSON-RPC port, HTTP and WebSocket</span></div>
+  </div>
+
+  <div class="cols">
+    <div class="col">
+      <h2>Sites and streams</h2>
+      <ul>
+        <li>YouTube, Vimeo, Twitch, TikTok, X and 1,000 more</li>
+        <li>HLS and DASH, AES-128 decrypted, live recording</li>
+        <li>yt-dlp's format selector, templates and filters</li>
+        <li>Subtitles, chapters, cover art, SponsorBlock</li>
+      </ul>
+    </div>
+    <div class="col">
+      <h2>Files and torrents</h2>
+      <ul>
+        <li>HTTP with split connections and work stealing</li>
+        <li>FTP, FTPS, SFTP and Metalink mirrors</li>
+        <li>Magnets and .torrent files, DHT, chosen files</li>
+        <li>aria2's flags, input files and RPC</li>
+      </ul>
+    </div>
+  </div>
+
+  <div class="bench">
+    <h2>Against aria2c, same machine, December 2026</h2>
+    <div class="rows">
+      <div class="row"><div class="what">Debian 13.8 netinst, torrent<small>795 MB, to a verified SHA-256</small></div>
+        <div class="bars"><div class="bar dx"><i style="width:calc(41/122*480px)"></i><em>dx 41 s</em></div><div class="bar ar"><i style="width:480px"></i><em>aria2c 122 s</em></div></div></div>
+      <div class="row"><div class="what">256 MiB, 8 connections<small>local server, every third link 5× slower</small></div>
+        <div class="bars"><div class="bar dx"><i style="width:calc(5.31/5.65*480px)"></i><em>dx 5.31 s</em></div><div class="bar ar"><i style="width:480px"></i><em>aria2c 5.65 s</em></div></div></div>
+      <div class="row"><div class="what">linux-6.6.tar.xz<small>140 MB from cdn.kernel.org, mean of 5 runs</small></div>
+        <div class="bars"><div class="bar dx"><i style="width:calc(7.4/7.6*480px)"></i><em>dx 7.4 s</em></div><div class="bar ar"><i style="width:480px"></i><em>aria2c 7.6 s</em></div></div></div>
+    </div>
+  </div>
+
+  <div class="foot">
+    <div class="url">github.com/logxdx/dx</div>
+    <div class="note">cargo build --release<br>dx --help</div>
+  </div>
+</div>
+</body>
+</html>
