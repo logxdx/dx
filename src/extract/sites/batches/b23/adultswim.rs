@@ -168,10 +168,12 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
         });
     }
     // Turner's CDN answers Akamai's "Access Denied" outside the US.
-    if let Ok((403, _, body)) = get_status(http, &formats[0].url, &[]).await {
-        if body.contains("Access Denied") {
-            return Err(ExtractError::new("GEO_BLOCKED", "Adult Swim: the video CDN refuses your country (Adult Swim plays only in the US; try --proxy)"));
-        }
+    let refused = match get_status(http, &formats[0].url, &[]).await {
+        Ok((status, _, _)) => status == 403,
+        Err(e) => e.code == "BLOCKED",
+    };
+    if refused {
+        return Err(ExtractError::new("GEO_BLOCKED", "Adult Swim: the video CDN refuses your country (Adult Swim plays only in the US; try --proxy)"));
     }
     let ep_title = jstr(video, &["title"]).unwrap_or_else(|| id.clone());
     let series = jstr(data, &["title"]);
