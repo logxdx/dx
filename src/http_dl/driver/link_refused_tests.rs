@@ -1054,3 +1054,77 @@ async fn only_a_single_ts_track_video_stream_waits_to_be_rewrapped_into_mp4() {
     d.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// An fMP4 playlist of `n` segments whose server answers 401 to a segment asked while 2 others are open (YouTube's
+/// CDN does this past about 4), or (`dead`) to every segment after the first, as a link that really expired.
+async fn serve_capped_hls(n: usize, dead: bool) -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let open = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else { return };
+            let open = open.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let k = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..k]).to_string();
+                let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let (status, ctype, body): (&str, &str, Vec<u8>) = if path == "/p.m3u8" {
+                    let mut pl = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MAP:URI=\"init.mp4\"\n");
+                    for i in 0..n {
+                        pl.push_str(&format!("#EXTINF:4,\ns{i}.m4s\n"));
+                    }
+                    pl.push_str("#EXT-X-ENDLIST\n");
+                    ("200 OK", "application/vnd.apple.mpegurl", pl.into_bytes())
+                } else if let Some(i) = path.strip_prefix("/s").and_then(|p| p.strip_suffix(".m4s")).and_then(|p| p.parse::<usize>().ok()) {
+                    let busy = open.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 2;
+                    // Held a moment so requests overlap as on a real CDN.
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    open.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    if (dead && i > 0) || (!dead && busy) {
+                        ("401 Unauthorized", "text/plain", b"no".to_vec())
+                    } else {
+                        ("200 OK", "video/mp4", vec![i as u8; 500])
+                    }
+                } else {
+                    ("200 OK", "video/mp4", vec![9u8; 500])
+                };
+                let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: {ctype}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    port
+}
+
+/// A 401 for a segment while others of the same link were just served is the server refusing that many at once:
+/// the download takes fewer at a time and finishes, instead of asking for a new link.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_refused_for_too_many_requests_at_once_slows_down_and_finishes() {
+    let port = serve_capped_hls(24, false).await;
+    let dir = tmpdir("stream-throttled");
+    let d = Downloads::build(tokio::runtime::Handle::current(), None, &dir, &dir, None, Vec::new());
+    let id = d.add(&format!("http://127.0.0.1:{port}/p.m3u8"), r#"{"name":"Clip","stream":{"kind":"hls","variant_id":"v0"}}"#).unwrap().id;
+    wait_state(&d, "finished").await;
+    assert_eq!(std::fs::metadata(dir.join("Clip.mp4")).unwrap().len(), 500 * 25);
+    let chunks = d.update(&id, |r, _| r.stream.as_ref().map(|s| s.chunks)).flatten().unwrap();
+    assert!(chunks <= 2, "{chunks}");
+    d.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A link that refuses every segment after the first has expired: slowing down ends at one at a time, where the
+/// refusal is the link's, and the download waits for a new link as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_whose_link_expired_still_asks_for_a_new_link() {
+    let port = serve_capped_hls(24, true).await;
+    let dir = tmpdir("stream-expired");
+    let d = Downloads::build(tokio::runtime::Handle::current(), None, &dir, &dir, None, Vec::new());
+    d.add(&format!("http://127.0.0.1:{port}/p.m3u8"), r#"{"name":"Clip","stream":{"kind":"hls","variant_id":"v0"}}"#).unwrap();
+    wait_state(&d, "needs_link").await;
+    d.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}

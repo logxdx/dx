@@ -93,10 +93,21 @@ enum TrackEnd {
     /// The connection broke or a segment came up short.
     Broken,
     Stalled,
+    /// A 401 or 403 on a link that just served other segments: the server refuses that many requests at once (YouTube's
+    /// CDN past about 4), not the link. The stream's chunk count was halved; the track goes on from where it is.
+    Throttled,
     Status(u16, Option<Duration>),
     Send(SendError),
     /// The machine event to feed; the transfer ends.
     Fatal(Event),
+}
+
+/// The wait before a throttled track goes on with fewer requests at once.
+const THROTTLE_PAUSE: Duration = Duration::from_secs(2);
+
+/// The chunk count after a throttling refusal: half, at least 1.
+fn throttled_chunks(chunks: u32) -> u32 {
+    (chunks / 2).max(1)
 }
 
 fn end_of_fail(f: FetchFail) -> TrackEnd {
@@ -198,6 +209,8 @@ struct StreamCtx<'a> {
     url: &'a str,
     est: Option<u64>,
     tracks: &'a [TrackPlan],
+    /// Segments on disk when this transfer started: more than that means this link served some.
+    done_at_start: usize,
 }
 
 impl Downloads {
@@ -851,7 +864,8 @@ impl Downloads {
             }
         });
 
-        let c = StreamCtx { id: &id, ctx: &ctx, folder: &folder, name: &name, url: &url, est, tracks };
+        let done_at_start: usize = runs.iter().map(|r| r.done).sum();
+        let c = StreamCtx { id: &id, ctx: &ctx, folder: &folder, name: &name, url: &url, est, tracks, done_at_start };
         // Boost, decided once for the whole download: its fetches may also go over mobile data.
         let mut boost = self.boost_client(&id).map(|client| {
             let chunks = self.update(&id, |r, _| r.stream.as_ref().map(|s| s.chunks)).flatten().unwrap_or(stream::DEFAULT_IN_FLIGHT as u32);
@@ -891,6 +905,9 @@ impl Downloads {
                             return;
                         }
                     }
+                    // Fewer at once from here; a moment for the server's count to drop first. Not a failed try: the
+                    // chunk count only goes down, so this ends at 1, where a refusal is the link's again.
+                    TrackEnd::Throttled => tokio::time::sleep(THROTTLE_PAUSE).await,
                     TrackEnd::Status(s, ra) => {
                         self.flush_stream_side(&c, &runs);
                         if !self.handle_status(&id, s, ra).await {
@@ -1111,6 +1128,9 @@ impl Downloads {
             boost.as_ref().map(|m| (0..m.cap.max(1)).map(|_| lane(&m.ctx, true)).collect()).unwrap_or_default();
         let mut limit = self.update(c.id, |r, _| r.down_limit_bps).unwrap_or(0);
         let start_bytes = runs[ti].bytes;
+        // The first segment this call asks for: a refusal of any later one, or of any after this transfer already wrote
+        // some, comes from a link that works (see `TrackEnd::Throttled`).
+        let first_seq = runs[ti].done;
         let mut pacer = Pacer::default();
         let mut paced = start_bytes;
         let mut last_flush = Instant::now();
@@ -1231,9 +1251,19 @@ impl Downloads {
                 continue;
             };
             quiet_for = Duration::ZERO;
-            let was_mobile = window.0.pop_front().is_some_and(|f| f.mobile);
+            let (was_mobile, seq) = window.0.pop_front().map(|f| (f.mobile, f.seq)).unwrap_or((false, runs[ti].done));
             let bytes = match joined {
                 Err(_) => return TrackEnd::Broken,
+                Ok(Err(FetchFail::Status(401 | 403, _))) if chunks > 1 && (seq != first_seq || runs.iter().map(|r| r.done).sum::<usize>() > c.done_at_start) => {
+                    let fewer = throttled_chunks(chunks);
+                    self.update(c.id, |r, _| {
+                        if let Some(s) = r.stream.as_mut() {
+                            s.chunks = fewer;
+                        }
+                    });
+                    self.flush_stream_side(c, runs);
+                    return TrackEnd::Throttled;
+                }
                 Ok(Err(f)) => return end_of_fail(f),
                 Ok(Ok(b)) => b,
             };
@@ -1466,7 +1496,7 @@ mod tests {
             flush_across_gap(&rt, &dir, &d, event, move || {
                 let Ok(ctx) = d2.req_ctx("dl_a") else { panic!("no request context") };
                 let tracks = [TrackPlan { role: crate::http_dl::stream::TrackRole::Main, items: vec![], fmp4: false }];
-                let c = StreamCtx { id: "dl_a", ctx: &ctx, folder: &folder, name: "a.bin", url: STALE_URL, est: Some(1000), tracks: &tracks };
+                let c = StreamCtx { id: "dl_a", ctx: &ctx, folder: &folder, name: "a.bin", url: STALE_URL, est: Some(1000), tracks: &tracks, done_at_start: 0 };
                 let runs = [TrackRun { file: Arc::new(file), done: 3, bytes: 300, last_len: 100 }];
                 d2.flush_stream_side(&c, &runs);
             });
