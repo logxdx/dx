@@ -32,7 +32,10 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
         .or_else(|| search(r#"<[^>]+\bdata-id=["']([^"']+)["'][^>]*\bid=["']videobox["']"#, &html))
         .ok_or_else(|| ExtractError::unavailable("The Epoch Times: no video on this page"))?;
     let hls = format!("http://vs1.youmaker.com/assets/{vid}/playlist.m3u8");
-    let title = html_title(&html).or_else(|| meta(&html, &["og:title"])).unwrap_or_else(|| vid.clone());
+    let title = html_title(&html)
+        .or_else(|| meta(&html, &["og:title"]))
+        .map(|t| t.trim_end_matches(" | EpochTV").trim_end_matches(" | The Epoch Times").to_string())
+        .unwrap_or_else(|| vid.clone());
     let mut m = media("Epoch", &vid, &title, &page);
     m.thumbnail = meta(&html, &["og:image"]);
     m.description = meta(&html, &["og:description", "description"]);

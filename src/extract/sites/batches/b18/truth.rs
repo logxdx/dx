@@ -69,6 +69,12 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
     }
     if formats.is_empty() {
         let u = jstr(att, &["url"]).ok_or_else(|| ExtractError::unavailable("Truth Social gave no video link"))?;
+        // The file host answers a non-browser client with a Cloudflare check.
+        if let Err(e) = http.probe(&u, &[("Referer", "https://truthsocial.com/")]).await {
+            if e.code == "BLOCKED" {
+                return Err(ExtractError::blocked("Truth Social's video host (and Rumble, which serves its videos)"));
+            }
+        }
         let ext = match url_ext(&u).as_deref() {
             Some("qt" | "mov") => "mov".to_string(),
             Some(e) => e.to_string(),

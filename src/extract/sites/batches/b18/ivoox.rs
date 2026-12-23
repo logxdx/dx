@@ -1,10 +1,14 @@
 //! iVoox podcast episodes (`ivoox.com/[xx/]<slug>_rf_<id>_1.html`, `go.ivoox.com/rf/<id>`), as yt-dlp's Ivoox
-//! extractor: the vcore-web API's download link plus the page's media links, and the page's metadata (its
-//! `data-prm-*` attributes, JSON-LD and Open Graph tags).
+//! extractor: the vcore-web API's download link, and the episode's data (title, description, date, duration, tags,
+//! media links) from the same vcore-web API the page's Nuxt store is filled from; the page's `data-prm-*`
+//! attributes, JSON-LD and Open Graph tags fill in when the page answers.
 
 use super::common::{audio_format, rx, search};
 use crate::extract::util::{date_from_unix, host, html_unescape, json_ld, jnum, jstr, meta, path_parts, unix_from_iso, url_join};
 use crate::extract::{ExtractError, Extracted, Http, Media, Result};
+use serde_json::Value;
+
+const API: &str = "https://vcore-web.ivoox.com/v1/public/audios";
 
 fn audio_id(url: &str) -> Option<String> {
     match host(url).as_str() {
@@ -28,28 +32,27 @@ fn attr(html: &str, name: &str) -> Option<String> {
     search(&format!(r#"data-prm-{name}="([^"]+)""#), html).map(|s| html_unescape(&s))
 }
 
+fn geo() -> ExtractError {
+    ExtractError::new("GEO_BLOCKED", "iVoox is not available from your country (try --proxy)")
+}
+
 pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
     let id = audio_id(url).ok_or_else(|| ExtractError::unsupported(url))?;
-    let page = http.get_text(url, &[]).await;
-    if let Err(e) = &page {
-        if e.code == "GEO_BLOCKED" {
-            return Err(ExtractError::new("GEO_BLOCKED", "iVoox is not available from your country (try --proxy)"));
-        }
-    }
-    let (page_url, html) = page.unwrap_or_else(|_| (url.to_string(), String::new()));
-    let api = format!("https://vcore-web.ivoox.com/v1/public/audios/{id}/download-url");
-    let dl = http.get_json(&api, &[("Referer", url)]).await;
-    if let (Err(e), true) = (&dl, html.is_empty()) {
-        return Err(match e.code {
-            "GEO_BLOCKED" => ExtractError::new("GEO_BLOCKED", "iVoox is not available from your country (try --proxy)"),
-            "NOT_FOUND" => ExtractError::unavailable(format!("iVoox: no episode {id}")),
-            _ => e.clone(),
-        });
-    }
-    let dl = dl.unwrap_or_default();
+    let data: Value = match http.get_json(&format!("{API}/{id}"), &[("Referer", url)]).await {
+        Ok(d) => d["data"].clone(),
+        Err(e) if e.code == "GEO_BLOCKED" => return Err(geo()),
+        Err(e) if e.code == "NOT_FOUND" => return Err(ExtractError::unavailable(format!("iVoox: no episode {id}"))),
+        Err(_) => Value::Null,
+    };
+    let dl = http.get_json(&format!("{API}/{id}/download-url"), &[("Referer", url)]).await.unwrap_or_default();
+    let (page_url, html) = match http.get_text(url, &[]).await {
+        Ok(p) => p,
+        Err(e) if e.code == "GEO_BLOCKED" && data.is_null() => return Err(geo()),
+        Err(_) => (jstr(&data, &["url"]).map(|u| url_join("https://www.ivoox.com", &u)).unwrap_or_else(|| url.to_string()), String::new()),
+    };
     let mut links: Vec<String> = Vec::new();
     let mut add = |p: String| {
-        let u = url_join("https://ivoox.com", &p.replace("\\/", "/"));
+        let u = url_join("https://www.ivoox.com", &p.replace("\\/", "/"));
         if !links.contains(&u) {
             links.push(u);
         }
@@ -57,32 +60,52 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
     if let Some(u) = jstr(&dl, &["data", "downloadUrl"]) {
         add(u);
     }
+    for k in ["downloadUrl", "mediaUrl"] {
+        if let Some(u) = jstr(&data, &[k]) {
+            add(u);
+        }
+    }
     for c in rx(r#""(?:downloadUrl|mediaUrl)"\s*:\s*"([^"]+)""#).captures_iter(&html) {
         add(c[1].to_string());
     }
     if links.is_empty() {
+        if data["audioPaid"].as_bool() == Some(true) {
+            return Err(ExtractError::login("iVoox: this episode is for the podcast's paying fans"));
+        }
         return Err(ExtractError::unavailable("iVoox gave no audio link for this episode"));
     }
-    let formats = links
-        .iter()
-        .enumerate()
-        .map(|(i, u)| audio_format(&format!("audio-{i}"), u, None).header("Referer", &page_url))
-        .collect();
+    // iVoox answers 451 for its audio files outside the countries it serves.
+    if let Err(e) = http.probe(&links[0], &[("Referer", &page_url)]).await {
+        if e.code == "GEO_BLOCKED" {
+            return Err(geo());
+        }
+    }
+    let formats = links.iter().enumerate().map(|(i, u)| audio_format(&format!("audio-{i}"), u, None).header("Referer", &page_url)).collect();
     let ld = json_ld(&html).into_iter().find(|v| v.get("name").is_some() || v.get("headline").is_some()).unwrap_or_default();
-    let ts = attr(&html, "pubdate").or_else(|| jstr(&ld, &["datePublished"])).or_else(|| jstr(&ld, &["uploadDate"])).and_then(|t| unix_from_iso(&t));
-    let title = attr(&html, "title").or_else(|| jstr(&ld, &["name"])).or_else(|| meta(&html, &["og:title"])).unwrap_or_else(|| id.clone());
+    let ts = jstr(&data, &["uploadDate"])
+        .or_else(|| attr(&html, "pubdate"))
+        .or_else(|| jstr(&ld, &["datePublished"]))
+        .and_then(|t| unix_from_iso(&t));
+    let title = jstr(&data, &["title"])
+        .or_else(|| attr(&html, "title"))
+        .or_else(|| jstr(&ld, &["name"]))
+        .or_else(|| meta(&html, &["og:title"]))
+        .unwrap_or_else(|| id.clone());
     Ok(Extracted::Video(Media {
         id: id.clone(),
         title,
         extractor: "ivoox".into(),
         webpage_url: page_url,
-        uploader: attr(&html, "author"),
-        channel: attr(&html, "podname"),
-        description: meta(&html, &["og:description", "description"]).or_else(|| jstr(&ld, &["description"])),
-        thumbnail: meta(&html, &["og:image"]),
+        uploader: jstr(&data, &["user", "name"]).or_else(|| attr(&html, "author")),
+        channel: jstr(&data, &["program", "name"]).or_else(|| attr(&html, "podname")),
+        description: jstr(&data, &["description"]).or_else(|| meta(&html, &["og:description", "description"])),
+        thumbnail: jstr(&data, &["image"]).or_else(|| meta(&html, &["og:image"])),
         timestamp: ts,
         upload_date: ts.map(date_from_unix),
-        duration: jnum(&ld, &["duration"]).or_else(|| jstr(&ld, &["duration"]).and_then(|d| crate::extract::util::parse_duration(&d))),
+        duration: jnum(&data, &["duration"]),
+        view_count: jnum(&data, &["views"]).map(|v| v as u64),
+        like_count: jnum(&data, &["likes"]).map(|v| v as u64),
+        tags: data["tags"].as_array().into_iter().flatten().filter_map(|t| jstr(t, &["name"])).collect(),
         formats,
         ..Default::default()
     }))
