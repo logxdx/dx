@@ -3,12 +3,11 @@
 
 use crate::extract::util::{html_unescape, json_after, url_ext};
 use crate::extract::{Format, Media};
-use regex::Regex;
 use serde_json::Value;
 
 /// The first capture group of the first pattern in `pats` that matches `text`.
 pub fn search(text: &str, pats: &[&str]) -> Option<String> {
-    pats.iter().find_map(|p| Regex::new(p).ok()?.captures(text).and_then(|c| c.get(1)).map(|m| m.as_str().to_string()))
+    pats.iter().find_map(|p| crate::extract::util::regex_cached(p).ok()?.captures(text).and_then(|c| c.get(1)).map(|m| m.as_str().to_string()))
 }
 
 /// Like [`search`], HTML entities decoded and trimmed.
@@ -18,7 +17,7 @@ pub fn search_html(text: &str, pats: &[&str]) -> Option<String> {
 
 /// The named groups of `pat` against `text` (yt-dlp's `_match_valid_url`): None when it doesn't match.
 pub fn captures(pat: &str, text: &str) -> Option<Vec<Option<String>>> {
-    let re = Regex::new(pat).ok()?;
+    let re = crate::extract::util::regex_cached(pat).ok()?;
     let c = re.captures(text)?;
     Some((0..c.len()).map(|i| c.get(i).map(|m| m.as_str().to_string())).collect())
 }
@@ -80,7 +79,7 @@ pub fn base64_urlsafe(data: &[u8]) -> String {
 
 /// The text of a Next.js app-router page's flight data (`self.__next_f.push([1,"..."])` strings, decoded and joined).
 pub fn next_flight(html: &str) -> String {
-    let re = Regex::new(r#"self\.__next_f\.push\(\[1,("(?:[^"\\]|\\.)*")\]\)"#).unwrap();
+    let re = crate::extract::util::regex_cached(r#"self\.__next_f\.push\(\[1,("(?:[^"\\]|\\.)*")\]\)"#).unwrap();
     re.captures_iter(html).filter_map(|c| serde_json::from_str::<String>(&c[1]).ok()).collect()
 }
 

@@ -5,7 +5,6 @@
 
 use crate::extract::util::{html_unescape, origin};
 use crate::extract::{Entry, ExtractError, Extracted, Format, Http, Media, Playlist, Result};
-use regex::Regex;
 use serde_json::{json, Value};
 
 pub fn matches(url: &str) -> bool {
@@ -13,14 +12,14 @@ pub fn matches(url: &str) -> bool {
 }
 
 fn display_id(url: &str) -> Option<String> {
-    let re = Regex::new(r"^https?://(?:www\.)?(?:telecinco\.es|cuatro\.com|mediaset\.es)/(?:[^/?#]+/)+([^?#]+?)\.html").ok()?;
+    let re = crate::extract::util::regex_cached(r"^https?://(?:www\.)?(?:telecinco\.es|cuatro\.com|mediaset\.es)/(?:[^/?#]+/)+([^?#]+?)\.html").ok()?;
     re.captures(url).map(|c| c[1].to_string())
 }
 
 /// Every Astro island's `props`, parsed.
 fn islands(html: &str) -> Vec<Value> {
-    let tag = Regex::new(r"<astro-island\b[^>]+>").unwrap();
-    let props = Regex::new(r#"\sprops="([^"]*)""#).unwrap();
+    let tag = crate::extract::util::regex_cached(r"<astro-island\b[^>]+>").unwrap();
+    let props = crate::extract::util::regex_cached(r#"\sprops="([^"]*)""#).unwrap();
     tag.find_iter(html)
         .filter_map(|m| props.captures(m.as_str()))
         .filter_map(|c| serde_json::from_str(&html_unescape(&c[1])).ok())

@@ -18,7 +18,7 @@ pub fn matches(url: &str) -> bool {
 
 /// `1,44 GiB` / `546 MiB` in bytes.
 fn parse_size(s: &str) -> Option<u64> {
-    let c = regex::Regex::new(r"([\d.,]+)\s*([GMK])iB").ok()?.captures(s)?;
+    let c = crate::extract::util::regex_cached(r"([\d.,]+)\s*([GMK])iB").ok()?.captures(s)?;
     let n: f64 = c[1].replace('.', "").replace(',', ".").parse().ok()?;
     let mul = match &c[2] {
         "G" => 1024f64.powi(3),
@@ -41,7 +41,7 @@ fn old_formats(html: &str) -> Vec<Format> {
             }
         }
     }
-    let re = regex::Regex::new(r#"(?s)<a[^>]+?href="((?:https:)?//[^"]+)".*?<strong>(.+?)</strong>.*?<small>(?:(\d+)x(\d+))?\s+?\(([\d,]+\s*[GM]iB)\)</small>"#);
+    let re = crate::extract::util::regex_cached(r#"(?s)<a[^>]+?href="((?:https:)?//[^"]+)".*?<strong>(.+?)</strong>.*?<small>(?:(\d+)x(\d+))?\s+?\(([\d,]+\s*[GM]iB)\)</small>"#);
     for c in re.iter().flat_map(|r| r.captures_iter(html)) {
         let id = html_unescape(&c[2]);
         let u = crate::extract::util::abs_url(&c[1]);

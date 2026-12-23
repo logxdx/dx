@@ -103,7 +103,7 @@ fn page_media(id: &str, html: &str) -> Option<Media> {
 /// The distinct `/watch/<id>` links of a page, in order.
 fn watch_links(html: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    let Ok(re) = regex::Regex::new(r#"href="/(?:en/)?watch/([\w-]+)""#) else { return out };
+    let Ok(re) = crate::extract::util::regex_cached(r#"href="/(?:en/)?watch/([\w-]+)""#) else { return out };
     for c in re.captures_iter(html) {
         if !out.contains(&c[1].to_string()) {
             out.push(c[1].to_string());

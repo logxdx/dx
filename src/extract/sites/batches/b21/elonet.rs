@@ -5,11 +5,10 @@ use super::common::search;
 use crate::extract::hls;
 use crate::extract::util::{html_unescape, jstr, meta};
 use crate::extract::{ExtractError, Extracted, Format, Http, Media, Result};
-use regex::Regex;
 use serde_json::Value;
 
 fn video_id(url: &str) -> Option<String> {
-    Regex::new(r"^https?://elonet\.finna\.fi/Record/kavi\.elonet_elokuva_([0-9]+)").ok()?.captures(url).map(|c| c[1].to_string())
+    crate::extract::util::regex_cached(r"^https?://elonet\.finna\.fi/Record/kavi\.elonet_elokuva_([0-9]+)").ok()?.captures(url).map(|c| c[1].to_string())
 }
 
 pub fn matches(url: &str) -> bool {

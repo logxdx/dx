@@ -28,7 +28,7 @@ fn kind(url: &str) -> Option<Kind> {
         [a] if slug_ok(a) => Some(Kind::Artist(a.clone(), frag.and_then(|f| f.strip_prefix("dx-item=")).map(str::to_string))),
         [a, s, ..] if slug_ok(a) && slug_ok(s) => {
             // `/#clipe` right after the song (yt-dlp's PalcoMP3Video).
-            let clip = frag == Some("clipe") && regex::Regex::new(r"^[^/]+/[^/]+/[^/?&#]+/?$").map(|r| r.is_match(after_host)).unwrap_or(false);
+            let clip = frag == Some("clipe") && crate::extract::util::regex_cached(r"^[^/]+/[^/]+/[^/?&#]+/?$").map(|r| r.is_match(after_host)).unwrap_or(false);
             Some(if clip { Kind::Video(a.clone(), s.clone()) } else { Kind::Song(a.clone(), s.clone()) })
         }
         _ => None,

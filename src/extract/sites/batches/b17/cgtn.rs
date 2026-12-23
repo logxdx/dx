@@ -3,7 +3,6 @@
 
 use crate::extract::util::{date_from_unix, host, html_unescape, meta};
 use crate::extract::{ExtractError, Extracted, Format, Http, Media, Result};
-use regex::Regex;
 
 pub fn matches(url: &str) -> bool {
     video_id(url).is_some()
@@ -13,7 +12,7 @@ fn video_id(url: &str) -> Option<String> {
     if host(url) != "news.cgtn.com" {
         return None;
     }
-    let re = Regex::new(r"^https?://news\.cgtn\.com/news/[0-9]{4}-[0-9]{2}-[0-9]{2}/[a-zA-Z0-9-]+-([a-zA-Z0-9-]+)/index\.html").ok()?;
+    let re = crate::extract::util::regex_cached(r"^https?://news\.cgtn\.com/news/[0-9]{4}-[0-9]{2}-[0-9]{2}/[a-zA-Z0-9-]+-([a-zA-Z0-9-]+)/index\.html").ok()?;
     let c = re.captures(url)?;
     // yt-dlp's id group is the last `-` separated part of the slug.
     let slug = c.get(1)?.as_str();
@@ -22,7 +21,7 @@ fn video_id(url: &str) -> Option<String> {
 
 /// Seconds since 1970 of CGTN's `11:30, 06-Jun-2021` (Beijing time).
 fn parse_date(s: &str) -> Option<i64> {
-    let c = Regex::new(r"(\d{1,2}):(\d{2}),\s*(\d{1,2})-([A-Za-z]{3})-(\d{4})").ok()?.captures(s)?;
+    let c = crate::extract::util::regex_cached(r"(\d{1,2}):(\d{2}),\s*(\d{1,2})-([A-Za-z]{3})-(\d{4})").ok()?.captures(s)?;
     let months = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
     let m = months.iter().position(|x| x.eq_ignore_ascii_case(&c[4]))? + 1;
     let iso = format!("{}-{m:02}-{:02}T{:02}:{}:00+08:00", &c[5], c[3].parse::<u32>().ok()?, c[1].parse::<u32>().ok()?, &c[2]);
@@ -30,7 +29,7 @@ fn parse_date(s: &str) -> Option<i64> {
 }
 
 fn grab(html: &str, re: &str) -> Option<String> {
-    Regex::new(re).ok()?.captures(html).map(|c| html_unescape(c[1].trim())).filter(|s| !s.is_empty())
+    crate::extract::util::regex_cached(re).ok()?.captures(html).map(|c| html_unescape(c[1].trim())).filter(|s| !s.is_empty())
 }
 
 pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {

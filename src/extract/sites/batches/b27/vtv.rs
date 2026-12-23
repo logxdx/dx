@@ -31,7 +31,7 @@ fn vtv_master(html: &str) -> Option<String> {
     // `data-vid` is a media path (the related-video list's `data-vid`s are bare numbers).
     let start = html.find("video-highlight-box").unwrap_or(0);
     let rest = &html[start..];
-    let re = regex::Regex::new(r#"(?s)<div[^>]+class="VCSortableInPreviewMode"[^>]*?data-vid=["']([^"']*/[^"']+)["']"#).ok()?;
+    let re = crate::extract::util::regex_cached(r#"(?s)<div[^>]+class="VCSortableInPreviewMode"[^>]*?data-vid=["']([^"']*/[^"']+)["']"#).ok()?;
     let vid = re.captures(rest)?[1].to_string();
     let vid = html_unescape(&vid);
     let path = vid.strip_prefix("vtv.mediacdn.vn/").unwrap_or(&vid);

@@ -6,7 +6,6 @@
 
 use crate::extract::util::{date_from_unix, host, jnum, jstr, json_at, path_parts, query_param, url_join};
 use crate::extract::{ExtractError, Extracted, Format, Http, Media, Result, Subtitle, Thumbnail};
-use regex::Regex;
 use serde_json::Value;
 
 fn video_id(url: &str) -> Option<String> {
@@ -38,7 +37,7 @@ fn initial_state(html: &str) -> Option<Value> {
     let start = html.find("window.__INITIAL_STATE__")? + "window.__INITIAL_STATE__".len();
     let tail = &html[start..];
     let end = tail.find("</script>").unwrap_or(tail.len());
-    let fixed = Regex::new(r"([:\[,])undefined\b").ok()?.replace_all(&tail[..end], "${1}null").into_owned();
+    let fixed = crate::extract::util::regex_cached(r"([:\[,])undefined\b").ok()?.replace_all(&tail[..end], "${1}null").into_owned();
     json_at(&fixed, 0)
 }
 
@@ -47,8 +46,8 @@ fn initial_state(html: &str) -> Option<Value> {
 /// Returns the file's URL with the rendition's (width, height, kbit/s).
 fn mp4_beside_best(master: &str, master_url: &str) -> Option<(String, Option<(u32, u32)>, f64)> {
     let lines: Vec<&str> = master.lines().collect();
-    let bw = Regex::new(r"BANDWIDTH=(\d+)").ok()?;
-    let res = Regex::new(r"RESOLUTION=(\d+)x(\d+)").ok()?;
+    let bw = crate::extract::util::regex_cached(r"BANDWIDTH=(\d+)").ok()?;
+    let res = crate::extract::util::regex_cached(r"RESOLUTION=(\d+)x(\d+)").ok()?;
     let mut best: Option<(u64, String, Option<(u32, u32)>)> = None;
     for (i, l) in lines.iter().enumerate() {
         let (Some(c), Some(next)) = (bw.captures(l).filter(|_| l.starts_with("#EXT-X-STREAM-INF")), lines.get(i + 1)) else { continue };
@@ -174,7 +173,6 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
 mod more {
     use crate::extract::util::{date_from_unix, jnum, jstr, meta, unix_from_iso, url_join};
     use crate::extract::{Entry, ExtractError, Extracted, Format, Http, Media, Playlist, Result};
-    use regex::Regex;
     use serde_json::Value;
 
     #[derive(Debug, PartialEq)]
@@ -190,7 +188,7 @@ mod more {
     }
 
     fn c(re: &str, url: &str) -> Option<Vec<String>> {
-        let caps = Regex::new(re).ok()?.captures(url)?;
+        let caps = crate::extract::util::regex_cached(re).ok()?.captures(url)?;
         Some((1..caps.len()).map(|i| caps.get(i).map(|m| m.as_str().to_string()).unwrap_or_default()).collect())
     }
 
@@ -238,10 +236,10 @@ mod more {
     async fn article(http: &Http, url: &str, id: &str) -> Result<Extracted> {
         let (_, page) = http.get_text(url, &[]).await?;
         let title = meta(&page, &["og:title", "twitter:title"]).or_else(|| crate::extract::util::html_title(&page)).unwrap_or_else(|| id.to_string());
-        let title = Regex::new(r"^(.+?)(?:\s*[|–-]\s*CBC.*)?$").ok().and_then(|r| r.captures(&title).map(|c| c[1].to_string())).unwrap_or(title);
+        let title = crate::extract::util::regex_cached(r"^(.+?)(?:\s*[|–-]\s*CBC.*)?$").ok().and_then(|r| r.captures(&title).map(|c| c[1].to_string())).unwrap_or(title);
         let mut ids: Vec<String> = Vec::new();
         for re in [r#"<iframe[^>]+src="[^"]+?mediaId=(\d+)""#, r#"<div[^>]+\bid=["']player-(\d+)"#, r#"guid["']\s*:\s*["'](\d+)"#] {
-            ids.extend(Regex::new(re).expect("re").captures_iter(&page).map(|c| c[1].to_string()));
+            ids.extend(crate::extract::util::regex_cached(re).expect("re").captures_iter(&page).map(|c| c[1].to_string()));
         }
         if let Some(state) = super::initial_state(&page) {
             for b in state["detail"]["content"]["body"].as_array().into_iter().flatten() {
@@ -372,7 +370,7 @@ mod more {
     fn item_media(id: &str, item: &Value, hls: String, extractor: &str) -> Media {
         let raw = jstr(item, &["title"]).unwrap_or_else(|| id.to_string());
         // "1. Smoke Signals" → "Smoke Signals".
-        let title = Regex::new(r"^\d+\. (.+)$").ok().and_then(|r| r.captures(&raw).map(|c| c[1].to_string())).unwrap_or(raw);
+        let title = crate::extract::util::regex_cached(r"^\d+\. (.+)$").ok().and_then(|r| r.captures(&raw).map(|c| c[1].to_string())).unwrap_or(raw);
         let ts = jstr(item, &["metadata", "availabilityDate"]).and_then(|t| unix_from_iso(&t));
         Media {
             id: id.to_string(),
@@ -432,7 +430,7 @@ mod more {
 
     async fn gem_page(http: &Http, url: &str) -> Result<Value> {
         let (_, page) = http.get_text(url, &[]).await?;
-        let m = Regex::new(r#"<script[^>]+id=["']__NEXT_DATA__["'][^>]*>"#).ok().and_then(|r| r.find(&page)).ok_or_else(|| ExtractError::parse("CBC Gem: no page data"))?;
+        let m = crate::extract::util::regex_cached(r#"<script[^>]+id=["']__NEXT_DATA__["'][^>]*>"#).ok().and_then(|r| r.find(&page)).ok_or_else(|| ExtractError::parse("CBC Gem: no page data"))?;
         let nd = crate::extract::util::json_at(&page, m.end()).ok_or_else(|| ExtractError::parse("CBC Gem: no page data"))?;
         Ok(nd["props"]["pageProps"]["data"].clone())
     }

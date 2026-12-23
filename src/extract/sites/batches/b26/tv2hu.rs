@@ -102,7 +102,7 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
 
 /// Text without its HTML tags, trimmed.
 fn strip_tags(s: &str) -> String {
-    regex::Regex::new(r"<[^>]+>").unwrap().replace_all(s, "").replace('\u{a0}', " ").trim().to_string()
+    crate::extract::util::regex_cached(r"<[^>]+>").unwrap().replace_all(s, "").replace('\u{a0}', " ").trim().to_string()
 }
 
 /// The named entities of Hungarian accented letters (the description is written with them), then the common ones.

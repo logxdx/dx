@@ -6,7 +6,6 @@
 use crate::extract::sites::batches::b04::theplatform::{exception_error, parse_smil, smil_formats};
 use crate::extract::util::{date_from_unix, parse_duration, unix_from_iso};
 use crate::extract::{ExtractError, Extracted, Http, Media, Result, Subtitle, Thumbnail};
-use regex::Regex;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -17,7 +16,7 @@ pub fn matches(url: &str) -> bool {
 }
 
 fn video_id(url: &str) -> Option<String> {
-    let re = Regex::new(
+    let re = crate::extract::util::regex_cached(
         r"^https?://(?:www\.)?sbs\.com\.au/(?:ondemand(?:/video/(?:single/)?|/(?:movie|tv-program)/[^/]+/|/(?:tv|news)-series/(?:[^/]+/){3}|.*?\bplay=|/watch/)|news/(?:embeds/)?video/)([0-9]+)",
     )
     .ok()?;

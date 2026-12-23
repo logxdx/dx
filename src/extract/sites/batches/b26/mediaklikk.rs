@@ -45,7 +45,7 @@ fn player_query(data: &Value) -> Option<String> {
 /// `YYYYMMDD` from the article date (`2025. augusztus 9.` or `2025.08.09.`).
 fn page_date(html: &str) -> Option<String> {
     let raw = search_html(html, &[r#"<p+\b[^>]+\bclass="article_date">([^<]+)<"#])?;
-    let nums: Vec<u32> = regex::Regex::new(r"\d+").ok()?.find_iter(&raw).filter_map(|m| m.as_str().parse().ok()).collect();
+    let nums: Vec<u32> = crate::extract::util::regex_cached(r"\d+").ok()?.find_iter(&raw).filter_map(|m| m.as_str().parse().ok()).collect();
     const MONTHS: [&str; 12] =
         ["január", "február", "március", "április", "május", "június", "július", "augusztus", "szeptember", "október", "november", "december"];
     let low = raw.to_lowercase();
@@ -59,7 +59,7 @@ fn page_date(html: &str) -> Option<String> {
 pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
     let c = captures(VALID, url).ok_or_else(|| ExtractError::unsupported(url))?;
     let (page_url, html) = http.get_text(url, &[]).await?;
-    let marker = regex::Regex::new(r#"loadPlayer\((?:\s*["'][^"']+["']\s*,)?"#).unwrap();
+    let marker = crate::extract::util::regex_cached(r#"loadPlayer\((?:\s*["'][^"']+["']\s*,)?"#).unwrap();
     let data = crate::extract::util::json_after_re(&html, &marker)
         .ok_or_else(|| ExtractError::unavailable("MediaKlikk: no video on this page"))?;
     let id = jstr(&data, &["contentId"]).ok_or_else(|| ExtractError::unavailable("MediaKlikk: no video on this page"))?;

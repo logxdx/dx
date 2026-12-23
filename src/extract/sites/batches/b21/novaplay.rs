@@ -4,11 +4,10 @@
 use super::common::search;
 use crate::extract::util::{date_from_unix, jnum, jstr, meta, parse_duration, unix_from_iso};
 use crate::extract::{ExtractError, Extracted, Format, Http, Media, Result};
-use regex::Regex;
 use serde_json::Value;
 
 fn video_id(url: &str) -> Option<String> {
-    Regex::new(r"^https?://play\.nova\.bg/video/[^?#]+/(\d+)").ok()?.captures(url).map(|c| c[1].to_string())
+    crate::extract::util::regex_cached(r"^https?://play\.nova\.bg/video/[^?#]+/(\d+)").ok()?.captures(url).map(|c| c[1].to_string())
 }
 
 pub fn matches(url: &str) -> bool {

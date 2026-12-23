@@ -38,9 +38,9 @@ pub fn matches(url: &str) -> bool {
 
 /// The `<p|div class="X">value</p|div>` fields of the page, as text; values garbled by the charset are dropped.
 fn field(html: &str, class: &str) -> Option<String> {
-    let re = regex::Regex::new(&format!(r#"(?s)<(?:p|div)\s+class="{}">(.+?)</(?:p|div)>"#, regex::escape(class))).ok()?;
+    let re = crate::extract::util::regex_cached(&format!(r#"(?s)<(?:p|div)\s+class="{}">(.+?)</(?:p|div)>"#, regex::escape(class))).ok()?;
     let v = re.captures(html)?[1].to_string();
-    let v = regex::Regex::new(r"<[^>]+>").ok()?.replace_all(&v, " ").into_owned();
+    let v = crate::extract::util::regex_cached(r"<[^>]+>").ok()?.replace_all(&v, " ").into_owned();
     let v = html_unescape(&v.split_whitespace().collect::<Vec<_>>().join(" "));
     (!v.is_empty() && !v.contains('\u{fffd}')).then_some(v)
 }

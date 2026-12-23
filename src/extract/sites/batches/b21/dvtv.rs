@@ -5,11 +5,10 @@ use super::common::{item_link, search_all, split_item};
 use super::js::js_to_json;
 use crate::extract::util::{date_from_unix, html_unescape, jnum, jstr, json_at, meta, unix_from_iso};
 use crate::extract::{Entry, ExtractError, Extracted, Format, Http, Media, Playlist, Result};
-use regex::Regex;
 use serde_json::Value;
 
 fn video_id(url: &str) -> Option<String> {
-    Regex::new(r"^https?://video\.aktualne\.cz/(?:[^/]+/)+r~([0-9a-f]{32})").ok()?.captures(url).map(|c| c[1].to_string())
+    crate::extract::util::regex_cached(r"^https?://video\.aktualne\.cz/(?:[^/]+/)+r~([0-9a-f]{32})").ok()?.captures(url).map(|c| c[1].to_string())
 }
 
 pub fn matches(url: &str) -> bool {
@@ -93,9 +92,9 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
     let start = page.find("BBXPlayer.setup(").ok_or_else(|| ExtractError::unavailable("DVTV: no video on this page"))?;
     let data = json_at(&page, start + "BBXPlayer.setup".len())
         .or_else(|| {
-            let raw = Regex::new(r"(?s)BBXPlayer\.setup\((.+?)\);").ok()?.captures(&page[start..])?[1].to_string();
+            let raw = crate::extract::util::regex_cached(r"(?s)BBXPlayer\.setup\((.+?)\);").ok()?.captures(&page[start..])?[1].to_string();
             // Function calls around values (`htmldeentitize("...")`) are dropped.
-            let raw = Regex::new(r"\w+?\((.+)\)").ok()?.replace_all(&raw, "$1").into_owned();
+            let raw = crate::extract::util::regex_cached(r"\w+?\((.+)\)").ok()?.replace_all(&raw, "$1").into_owned();
             parse_js(&raw)
         })
         .ok_or_else(|| ExtractError::parse("DVTV: unreadable player setup"))?;

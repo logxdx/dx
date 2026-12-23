@@ -46,7 +46,7 @@ fn tags(media: &Value) -> Vec<String> {
 /// The `get_streams_url` of the channel this live page shows (the page lists every channel's).
 fn live_streams_url(page: &str, channel: &str) -> Option<String> {
     let page = page.replace("\\\"", "\"").replace("\\/", "/");
-    let re = regex::Regex::new(r#""get_streams_url":"([^"]+)""#).ok()?;
+    let re = crate::extract::util::regex_cached(r#""get_streams_url":"([^"]+)""#).ok()?;
     let mut first = None;
     for c in re.captures_iter(&page) {
         let m = c.get(0)?;

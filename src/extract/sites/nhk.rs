@@ -7,7 +7,6 @@
 
 use crate::extract::util::{date_from_unix, host, jnum, jstr, path_parts, unix_from_iso, url_join};
 use crate::extract::{hls, Entry, ExtractError, Extracted, Format, Http, Media, Playlist, Result, Thumbnail};
-use regex::Regex;
 use serde_json::Value;
 
 /// (language, is video, episode id).
@@ -21,8 +20,8 @@ fn ids(url: &str) -> Option<(String, bool, String)> {
     }
     let lang = p.get(1).filter(|l| l.len() == 2)?.clone();
     let rest: Vec<&str> = p[2..].iter().map(String::as_str).collect();
-    let video_id = Regex::new(r"^\d{4}[\da-z]\d+$").ok()?;
-    let audio_id = Regex::new(r"^.+-\d{8}-[\da-z]+$").ok()?;
+    let video_id = crate::extract::util::regex_cached(r"^\d{4}[\da-z]\d+$").ok()?;
+    let audio_id = crate::extract::util::regex_cached(r"^.+-\d{8}-[\da-z]+$").ok()?;
     match rest.as_slice() {
         ["shows", id] | ["shows", "video", id] | ["ondemand", "video", id] if video_id.is_match(id) => Some((lang, true, id.to_string())),
         ["shows" | "ondemand", "audio", id] if audio_id.is_match(id) => Some((lang, false, id.to_string())),
@@ -35,7 +34,7 @@ fn program(url: &str) -> Option<(String, bool, String, bool)> {
     if ids(url).is_some() {
         return None;
     }
-    let re = Regex::new(
+    let re = crate::extract::util::regex_cached(
         r"^https?://www3\.nhk\.or\.jp/nhkworld/([a-z]{2})/(?:shows|tv)/(?:(audio)/programs/)?(\w+)/?(?:\?(?:[^#]+&)?type=(clip|(?:radio|tv)Episode))?",
     )
     .ok()?;
@@ -155,7 +154,6 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
 mod domestic {
     use crate::extract::util::{date_from_unix, html_unescape, jstr, parse_duration, unix_from_iso, url_join};
     use crate::extract::{Chapter, Entry, ExtractError, Extracted, Format, Http, Media, Playlist, Result};
-    use regex::Regex;
     use serde_json::Value;
 
     const RADIRU_RE: &str =
@@ -175,7 +173,7 @@ mod domestic {
     }
 
     fn caps(re: &str, url: &str) -> Option<Vec<Option<String>>> {
-        let c = Regex::new(re).ok()?.captures(url)?;
+        let c = crate::extract::util::regex_cached(re).ok()?.captures(url)?;
         Some((1..c.len()).map(|i| c.get(i).map(|m| m.as_str().to_string())).collect())
     }
 
@@ -323,13 +321,13 @@ mod domestic {
     async fn live(http: &Http, url: &str, station: &str) -> Result<Extracted> {
         let (_, xml) = http.get_text("https://www.nhk.or.jp/radio/config/config_web.xml", &[]).await?;
         let area = "tokyo";
-        let block = Regex::new(r"(?s)<data>(.*?)</data>")
+        let block = crate::extract::util::regex_cached(r"(?s)<data>(.*?)</data>")
             .expect("re")
             .captures_iter(&xml)
             .map(|c| c[1].to_string())
             .find(|b| b.contains(&format!("<area>{area}</area>")))
             .ok_or_else(|| ExtractError::parse("NHK らじる: no Tokyo area in the player configuration"))?;
-        let src = Regex::new(&format!(r"<{station}hls>\s*(?:<!\[CDATA\[)?\s*([^<\]]+)"))
+        let src = crate::extract::util::regex_cached(&format!(r"<{station}hls>\s*(?:<!\[CDATA\[)?\s*([^<\]]+)"))
             .expect("re")
             .captures(&block)
             .map(|c| c[1].trim().to_string())
@@ -363,12 +361,12 @@ mod domestic {
     async fn bangumi(http: &Http, kind: &str, das_id: &str) -> Result<Extracted> {
         let page_url = format!("https://www2.nhk.or.jp/school/movie/{kind}.cgi?das_id={das_id}");
         let (_, page) = http.get_text(&page_url, &[]).await.map_err(school_err)?;
-        let vars: std::collections::HashMap<String, String> = Regex::new(r#"var\s+([a-zA-Z_]+)\s*=\s*"([^"]+?)";"#)
+        let vars: std::collections::HashMap<String, String> = crate::extract::util::regex_cached(r#"var\s+([a-zA-Z_]+)\s*=\s*"([^"]+?)";"#)
             .expect("re")
             .captures_iter(&page)
             .map(|c| (c[1].to_string(), c[2].to_string()))
             .collect();
-        let obj: std::collections::HashMap<String, String> = Regex::new(r#"(?:program|clip)Obj\.([a-zA-Z_]+)\s*=\s*["']([^"']+?)["'];"#)
+        let obj: std::collections::HashMap<String, String> = crate::extract::util::regex_cached(r#"(?:program|clip)Obj\.([a-zA-Z_]+)\s*=\s*["']([^"']+?)["'];"#)
             .expect("re")
             .captures_iter(&page)
             .map(|c| (c[1].to_string(), c[2].to_string()))
@@ -380,12 +378,12 @@ mod domestic {
         }
         let m3u8 = format!("https://nhks-vh.akamaihd.net/i/das/{}/{vid}_V_000.f4v/master.m3u8", &vid[..vid.len().min(8)]);
         let duration = vars.get("r_duration").and_then(|d| parse_duration(d));
-        let starts: Vec<f64> = Regex::new(r"chapterTime\.push\('([0-9:]+?)'\);")
+        let starts: Vec<f64> = crate::extract::util::regex_cached(r"chapterTime\.push\('([0-9:]+?)'\);")
             .expect("re")
             .captures_iter(&page)
             .filter_map(|c| parse_duration(&c[1]))
             .collect();
-        let titles: Vec<String> = Regex::new(r#"<div class="cpTitle"><span>(scene\s*\d+)?</span>([^<]+?)</div>"#)
+        let titles: Vec<String> = crate::extract::util::regex_cached(r#"<div class="cpTitle"><span>(scene\s*\d+)?</span>([^<]+?)</div>"#)
             .expect("re")
             .captures_iter(&page)
             .map(|c| format!("{} {}", c.get(1).map(|m| m.as_str()).unwrap_or(""), html_unescape(&c[2])).trim().to_string())
@@ -412,14 +410,14 @@ mod domestic {
 
     async fn subject(http: &Http, url: &str, subject: &str) -> Result<Extracted> {
         let (final_url, page) = http.get_text(url, &[]).await.map_err(school_err)?;
-        let re = Regex::new(&format!(r#"href="((?:https?://(?:www\.nhk\.or\.jp|edu\.web\.nhk))?/school/{}/[^/"]+/)""#, regex::escape(subject))).expect("re");
+        let re = crate::extract::util::regex_cached(&format!(r#"href="((?:https?://(?:www\.nhk\.or\.jp|edu\.web\.nhk))?/school/{}/[^/"]+/)""#, regex::escape(subject))).expect("re");
         let mut seen = std::collections::HashSet::new();
         let entries: Vec<Entry> =
             re.captures_iter(&page).map(|c| url_join(&final_url, &c[1])).filter(|u| seen.insert(u.clone())).map(|u| Entry { url: u, ..Default::default() }).collect();
         if entries.is_empty() {
             return Err(ExtractError::unavailable("NHK for School: this page lists no programme (the site, now at edu.web.nhk, builds its lists in the browser)"));
         }
-        let title = Regex::new(r#"(?s)<span\s+class="subjectName">\s*<img\s*[^<]+>\s*([^<]+?)</span>"#)
+        let title = crate::extract::util::regex_cached(r#"(?s)<span\s+class="subjectName">\s*<img\s*[^<]+>\s*([^<]+?)</span>"#)
             .ok()
             .and_then(|r| r.captures(&page).map(|c| html_unescape(c[1].trim())))
             .unwrap_or_else(|| subject.to_string());
@@ -437,7 +435,7 @@ mod domestic {
             .map(|d| Entry { url: format!("https://www2.nhk.or.jp/school/movie/bangumi.cgi?das_id={d}"), id: Some(d), ..Default::default() })
             .collect();
         let title = crate::extract::util::html_title(&page)
-            .map(|t| Regex::new(r"\s*\|\s*NHK\s+for\s+School\s*$").expect("re").replace(&t, "").to_string())
+            .map(|t| crate::extract::util::regex_cached(r"\s*\|\s*NHK\s+for\s+School\s*$").expect("re").replace(&t, "").to_string())
             .unwrap_or_else(|| programme.to_string());
         Ok(Extracted::Playlist(Playlist { id: programme.to_string(), title, extractor: "NhkForSchoolProgramList".into(), webpage_url: url.to_string(), entries, ..Default::default() }))
     }

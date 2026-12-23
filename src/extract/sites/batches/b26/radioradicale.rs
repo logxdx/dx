@@ -46,7 +46,7 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
         return Err(ExtractError::blocked("radioradicale.it"));
     }
     let settings = json_after(&html, "jQuery.extend(Drupal.settings,")
-        .or_else(|| regex::Regex::new(r"jQuery\.extend\(Drupal\.settings\s*,").ok().and_then(|r| crate::extract::util::json_after_re(&html, &r)))
+        .or_else(|| crate::extract::util::regex_cached(r"jQuery\.extend\(Drupal\.settings\s*,").ok().and_then(|r| crate::extract::util::json_after_re(&html, &r)))
         .ok_or_else(|| ExtractError::unavailable("Radio Radicale: no player on this page"))?;
     let info = &settings["RRscheda"];
     let vids = videos(info);

@@ -117,7 +117,7 @@ async fn module_html(http: &Http, url: &str) -> Option<String> {
 fn drama_links(html: &str) -> Vec<String> {
     let start = html.find("p-drama-grid").or_else(|| html.find("p-drama-half-row"));
     let Some(start) = start else { return Vec::new() };
-    let re = regex::Regex::new(r#"<a[^>]+href="([^"]+)""#).expect("re");
+    let re = crate::extract::util::regex_cached(r#"<a[^>]+href="([^"]+)""#).expect("re");
     re.captures_iter(&html[start..]).map(|c| url_join("http://v.youku.com/", &c[1])).filter(|u| u.contains("id_")).collect()
 }
 
@@ -130,7 +130,7 @@ async fn show(http: &Http, url: &str, show_id: &str) -> Result<Extracted> {
         .ok_or_else(|| ExtractError::unavailable("Youku show: no episode list"))?;
     let mut links = drama_links(&first);
     let first_reload = search(&first, &[r#"<div[^>]+id="(reload_\d+)"#]);
-    let reload_ids: Vec<String> = regex::Regex::new(r#"<li[^>]+data-id="([^"]+)">"#)
+    let reload_ids: Vec<String> = crate::extract::util::regex_cached(r#"<li[^>]+data-id="([^"]+)">"#)
         .expect("re")
         .captures_iter(&first)
         .map(|c| c[1].to_string())

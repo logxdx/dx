@@ -12,7 +12,7 @@ const API: &str = "https://api.rctiplus.com/api";
 
 /// (type, id, display id) of a video URL.
 fn video(url: &str) -> Option<(String, String, String)> {
-    let re = regex::Regex::new(
+    let re = crate::extract::util::regex_cached(
         r"^https?://www\.rctiplus\.com/(?:programs/\d+?/.*?/)?(episode|clip|extra|live-event|missed-event)/(\d+)/([^/?#&]+)",
     )
     .ok()?;
@@ -25,7 +25,7 @@ fn series(url: &str) -> Option<(String, String, Option<String>)> {
     if video(url).is_some() {
         return None;
     }
-    let re = regex::Regex::new(r"^https?://www\.rctiplus\.com/programs/(\d+)/([^/?#&]+)(?:/(episodes|extras|clips))?").ok()?;
+    let re = crate::extract::util::regex_cached(r"^https?://www\.rctiplus\.com/programs/(\d+)/([^/?#&]+)(?:/(episodes|extras|clips))?").ok()?;
     let c = re.captures(url)?;
     Some((c[1].to_string(), c[2].to_string(), c.get(3).map(|m| m.as_str().to_string())))
 }
@@ -72,7 +72,7 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
     }
     let name = tv(url).ok_or_else(|| ExtractError::unsupported(url))?;
     let (_, html) = http.get_text(url, &[]).await?;
-    let re = regex::Regex::new(r#"url\s*:\s*["']https://api\.rctiplus\.com/api/v./([^/]+)/(\d+)/url"#).expect("valid regex");
+    let re = crate::extract::util::regex_cached(r#"url\s*:\s*["']https://api\.rctiplus\.com/api/v./([^/]+)/(\d+)/url"#).expect("valid regex");
     let c = re.captures(&html).ok_or_else(|| ExtractError::unavailable("RCTI+: no player on this page"))?;
     Ok(Extracted::Url { url: format!("https://www.rctiplus.com/{}/{}/{name}", &c[1], &c[2]) })
 }

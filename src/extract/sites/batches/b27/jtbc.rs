@@ -28,7 +28,7 @@ pub fn matches(url: &str) -> bool {
 
 /// The HLS links of the VOD answer, each its whole-stream playlist rather than a single-quality one.
 fn hls_links(v: &Value) -> Vec<String> {
-    let re = regex::Regex::new(r"/playlist_pd\d+\.m3u8").expect("valid regex");
+    let re = crate::extract::util::regex_cached(r"/playlist_pd\d+\.m3u8").expect("valid regex");
     let mut out: Vec<String> = Vec::new();
     for (_, s) in v["sources"]["HLS"].as_object().into_iter().flatten() {
         if let Some(f) = jstr(s, &["file"]).filter(|f| f.starts_with("http")) {

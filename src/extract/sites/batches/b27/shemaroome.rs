@@ -5,7 +5,6 @@
 use super::common::cap;
 use crate::extract::util::{base64_decode, jstr, meta};
 use crate::extract::{ExtractError, Extracted, Format, Http, Media, Result, Subtitle};
-use regex::Regex;
 
 fn video_id(url: &str) -> Option<String> {
     cap(r"^https?://(?:www\.)?shemaroome\.com/(?:movies|shows)/([^?#]+)", url, "").map(|s| s.trim_end_matches('/').replace('/', "_"))
@@ -74,7 +73,7 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
         extractor: "ShemarooMe".into(),
         webpage_url: url.to_string(),
         thumbnail: meta(&html, &["og:image"]),
-        description: cap(r"(?s)>Synopsis(</.+?)</", &html, "").map(|d| crate::extract::util::html_unescape(Regex::new(r"<[^>]+>").map(|r| r.replace_all(&d, "").trim().to_string()).unwrap_or(d).as_str())).filter(|d| !d.is_empty()),
+        description: cap(r"(?s)>Synopsis(</.+?)</", &html, "").map(|d| crate::extract::util::html_unescape(crate::extract::util::regex_cached(r"<[^>]+>").map(|r| r.replace_all(&d, "").trim().to_string()).unwrap_or(d).as_str())).filter(|d| !d.is_empty()),
         upload_date: date.map(|d| d.replace('-', "")).filter(|d| d.len() == 8),
         formats: vec![f],
         subtitles,

@@ -4,11 +4,10 @@
 use super::common::search;
 use crate::extract::util::html_unescape;
 use crate::extract::{ExtractError, Extracted, Format, Http, Media, Result};
-use regex::Regex;
 
 /// (base `https://<sub>.apa.at`, uuid).
 fn parse(url: &str) -> Option<(String, String)> {
-    let re = Regex::new(r"^(https?://[^/]+\.apa\.at)/embed/([\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12})").ok()?;
+    let re = crate::extract::util::regex_cached(r"^(https?://[^/]+\.apa\.at)/embed/([\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12})").ok()?;
     let c = re.captures(url)?;
     Some((c[1].to_string(), c[2].to_string()))
 }

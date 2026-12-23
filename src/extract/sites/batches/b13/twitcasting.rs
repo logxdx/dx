@@ -20,7 +20,7 @@ enum Kind {
 fn kind(url: &str) -> Option<Kind> {
     let url = split_item(url).0;
     let host = r"^https?://(?:[^/?#]+\.)?twitcasting\.tv/";
-    if let Some(c) = regex::Regex::new(&format!(r"{host}([^/?#]+)/(?:movie|twplayer)/(\d+)")).ok()?.captures(&url) {
+    if let Some(c) = crate::extract::util::regex_cached(&format!(r"{host}([^/?#]+)/(?:movie|twplayer)/(\d+)")).ok()?.captures(&url) {
         return Some(Kind::Movie(c[1].to_string(), c[2].to_string()));
     }
     if let Some(u) = cap(&format!(r"{host}([^/?#]+)/(?:show|archive)/?(?:[#?]|$)"), &url, "") {
@@ -49,7 +49,7 @@ fn movie_playlist(page: &str) -> Option<Vec<Value>> {
 
 /// A `Mon, 02 Jan 2006 15:04:05 +0900` date as Unix time.
 fn rfc2822(s: &str) -> Option<i64> {
-    let c = regex::Regex::new(r"(\d{1,2}) (\w{3}) (\d{4}) (\d{2}):(\d{2}):(\d{2}) ([+-])(\d{2})(\d{2})").ok()?.captures(s)?;
+    let c = crate::extract::util::regex_cached(r"(\d{1,2}) (\w{3}) (\d{4}) (\d{2}):(\d{2}):(\d{2}) ([+-])(\d{2})(\d{2})").ok()?.captures(s)?;
     let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     let m = months.iter().position(|x| *x == &c[2])? + 1;
     let iso = format!("{}-{m:02}-{:0>2}T{}:{}:{}{}{}:{}", &c[3], &c[1], &c[4], &c[5], &c[6], &c[7], &c[8], &c[9]);
@@ -59,7 +59,7 @@ fn rfc2822(s: &str) -> Option<i64> {
 async fn movie(http: &Http, url: &str, user: &str, id: &str) -> Result<Extracted> {
     let page_url = format!("https://twitcasting.tv/{user}/movie/{id}");
     let (_, page) = http.get_text(&page_url, &[]).await?;
-    if regex::Regex::new(r#"<form\s+method="POST">\s*<input\s+[^>]+?name="password""#).unwrap().is_match(&page) {
+    if crate::extract::util::regex_cached(r#"<form\s+method="POST">\s*<input\s+[^>]+?name="password""#).unwrap().is_match(&page) {
         return Err(ExtractError::login("TwitCasting: this broadcast is protected by a password, which dx can't send (no --video-password)"));
     }
     let title = element_by_id(&page, "movietitle")
@@ -165,7 +165,7 @@ async fn live(http: &Http, user: &str) -> Result<Extracted> {
     }
     // The history page lists the current broadcast first (password-protected and members-only ones too).
     let (_, page) = http.get_text(&format!("https://twitcasting.tv/{user}/show/"), &[]).await?;
-    let badge = regex::Regex::new(r#"(?s)<span\s*class="tw-movie-thumbnail2-badge"\s*data-status="live">\s*LIVE"#).unwrap().is_match(&page);
+    let badge = crate::extract::util::regex_cached(r#"(?s)<span\s*class="tw-movie-thumbnail2-badge"\s*data-status="live">\s*LIVE"#).unwrap().is_match(&page);
     let current = search(&page, &[r#"(?s)<a\s+class="tw-movie-thumbnail2"\s+href="/[^/"]+/movie/(\d+)""#]);
     match current {
         Some(id) if is_live == Some(true) || badge => Ok(Extracted::Url { url: format!("https://twitcasting.tv/{user}/movie/{id}") }),
@@ -175,7 +175,7 @@ async fn live(http: &Http, user: &str) -> Result<Extracted> {
 
 /// The history page links: each broadcast, and the next page's link (`/show/<n>-<id>` or `?type=history&page=<n>-<id>`).
 fn history_page(page: &str, user: &str, next: usize) -> (Vec<String>, Option<String>) {
-    let movies = regex::Regex::new(r#"(?s)<a\s+class="tw-movie-thumbnail2"\s+href="(/[^/"]+/movie/\d+)""#)
+    let movies = crate::extract::util::regex_cached(r#"(?s)<a\s+class="tw-movie-thumbnail2"\s+href="(/[^/"]+/movie/\d+)""#)
         .unwrap()
         .captures_iter(page)
         .map(|c| format!("https://twitcasting.tv{}", &c[1]))

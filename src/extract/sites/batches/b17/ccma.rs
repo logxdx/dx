@@ -4,7 +4,6 @@
 
 use crate::extract::util::{date_from_unix, parse_duration, unix_from_iso, url_ext};
 use crate::extract::{ExtractError, Extracted, Format, Http, Media, Result, Subtitle, Thumbnail};
-use regex::Regex;
 use std::collections::BTreeMap;
 
 pub fn matches(url: &str) -> bool {
@@ -13,17 +12,17 @@ pub fn matches(url: &str) -> bool {
 
 /// (`video` or `audio`, id).
 fn parse(url: &str) -> Option<(String, String)> {
-    let re = Regex::new(r"^https?://(?:www\.)?3cat\.cat/(?:3cat|tv3/sx3)/[^/?#]+/(video|audio)/(\d+)").ok()?;
+    let re = crate::extract::util::regex_cached(r"^https?://(?:www\.)?3cat\.cat/(?:3cat|tv3/sx3)/[^/?#]+/(video|audio)/(\d+)").ok()?;
     let c = re.captures(url)?;
     Some((c[1].to_string(), c[2].to_string()))
 }
 
 /// Width and height from a label such as `720p` or `640x360`.
 fn resolution(label: &str) -> (Option<u32>, Option<u32>) {
-    if let Some(c) = Regex::new(r"\b(\d+)[xX×](\d+)\b").unwrap().captures(label) {
+    if let Some(c) = crate::extract::util::regex_cached(r"\b(\d+)[xX×](\d+)\b").unwrap().captures(label) {
         return (c[1].parse().ok(), c[2].parse().ok());
     }
-    if let Some(c) = Regex::new(r"(?i)\b(\d+)[pi]\b").unwrap().captures(label) {
+    if let Some(c) = crate::extract::util::regex_cached(r"(?i)\b(\d+)[pi]\b").unwrap().captures(label) {
         return (None, c[1].parse().ok());
     }
     (None, None)

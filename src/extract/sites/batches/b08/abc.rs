@@ -21,7 +21,7 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
         return iview(http, &id).await;
     }
     if let Some(slug) = cap(SHOW_RE, url, "") {
-        let series = regex::Regex::new(SHOW_RE).ok().and_then(|r| r.captures(url)?.get(2).map(|m| m.as_str().to_string()));
+        let series = crate::extract::util::regex_cached(SHOW_RE).ok().and_then(|r| r.captures(url)?.get(2).map(|m| m.as_str().to_string()));
         return iview_show(http, url, &slug, series).await;
     }
     let id = cap(NEWS_RE, url, "").ok_or_else(|| ExtractError::unsupported(url))?;
@@ -43,14 +43,14 @@ async fn news(http: &Http, url: &str, id: &str) -> Result<Extracted> {
     ) {
         infos.push(serde_json::json!({ "url": crate::extract::util::abs_url(&u) }));
         youtube = true;
-    } else if let Some(v) = regex::Regex::new(r#""(?:sources|files|renditions)":\s*\["#)
+    } else if let Some(v) = crate::extract::util::regex_cached(r#""(?:sources|files|renditions)":\s*\["#)
         .ok()
         .and_then(|r| r.find(&page))
         .and_then(|m| crate::extract::util::json_at(&page, m.end() - 1))
     {
         infos = v.as_array().cloned().unwrap_or_else(|| vec![v]);
         video = infos.first().and_then(|i| jstr(i, &["contentType"]).or_else(|| jstr(i, &["MIMEType"]))).as_deref() == Some("video/mp4");
-    } else if let Some(c) = regex::Regex::new(r"inline(Video|Audio|YouTube)Data\.push\(").ok().and_then(|r| r.captures(&page)) {
+    } else if let Some(c) = crate::extract::util::regex_cached(r"inline(Video|Audio|YouTube)Data\.push\(").ok().and_then(|r| r.captures(&page)) {
         let kind = c[1].to_string();
         let v = js_after(&page, r"inline(?:Video|Audio|YouTube)Data\.push\(").unwrap_or_default();
         infos = v.as_array().cloned().unwrap_or_else(|| vec![v]);
@@ -76,7 +76,7 @@ async fn news(http: &Http, url: &str, id: &str) -> Result<Extracted> {
             ..Default::default()
         }));
     }
-    let name_re = regex::Regex::new(r"_(?:(\d+)|(\d+)k)\.mp4$").expect("re");
+    let name_re = crate::extract::util::regex_cached(r"_(?:(\d+)|(\d+)k)\.mp4$").expect("re");
     let mut formats = Vec::new();
     for (n, i) in infos.iter().enumerate() {
         let Some(u) = jstr(i, &["url"]) else { continue };

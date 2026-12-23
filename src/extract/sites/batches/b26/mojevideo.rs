@@ -51,7 +51,7 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
         search(&html, &[r#"\bvEx\s*=\s*["'](\d+)"#]).ok_or_else(|| ExtractError::unavailable("Mojevideo: no video on this page"))?;
     let list = search(&html, &[r"(?s)\bvHash\s*=\s*\[(.+?)\]"]).unwrap_or_default();
     let hashes: Vec<String> =
-        regex::Regex::new(r#"["']([^"']+)["']"#).unwrap().captures_iter(&list).map(|c| c[1].to_string()).collect();
+        crate::extract::util::regex_cached(r#"["']([^"']+)["']"#).unwrap().captures_iter(&list).map(|c| c[1].to_string()).collect();
     if hashes.is_empty() {
         return Err(ExtractError::unavailable("Mojevideo: no video on this page"));
     }

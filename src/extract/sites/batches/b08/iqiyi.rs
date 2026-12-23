@@ -118,7 +118,7 @@ async fn iqiyi(http: &Http, url: &str) -> Result<Extracted> {
 }
 
 async fn iqiyi_playlist(http: &Http, url: &str, page: &str) -> Result<Extracted> {
-    let re = regex::Regex::new(r#"<a[^>]+class="site-piclist_pic_link"[^>]+href="(https?://www\.iqiyi\.com/.+?\.html)""#).expect("re");
+    let re = crate::extract::util::regex_cached(r#"<a[^>]+class="site-piclist_pic_link"[^>]+href="(https?://www\.iqiyi\.com/.+?\.html)""#).expect("re");
     let mut entries: Vec<Entry> = re.captures_iter(page).map(|c| Entry { url: c[1].to_string(), ..Default::default() }).collect();
     if entries.is_empty() {
         return Err(ExtractError::unavailable("iQiyi: no video in this page (the site may need mainland China)"));

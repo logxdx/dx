@@ -2,12 +2,11 @@
 //! crypto and random helpers.
 
 use crate::extract::util::{html_unescape, json_at};
-use regex::Regex;
 use serde_json::Value;
 
 /// The first capture group of the first pattern in `pats` that matches `text`.
 pub fn search(text: &str, pats: &[&str]) -> Option<String> {
-    pats.iter().find_map(|p| Regex::new(p).ok()?.captures(text).and_then(|c| c.get(1)).map(|m| m.as_str().to_string()))
+    pats.iter().find_map(|p| crate::extract::util::regex_cached(p).ok()?.captures(text).and_then(|c| c.get(1)).map(|m| m.as_str().to_string()))
 }
 
 /// Like [`search`], HTML entities decoded and trimmed.
@@ -17,25 +16,25 @@ pub fn search_html(text: &str, pats: &[&str]) -> Option<String> {
 
 /// Does `re` match `s`?
 pub fn is_match(re: &str, s: &str) -> bool {
-    Regex::new(re).map(|r| r.is_match(s)).unwrap_or(false)
+    crate::extract::util::regex_cached(re).map(|r| r.is_match(s)).unwrap_or(false)
 }
 
 /// The named group `group` (or else the first group) of `re` in `s`.
 pub fn cap(re: &str, s: &str, group: &str) -> Option<String> {
-    let c = Regex::new(re).ok()?.captures(s)?;
+    let c = crate::extract::util::regex_cached(re).ok()?.captures(s)?;
     c.name(group).or_else(|| c.get(1)).map(|m| m.as_str().to_string())
 }
 
 /// The `__NEXT_DATA__` JSON of a Next.js page.
 pub fn next_data(html: &str) -> Option<Value> {
-    let m = Regex::new(r#"<script[^>]+id=["']__NEXT_DATA__["'][^>]*>"#).ok()?.find(html)?;
+    let m = crate::extract::util::regex_cached(r#"<script[^>]+id=["']__NEXT_DATA__["'][^>]*>"#).ok()?.find(html)?;
     json_at(html, m.end())
 }
 
 /// The JavaScript object or array literal that starts right after the first match of `marker` (a regex), read as JSON:
 /// first as is, then through [`js_to_json`] (unquoted keys, single quotes, `undefined`, trailing commas).
 pub fn js_after(text: &str, marker: &str) -> Option<Value> {
-    let m = Regex::new(marker).ok()?.find(text)?;
+    let m = crate::extract::util::regex_cached(marker).ok()?.find(text)?;
     if let Some(v) = json_at(text, m.end()) {
         return Some(v);
     }

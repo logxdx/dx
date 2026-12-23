@@ -7,7 +7,6 @@ use super::common::search;
 use crate::extract::hls;
 use crate::extract::util::{abs_url, date_from_unix, jnum, jstr, meta, parse_duration};
 use crate::extract::{ExtractError, Extracted, Format, Http, Media, Result, Thumbnail};
-use regex::Regex;
 
 #[derive(Debug, PartialEq)]
 enum Kind {
@@ -16,7 +15,7 @@ enum Kind {
 }
 
 fn kind(url: &str) -> Option<Kind> {
-    let nl = Regex::new(
+    let nl = crate::extract::util::regex_cached(
         r"^https?://(?:(?:www|static)\.)?(?:rtlxl\.nl/(?:[^#]*#!|programma)/[^/]+/|rtl\.nl/(?:(?:system/videoplayer/(?:[^/]+/)+(?:video_)?embed\.html|embed)\b.+?\buuid=|video/)|embed\.rtl\.nl/#uuid=)([0-9a-f-]+)",
     )
     .ok()?;
@@ -29,7 +28,7 @@ fn kind(url: &str) -> Option<Kind> {
         (r"^https?://www\.rtl\.lu/(?:tele|radio)/(live(?:-\d+)?|lauschteren)", "RTLLuLive"),
         (r"^https?://www\.rtl\.lu/radio/[\w-]+/s/(\d+)(?:\.html)?", "RTLLuRadio"),
     ];
-    lu.iter().find_map(|(p, name)| Regex::new(p).ok()?.captures(url).map(|c| Kind::Lu(c[1].to_string(), name)))
+    lu.iter().find_map(|(p, name)| crate::extract::util::regex_cached(p).ok()?.captures(url).map(|c| Kind::Lu(c[1].to_string(), name)))
 }
 
 pub fn matches(url: &str) -> bool {

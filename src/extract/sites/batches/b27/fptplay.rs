@@ -7,7 +7,7 @@ use crate::extract::{ExtractError, Extracted, Format, Http, Media, Result};
 
 /// (id, episode number from the URL).
 fn parse(url: &str) -> Option<(String, Option<u32>)> {
-    let re = regex::Regex::new(r"^https?://fptplay\.vn/xem-video/[^/]+-(\w+)(?:/tap-(\d+)?/?(?:[?#]|$)|)").ok()?;
+    let re = crate::extract::util::regex_cached(r"^https?://fptplay\.vn/xem-video/[^/]+-(\w+)(?:/tap-(\d+)?/?(?:[?#]|$)|)").ok()?;
     let c = re.captures(url)?;
     Some((c[1].to_string(), c.get(2).and_then(|e| e.as_str().parse().ok())))
 }

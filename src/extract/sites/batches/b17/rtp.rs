@@ -5,7 +5,6 @@
 
 use crate::extract::util::{base64_decode, date_from_unix, json_ld, meta, unix_from_iso, url_ext};
 use crate::extract::{Entry, ExtractError, Extracted, Format, Http, Media, Playlist, Result, Subtitle};
-use regex::Regex;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -15,7 +14,7 @@ pub fn matches(url: &str) -> bool {
 
 /// (programme `p…`, episode `e…`, asset id).
 fn parse(url: &str) -> Option<(String, String, Option<String>)> {
-    let re = Regex::new(r"^https?://(?:www\.)?rtp\.pt/play/(?:[^/#?]+/)?(p\d+)/(e\d+)(?:/[^/#?]+/(\d+))?").ok()?;
+    let re = crate::extract::util::regex_cached(r"^https?://(?:www\.)?rtp\.pt/play/(?:[^/#?]+/)?(p\d+)/(e\d+)(?:/[^/#?]+/(\d+))?").ok()?;
     let c = re.captures(url)?;
     Some((c[1].to_string(), c[2].to_string(), c.get(3).map(|m| m.as_str().to_string())))
 }
@@ -45,7 +44,7 @@ fn formats_from(urls: &[String]) -> Vec<Format> {
 
 /// `atob(decodeURIComponent(["a","b"].join("")))` replaced by the JSON string it makes.
 fn unobfuscate(js: &str) -> String {
-    let re = Regex::new(r#"(?s)atob\s*\(\s*decodeURIComponent\s*\(\s*(\[[0-9A-Za-z%,'"]*\])\s*\.\s*join\(\s*(?:""|'')\s*\)\s*\)\s*\)"#).unwrap();
+    let re = crate::extract::util::regex_cached(r#"(?s)atob\s*\(\s*decodeURIComponent\s*\(\s*(\[[0-9A-Za-z%,'"]*\])\s*\.\s*join\(\s*(?:""|'')\s*\)\s*\)\s*\)"#).unwrap();
     re.replace_all(js, |c: &regex::Captures| {
         let parts: Vec<String> = serde_json::from_str(&c[1].replace('\'', "\"")).unwrap_or_default();
         let joined = parts.concat();
@@ -64,7 +63,7 @@ fn percent_decode(s: &str) -> String {
 
 /// The media links of the page's player (the last `var f = …` or `RTPPlayer({… file: …})`).
 fn page_media_urls(html: &str) -> Vec<String> {
-    let re = Regex::new(r#"(?:var\s+f\s*=|RTPPlayer\(\{[^}]+file:)\s*(\{[^}]+\}|"[^"]+")"#).unwrap();
+    let re = crate::extract::util::regex_cached(r#"(?:var\s+f\s*=|RTPPlayer\(\{[^}]+file:)\s*(\{[^}]+\}|"[^"]+")"#).unwrap();
     let Some(last) = re.captures_iter(html).last() else { return vec![] };
     let raw = &last[1];
     if raw.starts_with('"') {
@@ -80,7 +79,7 @@ fn page_media_urls(html: &str) -> Vec<String> {
 /// The page's `vtt: [['PT','Português','https://….vtt']]` list.
 fn page_subtitles(html: &str) -> BTreeMap<String, Vec<Subtitle>> {
     let mut out: BTreeMap<String, Vec<Subtitle>> = BTreeMap::new();
-    let re = Regex::new(r#"\[\s*'([^']*)'\s*,\s*'([^']*)'\s*,\s*'(https?://[^']+\.vtt)'\s*\]"#).unwrap();
+    let re = crate::extract::util::regex_cached(r#"\[\s*'([^']*)'\s*,\s*'([^']*)'\s*,\s*'(https?://[^']+\.vtt)'\s*\]"#).unwrap();
     if let Some(i) = html.find("vtt:") {
         let seg = &html[i..html.len().min(i + 4000)];
         let seg = &seg[..seg.find("]]").map(|j| j + 2).unwrap_or(seg.len())];
@@ -165,7 +164,7 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
     let (_, html) = http.get_text(url, &[]).await?;
     let id = match asset {
         Some(a) => a,
-        None => Regex::new(r#"\basset_id\s*:\s*"(\d+)""#).unwrap().captures(&html).map(|c| c[1].to_string()).unwrap_or_else(|| ep.clone()),
+        None => crate::extract::util::regex_cached(r#"\basset_id\s*:\s*"(\d+)""#).unwrap().captures(&html).map(|c| c[1].to_string()).unwrap_or_else(|| ep.clone()),
     };
     let formats = formats_from(&page_media_urls(&html));
     if formats.is_empty() {

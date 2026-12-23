@@ -16,10 +16,10 @@ enum Kind {
 }
 
 fn kind(url: &str) -> Option<Kind> {
-    if let Some(c) = regex::Regex::new(r"^https?://(?:(?:www|v1)\.)?ustudio\.com/video/([^/]+)/([^/?#&]+)").ok()?.captures(url) {
+    if let Some(c) = crate::extract::util::regex_cached(r"^https?://(?:(?:www|v1)\.)?ustudio\.com/video/([^/]+)/([^/?#&]+)").ok()?.captures(url) {
         return Some(Kind::Video(c[1].to_string(), c[2].to_string()));
     }
-    let c = regex::Regex::new(r"^https?://(?:(?:app|embed)\.)?ustudio\.com/embed/([^/]+)/([^/?#&]+)").ok()?.captures(url)?;
+    let c = crate::extract::util::regex_cached(r"^https?://(?:(?:app|embed)\.)?ustudio\.com/embed/([^/]+)/([^/?#&]+)").ok()?.captures(url)?;
     Some(Kind::Embed(c[1].to_string(), c[2].to_string()))
 }
 
@@ -109,7 +109,7 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
 
 /// `YYYYMMDD` from "November 7, 2011" or "Nov 7, 2011".
 fn parse_us_date(s: &str) -> Option<String> {
-    let c = regex::Regex::new(r"([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2}),?\s+(\d{4})").ok()?.captures(s.trim())?;
+    let c = crate::extract::util::regex_cached(r"([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2}),?\s+(\d{4})").ok()?.captures(s.trim())?;
     let m = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"].iter().position(|m| c[1].eq_ignore_ascii_case(m))? + 1;
     Some(format!("{}{m:02}{:02}", &c[3], c[2].parse::<u32>().ok()?))
 }

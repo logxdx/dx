@@ -8,7 +8,6 @@
 
 use crate::extract::util::{abs_url, enc, url_join};
 use crate::extract::{Entry, ExtractError, Extracted, Format, Http, Media, Playlist, Result, Subtitle};
-use regex::Regex;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -144,7 +143,7 @@ enum Kind {
 fn kind(url: &str) -> Option<Kind> {
     let b = r"^https?://(?:mp3\.zing|zingmp3)\.vn/";
     let tmpl = |types: &str| format!(r"{b}({types})/[^/?#]+/(\w+)(?:\.html|\?)");
-    let cap = |p: &str| Regex::new(p).ok().and_then(|r| r.captures(url)).map(|c| (1..c.len()).map(|i| c.get(i).map(|m| m.as_str().to_string()).unwrap_or_default()).collect::<Vec<_>>());
+    let cap = |p: &str| crate::extract::util::regex_cached(p).ok().and_then(|r| r.captures(url)).map(|c| (1..c.len()).map(|i| c.get(i).map(|m| m.as_str().to_string()).unwrap_or_default()).collect::<Vec<_>>());
     if let Some(c) = cap(&tmpl("bai-hat|video-clip|embed|eps")) {
         return Some(Kind::Song(c[0].clone(), c[1].clone()));
     }

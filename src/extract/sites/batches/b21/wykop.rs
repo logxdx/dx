@@ -5,7 +5,6 @@
 
 use crate::extract::util::jstr;
 use crate::extract::{ExtractError, Extracted, Http, Result};
-use regex::Regex;
 use serde_json::{json, Value};
 
 /// The web front end's public app key, sent by every browser that opens wykop.pl.
@@ -21,7 +20,7 @@ enum Kind {
 }
 
 fn kind(url: &str) -> Option<Kind> {
-    let cap = |p: &str| Regex::new(p).ok()?.captures(url).map(|c| (c[1].to_string(), c.get(2).map(|m| m.as_str().to_string())));
+    let cap = |p: &str| crate::extract::util::regex_cached(p).ok()?.captures(url).map(|c| (c[1].to_string(), c.get(2).map(|m| m.as_str().to_string())));
     if let Some((d, Some(c))) = cap(r"^https?://(?:www\.)?wykop\.pl/link/(\d+)/[^/]+/komentarz/(\d+)") {
         return Some(Kind::DigComment(d, c));
     }

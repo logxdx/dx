@@ -4,7 +4,6 @@
 
 use crate::extract::util::{date_from_unix, enc, meta, unix_from_iso};
 use crate::extract::{ExtractError, Extracted, Format, Http, Media, Result};
-use regex::Regex;
 
 pub fn matches(url: &str) -> bool {
     let Ok(u) = url::Url::parse(url) else { return false };
@@ -27,7 +26,7 @@ fn guid(html: &str) -> Option<String> {
         r#"var\s+ids\s*=\s*\[["']([\da-fA-F]+)"#,
     ]
     .iter()
-    .find_map(|p| Regex::new(p).ok()?.captures(html).map(|c| c[1].to_string()))
+    .find_map(|p| crate::extract::util::regex_cached(p).ok()?.captures(html).map(|c| c[1].to_string()))
 }
 
 pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
@@ -45,7 +44,7 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
         }
     }
     if let Some(h) = data["hls_url"].as_str().filter(|u| u.starts_with("http")) {
-        let h = Regex::new(r"maxbr=\d+&?").unwrap().replace_all(h, "").trim_end_matches(['?', '&']).to_string();
+        let h = crate::extract::util::regex_cached(r"maxbr=\d+&?").unwrap().replace_all(h, "").trim_end_matches(['?', '&']).to_string();
         formats.push(Format::hls("hls", &h));
     }
     if formats.is_empty() {

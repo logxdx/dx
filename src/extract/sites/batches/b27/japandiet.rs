@@ -7,7 +7,6 @@
 use super::common::cap;
 use crate::extract::util::{html_unescape, url_join};
 use crate::extract::{Chapter, Entry, ExtractError, Extracted, Format, Http, Media, Playlist, Result};
-use regex::Regex;
 
 const SHUGIIN: &str = "https://www.shugiintv.go.jp";
 
@@ -31,13 +30,13 @@ fn kind(url: &str) -> Option<Kind> {
     if let Some(id) = cap(&format!(r"{shu}index\.php\?(?:[^#]*&)?live_deli_id=(\d+)"), url, "") {
         return Some(Kind::LiveDeli(id));
     }
-    if Regex::new(r"^https?://(?:www\.)?shugiintv\.go\.jp/(?:(?:jp|en)(?:/index\.php)?|index\.php)?/?(?:#.*)?$").ok()?.is_match(url) {
+    if crate::extract::util::regex_cached(r"^https?://(?:www\.)?shugiintv\.go\.jp/(?:(?:jp|en)(?:/index\.php)?|index\.php)?/?(?:#.*)?$").ok()?.is_match(url) {
         return Some(Kind::LiveIndex);
     }
     if let Some(id) = cap(r"^https?://www\.webtv\.sangiin\.go\.jp/webtv/detail\.php\?sid=(\d+)", url, "") {
         return Some(Kind::Sangiin(id));
     }
-    Regex::new(r"^https?://www\.webtv\.sangiin\.go\.jp/webtv/index\.php").ok()?.is_match(url).then_some(Kind::SangiinIndex)
+    crate::extract::util::regex_cached(r"^https?://www\.webtv\.sangiin\.go\.jp/webtv/index\.php").ok()?.is_match(url).then_some(Kind::SangiinIndex)
 }
 
 pub fn matches(url: &str) -> bool {
@@ -48,7 +47,7 @@ pub fn matches(url: &str) -> bool {
 fn japanese_date(text: &str) -> Option<String> {
     let t: String = text.chars().filter(|c| !c.is_whitespace() && *c != '\u{3000}').collect();
     let t = t.replace("元年", "1年");
-    let c = Regex::new(r"(明治|大正|昭和|平成|令和)?(\d+)年(\d+)月(\d+)日").ok()?.captures(&t)?;
+    let c = crate::extract::util::regex_cached(r"(明治|大正|昭和|平成|令和)?(\d+)年(\d+)月(\d+)日").ok()?.captures(&t)?;
     let mut y: i32 = c[2].parse().ok()?;
     if let Some(era) = c.get(1) {
         // Year 1 of an era is the year it began (令和元年 = 2019).
@@ -66,14 +65,14 @@ fn japanese_date(text: &str) -> Option<String> {
 /// `1時間2分3秒` / `02分` -> seconds.
 fn japanese_duration(text: &str) -> Option<f64> {
     let t: String = text.chars().filter(|c| !c.is_whitespace() && *c != '\u{3000}').collect();
-    let c = Regex::new(r"(?:(\d+)日間?)?(?:(\d+)時間?)?(?:(\d+)分)?(?:(\d+)秒)?").ok()?.captures(&t)?;
+    let c = crate::extract::util::regex_cached(r"(?:(\d+)日間?)?(?:(\d+)時間?)?(?:(\d+)分)?(?:(\d+)秒)?").ok()?.captures(&t)?;
     let n = |i: usize| c.get(i).and_then(|m| m.as_str().parse::<f64>().ok()).unwrap_or(0.0);
     let s = n(4) + n(3) * 60.0 + n(2) * 3600.0 + n(1) * 86400.0;
     (s > 0.0).then_some(s)
 }
 
 fn strip_tags(s: &str) -> String {
-    let s = Regex::new(r"<[^>]+>").map(|r| r.replace_all(s, "").into_owned()).unwrap_or_else(|_| s.to_string());
+    let s = crate::extract::util::regex_cached(r"<[^>]+>").map(|r| r.replace_all(s, "").into_owned()).unwrap_or_else(|_| s.to_string());
     html_unescape(s.trim())
 }
 
@@ -112,7 +111,7 @@ fn player_link(html: &str, deli: Option<&str>) -> Option<String> {
 
 /// Today's live proceedings on the top page: (live_deli_id, title).
 fn live_rooms(html: &str) -> Vec<(String, String)> {
-    let re = Regex::new(r#"(?s)<a[^>]+class="[^"]*play_live[^"]*"[^>]+href="[^"]*\?live_deli_id=(\d+)"[^>]*>(.+?)</a>"#).expect("valid regex");
+    let re = crate::extract::util::regex_cached(r#"(?s)<a[^>]+class="[^"]*play_live[^"]*"[^>]+href="[^"]*\?live_deli_id=(\d+)"[^>]*>(.+?)</a>"#).expect("valid regex");
     let mut out: Vec<(String, String)> = Vec::new();
     for c in re.captures_iter(html) {
         if !out.iter().any(|(i, _)| *i == c[1]) {
@@ -120,7 +119,7 @@ fn live_rooms(html: &str) -> Vec<(String, String)> {
         }
     }
     // The old page's rooms.
-    let old = Regex::new(r#"(?s)<a\s+href="[^"]+\?room_id=(room\d+)"\s*class="play_live".+?class="s12_14">(.+?)</td>"#).expect("valid regex");
+    let old = crate::extract::util::regex_cached(r#"(?s)<a\s+href="[^"]+\?room_id=(room\d+)"\s*class="play_live".+?class="s12_14">(.+?)</td>"#).expect("valid regex");
     for c in old.captures_iter(html) {
         out.push((c[1].to_string(), strip_tags(&c[2])));
     }
@@ -129,14 +128,14 @@ fn live_rooms(html: &str) -> Vec<(String, String)> {
 
 /// The library page's speakers as chapters (start from each link's `time=`; the last ends after its duration).
 fn vod_chapters(html: &str) -> Vec<Chapter> {
-    let re = Regex::new(r#"(?s)<li class="sp-row">.*?time=([\d.]+)">[^<]*</a><a[^>]+class="sp-nm[^"]*"[^>]*>(.+?)</a>(?:<span class="sp-dur">([^<]*)</span>)?"#).expect("valid regex");
+    let re = crate::extract::util::regex_cached(r#"(?s)<li class="sp-row">.*?time=([\d.]+)">[^<]*</a><a[^>]+class="sp-nm[^"]*"[^>]*>(.+?)</a>(?:<span class="sp-dur">([^<]*)</span>)?"#).expect("valid regex");
     let mut ch: Vec<(f64, String, Option<f64>)> = re
         .captures_iter(html)
         .filter_map(|c| Some((c[1].parse().ok()?, strip_tags(&c[2]), c.get(3).and_then(|d| japanese_duration(d.as_str())))))
         .collect();
     if ch.is_empty() {
         // The old page: `<A HREF="...time=N" class="play_vod">name</A>`.
-        let old = Regex::new(r#"(?i)<A\s+HREF="([^"]+?)"\s*class="play_vod">([^<].*?)</A>"#).expect("valid regex");
+        let old = crate::extract::util::regex_cached(r#"(?i)<A\s+HREF="([^"]+?)"\s*class="play_vod">([^<].*?)</A>"#).expect("valid regex");
         ch = old
             .captures_iter(html)
             .filter_map(|c| Some((cap(r"time=([\d.]+)", &c[1], "")?.parse().ok()?, strip_tags(&c[2]), None)))
@@ -244,7 +243,7 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
             let name = dd("会議名");
             let live = dd("公報掲載時刻").is_some();
             let description = cap(r"(?s)会議の経過\s*</h3>\s*<span[^>]*>(.+?)</span>", &html, "")
-                .map(|s| strip_tags(&Regex::new(r"(?i)<br\s*/?>").map(|r| r.replace_all(&s, "\n").into_owned()).unwrap_or(s)));
+                .map(|s| strip_tags(&crate::extract::util::regex_cached(r"(?i)<br\s*/?>").map(|r| r.replace_all(&s, "\n").into_owned()).unwrap_or(s)));
             let (m3u8, poster, is_live) = match cap(r#"var\s+videopath\s*=\s*["']([^"']+)["']"#, &html, "") {
                 Some(u) => (u, None, live),
                 None => {

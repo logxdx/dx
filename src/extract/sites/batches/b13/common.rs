@@ -2,24 +2,23 @@
 //! link convention, and the small crypto, encoding and random helpers the web players use.
 
 use crate::extract::util::{html_unescape, json_at};
-use regex::Regex;
 use serde_json::Value;
 
 /// The first capture group of the first pattern in `pats` that matches `text`.
 pub fn search(text: &str, pats: &[&str]) -> Option<String> {
-    pats.iter().find_map(|p| Regex::new(p).ok()?.captures(text).and_then(|c| c.get(1)).map(|m| m.as_str().to_string()))
+    pats.iter().find_map(|p| crate::extract::util::regex_cached(p).ok()?.captures(text).and_then(|c| c.get(1)).map(|m| m.as_str().to_string()))
 }
 
 /// The named group `group` (or else the first group) of `re` in `s`.
 pub fn cap(re: &str, s: &str, group: &str) -> Option<String> {
-    let c = Regex::new(re).ok()?.captures(s)?;
+    let c = crate::extract::util::regex_cached(re).ok()?.captures(s)?;
     c.name(group).or_else(|| c.get(1)).map(|m| m.as_str().to_string())
 }
 
 /// The JavaScript object or array literal that starts right after the first match of `marker` (a regex), read as JSON:
 /// first as is, then through [`js_to_json`] (unquoted keys, single quotes, `undefined`, trailing commas).
 pub fn js_after(text: &str, marker: &str) -> Option<Value> {
-    let m = Regex::new(marker).ok()?.find(text)?;
+    let m = crate::extract::util::regex_cached(marker).ok()?.find(text)?;
     if let Some(v) = json_at(text, m.end()) {
         return Some(v);
     }
@@ -309,14 +308,14 @@ pub fn rc4(data: &[u8], key: &[u8]) -> String {
 
 /// The text of an HTML fragment: tags dropped (`<br>` as a new line), entities decoded, trimmed.
 pub fn clean_html(s: &str) -> String {
-    let s = Regex::new(r"(?i)<br\s*/?>").map(|r| r.replace_all(s, "\n").into_owned()).unwrap_or_else(|_| s.to_string());
-    let s = Regex::new(r"(?s)<[^>]*>").map(|r| r.replace_all(&s, "").into_owned()).unwrap_or(s);
+    let s = crate::extract::util::regex_cached(r"(?i)<br\s*/?>").map(|r| r.replace_all(s, "\n").into_owned()).unwrap_or_else(|_| s.to_string());
+    let s = crate::extract::util::regex_cached(r"(?s)<[^>]*>").map(|r| r.replace_all(&s, "").into_owned()).unwrap_or(s);
     html_unescape(s.trim())
 }
 
 /// The inner HTML of the first element whose `id` is `id` (up to the first closing tag of its kind).
 pub fn element_by_id(html: &str, id: &str) -> Option<String> {
-    let re = Regex::new(&format!(r#"(?s)<([a-zA-Z][\w-]*)\b[^>]*\sid\s*=\s*["']{}["'][^>]*>"#, regex::escape(id))).ok()?;
+    let re = crate::extract::util::regex_cached(&format!(r#"(?s)<([a-zA-Z][\w-]*)\b[^>]*\sid\s*=\s*["']{}["'][^>]*>"#, regex::escape(id))).ok()?;
     let c = re.captures(html)?;
     let tag = c.get(1)?.as_str().to_ascii_lowercase();
     let start = c.get(0)?.end();

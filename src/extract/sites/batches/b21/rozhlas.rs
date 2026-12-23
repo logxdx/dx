@@ -7,7 +7,6 @@
 use super::common::{item_link, search, split_item};
 use crate::extract::util::{date_from_unix, html_unescape, jnum, jstr, meta, unix_from_iso};
 use crate::extract::{Entry, ExtractError, Extracted, Format, Http, Media, Playlist, Result};
-use regex::Regex;
 use serde_json::Value;
 
 #[derive(Debug, PartialEq)]
@@ -19,13 +18,13 @@ enum Kind {
 
 fn kind(url: &str) -> Option<Kind> {
     let url = url.split('#').next().unwrap_or(url);
-    if let Some(c) = Regex::new(r"^https?://(?:www\.)?prehravac\.rozhlas\.cz/audio/([0-9]+)").ok()?.captures(url) {
+    if let Some(c) = crate::extract::util::regex_cached(r"^https?://(?:www\.)?prehravac\.rozhlas\.cz/audio/([0-9]+)").ok()?.captures(url) {
         return Some(Kind::Player(c[1].to_string()));
     }
-    if let Some(c) = Regex::new(r"^https?://(?:\w+\.rozhlas|english\.radio)\.cz/[\w-]+-(\d+)").ok()?.captures(url) {
+    if let Some(c) = crate::extract::util::regex_cached(r"^https?://(?:\w+\.rozhlas|english\.radio)\.cz/[\w-]+-(\d+)").ok()?.captures(url) {
         return Some(Kind::Vltava(c[1].to_string()));
     }
-    let c = Regex::new(r"^https?://(?:www\.)?mujrozhlas\.cz/(?:[^/]+/)*([^/?#&]+)").ok()?.captures(url)?;
+    let c = crate::extract::util::regex_cached(r"^https?://(?:www\.)?mujrozhlas\.cz/(?:[^/]+/)*([^/?#&]+)").ok()?.captures(url)?;
     Some(Kind::Muj(c[1].to_string()))
 }
 
@@ -172,7 +171,7 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
                 return Ok(Extracted::Video(m));
             }
             let (_, page) = http.get_text(&page_url, &[]).await?;
-            let info = crate::extract::util::json_after_re(&page, &Regex::new(r"\bvar\s+dl\s*=").unwrap()).ok_or_else(|| ExtractError::parse("mujRozhlas: no page data"))?;
+            let info = crate::extract::util::json_after_re(&page, &crate::extract::util::regex_cached(r"\bvar\s+dl\s*=").unwrap()).ok_or_else(|| ExtractError::parse("mujRozhlas: no page data"))?;
             let entity = jstr(&info, &["siteEntityBundle"]).unwrap_or_default();
             match entity.as_str() {
                 "episode" | "serialPart" => {

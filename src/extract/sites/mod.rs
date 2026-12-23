@@ -305,6 +305,35 @@ macro_rules! any_matches {
 
 /// Whether a dedicated extractor (not `generic`) handles `url`.
 pub fn claims(url: &str) -> bool {
+    static WARM: std::sync::Once = std::sync::Once::new();
+    WARM.call_once(|| warm(url));
+    own_claims(url) || batches::claims(url)
+}
+
+/// Compiles every extractor's link patterns on a few threads at once. Each compiles its own on its first match, and
+/// one after the other they cost a link about 0.2 s before anything starts (a plain file link too, since a site may
+/// claim one); side by side it is about the slowest batch. A thread that can't start leaves its patterns to compile
+/// on first use, as before.
+fn warm(url: &str) {
+    let mut jobs: Vec<fn(&str) -> bool> = vec![own_claims];
+    jobs.extend_from_slice(batches::ALL_CLAIMS);
+    let n = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8);
+    // Each thread takes the next batch not yet taken, so the slow ones spread out.
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..n {
+            let (jobs, next) = (&jobs, &next);
+            let _ = std::thread::Builder::new().spawn_scoped(s, move || {
+                while let Some(f) = jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    f(url);
+                }
+            });
+        }
+    });
+}
+
+/// The extractors written for dx before the batch ports.
+fn own_claims(url: &str) -> bool {
     any_matches!(
         url, youtube, vimeo, dailymotion, twitch, streamable, twitter, reddit, bluesky, tiktok, instagram, facebook,
         soundcloud, bandcamp, archive_org, bilibili, bilibili_intl, imgur, telegram, jwplayer, brightcove, wistia, kaltura, vidyard,
@@ -315,7 +344,6 @@ pub fn claims(url: &str) -> bool {
         || player_claims(url)
         || social2_claims(url)
         || news_claims(url)
-        || batches::claims(url)
 }
 
 /// News and magazine sites.

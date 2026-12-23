@@ -18,7 +18,7 @@ enum Kind {
 }
 
 fn kind(url: &str) -> Option<Kind> {
-    let c = regex::Regex::new(r"^https?://asobichannel\.asobistore\.jp/(watch/([\w-]+)|tag/([a-z0-9_-]+))").ok()?.captures(url)?;
+    let c = crate::extract::util::regex_cached(r"^https?://asobichannel\.asobistore\.jp/(watch/([\w-]+)|tag/([a-z0-9_-]+))").ok()?.captures(url)?;
     match (c.get(2), c.get(3)) {
         (Some(w), _) => Some(Kind::Watch(w.as_str().to_string())),
         (_, Some(t)) => Some(Kind::Tag(t.as_str().to_string())),
@@ -35,7 +35,7 @@ async fn microcms(http: &Http, path: &str) -> Result<Value> {
 }
 
 fn clean(s: &str) -> String {
-    let t = regex::Regex::new(r"<[^>]+>").map(|r| r.replace_all(s, "\n").into_owned()).unwrap_or_default();
+    let t = crate::extract::util::regex_cached(r"<[^>]+>").map(|r| r.replace_all(s, "\n").into_owned()).unwrap_or_default();
     crate::extract::util::html_unescape(t.trim())
 }
 

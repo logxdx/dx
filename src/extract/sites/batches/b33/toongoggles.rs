@@ -10,7 +10,7 @@ const PARTNER: &str = "513551";
 
 /// (show id, episode id).
 fn parts(url: &str) -> Option<(String, Option<String>)> {
-    let c = regex::Regex::new(r"^https?://(?:www\.)?toongoggles\.com/shows/(\d+)(?:/[^/]+/episodes/(\d+))?").ok()?.captures(url)?;
+    let c = crate::extract::util::regex_cached(r"^https?://(?:www\.)?toongoggles\.com/shows/(\d+)(?:/[^/]+/episodes/(\d+))?").ok()?.captures(url)?;
     Some((c[1].to_string(), c.get(2).map(|m| m.as_str().to_string())))
 }
 

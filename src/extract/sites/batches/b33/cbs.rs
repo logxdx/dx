@@ -11,7 +11,7 @@ fn parts(url: &str) -> Option<(String, bool)> {
     if host(url) != "paramountpressexpress.com" {
         return None;
     }
-    let c = regex::Regex::new(r"^https?://(?:www\.)?paramountpressexpress\.com(?:/[\w-]+)+/(yt-)?video/?\?watch=([\w-]+)").ok()?.captures(url)?;
+    let c = crate::extract::util::regex_cached(r"^https?://(?:www\.)?paramountpressexpress\.com(?:/[\w-]+)+/(yt-)?video/?\?watch=([\w-]+)").ok()?.captures(url)?;
     Some((c[2].to_string(), c.get(1).is_some()))
 }
 

@@ -9,7 +9,6 @@
 use super::common::{clean, item_link, search, search_all, split_item};
 use crate::extract::util::{abs_url, date_from_unix, html_unescape, jnum, jpath, jstr, meta, unix_from_iso, url_join};
 use crate::extract::{Entry, ExtractError, Extracted, Format, Http, Media, Playlist, Result};
-use regex::Regex;
 use serde_json::{json, Value};
 
 const LP3_KEY: &str = "9bf6c5a2-a7d0-4980-9ed7-a3f7291f2a81";
@@ -27,7 +26,7 @@ enum Kind {
 }
 
 fn cap(pat: &str, url: &str) -> Option<String> {
-    Regex::new(pat).ok()?.captures(url).map(|c| c[1].to_string())
+    crate::extract::util::regex_cached(pat).ok()?.captures(url).map(|c| c[1].to_string())
 }
 
 fn kind(url: &str) -> Option<Kind> {
@@ -73,7 +72,7 @@ struct Rec {
 
 /// The players (`data-media="{...}"`) of an HTML fragment.
 fn player_recs(html: &str) -> Vec<Rec> {
-    let re = Regex::new(r#"<[^>]+data-media="?(\{[^>]+\})"?"#).unwrap();
+    let re = crate::extract::util::regex_cached(r#"<[^>]+data-media="?(\{[^>]+\})"?"#).unwrap();
     let mut out: Vec<Rec> = Vec::new();
     for c in re.captures_iter(html) {
         let Ok(m) = serde_json::from_str::<Value>(&html_unescape(&c[1])) else { continue };
@@ -201,7 +200,7 @@ async fn article(http: &Http, url: &str, item: Option<String>) -> Result<Extract
         .find(|v| v.is_object() && v.get("title").is_some())
         .ok_or_else(|| ExtractError::unavailable("Polskie Radio: no article here"))?;
     let title = jstr(a, &["title"]).map(|t| t.trim().to_string()).unwrap_or_else(|| id.clone());
-    let uuid = Regex::new(r"([a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12})").unwrap();
+    let uuid = crate::extract::util::regex_cached(r"([a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12})").unwrap();
     let mut recs: Vec<Rec> = a["attachments"]
         .as_array()
         .into_iter()
@@ -315,8 +314,8 @@ async fn category(http: &Http, url: &str, id: &str, item: Option<String>) -> Res
         return audition(http, &final_url, &aid, item).await;
     }
     let title = search(&page, &[r"<title>([^<]+?)(?: - [^<]+ - [^<]+| w [Pp]olskie[Rr]adio\.pl\s*)</title>"]).map(|t| html_unescape(t.trim()));
-    let art = Regex::new(r#"(?s)<article[^>]+>.*?<a[^>]+href=["']((?:(?:https?)?://[^/]+)?/\d+/\d+/Artykul/(\d+)[^"']*)["'][^>]*>.*?</article>"#).unwrap();
-    let next = Regex::new(r#"<div[^>]+class=["']next["'][^>]*>\s*<a[^>]+href="([^"]+)""#).unwrap();
+    let art = crate::extract::util::regex_cached(r#"(?s)<article[^>]+>.*?<a[^>]+href=["']((?:(?:https?)?://[^/]+)?/\d+/\d+/Artykul/(\d+)[^"']*)["'][^>]*>.*?</article>"#).unwrap();
+    let next = crate::extract::util::regex_cached(r#"<div[^>]+class=["']next["'][^>]*>\s*<a[^>]+href="([^"]+)""#).unwrap();
     let mut entries: Vec<Entry> = Vec::new();
     let mut content = page;
     let mut seen_pages = vec![final_url.clone()];
@@ -362,7 +361,7 @@ async fn category(http: &Http, url: &str, id: &str, item: Option<String>) -> Res
 
 /// (name, streamName, id) of the station whose player slug is `slug`, from the player's script.
 fn channel_from_bundle(js: &str, slug: &str) -> Option<(String, String, String)> {
-    let re = Regex::new(r#"\{name:"([^"]*)",streamName:"([^"]*)"[^{}]*?\bid:(\d+)[^{}]*?\burl:"([^"]*)""#).ok()?;
+    let re = crate::extract::util::regex_cached(r#"\{name:"([^"]*)",streamName:"([^"]*)"[^{}]*?\bid:(\d+)[^{}]*?\burl:"([^"]*)""#).ok()?;
     let found = re.captures_iter(js).find(|c| &c[4] == slug).map(|c| (c[1].to_string(), c[2].to_string(), c[3].to_string()));
     found
 }

@@ -3,30 +3,29 @@
 //! data, and a token-authorised Brightcove Playback API call (the part of Brightcove that Paramount Press Express needs).
 
 use crate::extract::util::{html_unescape, json_at};
-use regex::Regex;
 use serde_json::Value;
 
 /// The first capture group of the first pattern in `pats` that matches `text`.
 pub fn search(text: &str, pats: &[&str]) -> Option<String> {
-    pats.iter().find_map(|p| Regex::new(p).ok()?.captures(text).and_then(|c| c.get(1)).map(|m| m.as_str().to_string()))
+    pats.iter().find_map(|p| crate::extract::util::regex_cached(p).ok()?.captures(text).and_then(|c| c.get(1)).map(|m| m.as_str().to_string()))
 }
 
 /// The named group `group` (or else the first group) of `re` in `s`.
 pub fn cap(re: &str, s: &str, group: &str) -> Option<String> {
-    let c = Regex::new(re).ok()?.captures(s)?;
+    let c = crate::extract::util::regex_cached(re).ok()?.captures(s)?;
     c.name(group).or_else(|| c.get(1)).map(|m| m.as_str().to_string())
 }
 
 /// The `__NEXT_DATA__` JSON of a Next.js page.
 pub fn next_data(html: &str) -> Option<Value> {
-    let m = Regex::new(r#"<script[^>]+id=["']__NEXT_DATA__["'][^>]*>"#).ok()?.find(html)?;
+    let m = crate::extract::util::regex_cached(r#"<script[^>]+id=["']__NEXT_DATA__["'][^>]*>"#).ok()?.find(html)?;
     json_at(html, m.end())
 }
 
 /// The JavaScript object or array literal that starts right after the first match of `marker` (a regex), read as JSON:
 /// first as is, then through [`js_to_json`] (unquoted keys, single quotes, `undefined`, trailing commas).
 pub fn js_after(text: &str, marker: &str) -> Option<Value> {
-    let m = Regex::new(marker).ok()?.find(text)?;
+    let m = crate::extract::util::regex_cached(marker).ok()?.find(text)?;
     if let Some(v) = json_at(text, m.end()) {
         return Some(v);
     }
@@ -226,7 +225,7 @@ pub fn cookie(http: &crate::extract::Http, url: &str, name: &str) -> Option<Stri
 
 /// The page's React Server Components payload (`self.__next_f.push([1, "..."])` pieces), decoded and joined.
 pub fn next_flight(html: &str) -> String {
-    let Ok(re) = Regex::new(r#"self\.__next_f\.push\(\[1,\s*("(?:[^"\\]|\\.)*")\]\)"#) else { return String::new() };
+    let Ok(re) = crate::extract::util::regex_cached(r#"self\.__next_f\.push\(\[1,\s*("(?:[^"\\]|\\.)*")\]\)"#) else { return String::new() };
     re.captures_iter(html).filter_map(|c| serde_json::from_str::<String>(&c[1]).ok()).collect()
 }
 
@@ -280,7 +279,7 @@ pub fn uuid4() -> String {
 /// The `name="value"` hidden `<input>`s of a page (yt-dlp's `_hidden_inputs`).
 pub fn hidden_inputs(html: &str) -> std::collections::HashMap<String, String> {
     let mut out = std::collections::HashMap::new();
-    let Ok(re) = Regex::new(r"(?i)<input\b[^>]*>") else { return out };
+    let Ok(re) = crate::extract::util::regex_cached(r"(?i)<input\b[^>]*>") else { return out };
     for m in re.find_iter(html) {
         let tag = m.as_str();
         let attr = |n: &str| cap(&format!(r#"(?i)\b{n}\s*=\s*["']([^"']*)["']"#), tag, "");

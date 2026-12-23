@@ -25,10 +25,10 @@ fn kind(url: &str) -> Option<Kind> {
     if let Some(id) = cap(r"^https?://vod\.sooplive\.com/player/(\d+)/catchstory", &url, "") {
         return Some(Kind::CatchStory(id));
     }
-    if let Some(c) = regex::Regex::new(r"^https?://play\.sooplive\.com/([^/?#]+)(?:/(\d+))?").ok()?.captures(&url) {
+    if let Some(c) = crate::extract::util::regex_cached(r"^https?://play\.sooplive\.com/([^/?#]+)(?:/(\d+))?").ok()?.captures(&url) {
         return Some(Kind::Live(c[1].to_string(), c.get(2).map(|m| m.as_str().to_string())));
     }
-    let c = regex::Regex::new(r"^https?://(?:www\.)?sooplive\.com/station/([^/?#]+)/vod/?([^/?#]+)?").ok()?.captures(&url)?;
+    let c = crate::extract::util::regex_cached(r"^https?://(?:www\.)?sooplive\.com/station/([^/?#]+)/vod/?([^/?#]+)?").ok()?.captures(&url)?;
     Some(Kind::User(c[1].to_string(), c.get(2).map(|m| m.as_str().to_string()).unwrap_or_else(|| "all".into())))
 }
 

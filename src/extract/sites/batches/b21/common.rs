@@ -2,16 +2,15 @@
 //! that holds several (`#dx-item=<id>` in the link).
 
 use crate::extract::util::unix_from_iso;
-use regex::Regex;
 
 /// The first capture group of the first pattern in `pats` that matches `text`.
 pub fn search(text: &str, pats: &[&str]) -> Option<String> {
-    pats.iter().find_map(|p| Regex::new(p).ok()?.captures(text).and_then(|c| c.get(1)).map(|m| m.as_str().to_string()))
+    pats.iter().find_map(|p| crate::extract::util::regex_cached(p).ok()?.captures(text).and_then(|c| c.get(1)).map(|m| m.as_str().to_string()))
 }
 
 /// Every first capture group of `pat` in `text`, in order, without repeats.
 pub fn search_all(text: &str, pat: &str) -> Vec<String> {
-    let Ok(re) = Regex::new(pat) else { return Vec::new() };
+    let Ok(re) = crate::extract::util::regex_cached(pat) else { return Vec::new() };
     let mut out: Vec<String> = Vec::new();
     for c in re.captures_iter(text) {
         if let Some(m) = c.get(1) {
@@ -34,7 +33,7 @@ pub fn clean(s: &str) -> Option<String> {
 /// and `30.10.2020` (read as UTC when they carry no zone, as yt-dlp's `unified_timestamp` does).
 pub fn loose_ts(s: &str) -> Option<i64> {
     let s = s.trim();
-    let re = Regex::new(r"^(\d{1,2})[./](\d{1,2})[./](\d{4})(?:[ T,]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?").ok()?;
+    let re = crate::extract::util::regex_cached(r"^(\d{1,2})[./](\d{1,2})[./](\d{4})(?:[ T,]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?").ok()?;
     if let Some(c) = re.captures(s) {
         let g = |i: usize| c.get(i).map(|m| m.as_str().to_string());
         let iso = format!(
@@ -48,7 +47,7 @@ pub fn loose_ts(s: &str) -> Option<i64> {
         );
         return unix_from_iso(&iso);
     }
-    let re = Regex::new(r"^(\d{4})[./-](\d{1,2})[./-](\d{1,2})(.*)$").ok()?;
+    let re = crate::extract::util::regex_cached(r"^(\d{4})[./-](\d{1,2})[./-](\d{1,2})(.*)$").ok()?;
     let c = re.captures(s)?;
     let rest = c[4].trim_start_matches([' ', 'T']);
     let iso = format!("{}-{:0>2}-{:0>2}{}", &c[1], &c[2], &c[3], if rest.is_empty() { String::new() } else { format!("T{rest}") });

@@ -18,13 +18,13 @@ pub fn matches(url: &str) -> bool {
 
 /// (show slug, date, show title).
 fn details(html: &str) -> Option<(String, String, String)> {
-    let re = regex::Regex::new(r#"\.playShow(?:From)?\(['"]([^'"]+)['"],\s*['"]([0-9]{4}-[0-9]{2}-[0-9]{2})['"],\s*['"]([^'"]+)['"]"#).ok()?;
+    let re = crate::extract::util::regex_cached(r#"\.playShow(?:From)?\(['"]([^'"]+)['"],\s*['"]([0-9]{4}-[0-9]{2}-[0-9]{2})['"],\s*['"]([^'"]+)['"]"#).ok()?;
     if let Some(c) = re.captures(html) {
         return Some((c[1].to_string(), c[2].to_string(), html_unescape(&c[3])));
     }
     let tag = cap(r#"(<section[^>]+x-data=["']restream["'][^>]*>)"#, html, "")?;
     let attr = |n: &str| cap(&format!(r#"\b{n}=["']([^"']*)["']"#), &tag, "").filter(|s| !s.is_empty());
-    let date = attr("data-date").filter(|d| regex::Regex::new(r"^\d{4}-\d{2}-\d{2}$").map(|r| r.is_match(d)).unwrap_or(false))?;
+    let date = attr("data-date").filter(|d| crate::extract::util::regex_cached(r"^\d{4}-\d{2}-\d{2}$").map(|r| r.is_match(d)).unwrap_or(false))?;
     Some((attr("data-slug")?, date, html_unescape(&attr("data-name")?)))
 }
 

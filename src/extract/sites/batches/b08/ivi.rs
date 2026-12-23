@@ -16,7 +16,7 @@ const COMPILATION_RE: &str = r"^https?://(?:www\.)?ivi\.ru/watch/([a-z\d_-]+)(?:
 const KNOWN_FORMATS: &[&str] = &["MP4-low-mobile", "MP4-mobile", "FLV-lo", "MP4-lo", "FLV-hi", "MP4-hi", "MP4-SHQ", "MP4-HD720", "MP4-HD1080"];
 
 fn compilation(url: &str) -> Option<(String, Option<String>)> {
-    let c = regex::Regex::new(COMPILATION_RE).ok()?.captures(url)?;
+    let c = crate::extract::util::regex_cached(COMPILATION_RE).ok()?.captures(url)?;
     let id = c.get(1)?.as_str();
     // yt-dlp's `(?!\d+)`: a compilation id never starts with a digit.
     if id.starts_with(|ch: char| ch.is_ascii_digit()) {
@@ -109,7 +109,7 @@ async fn video(http: &Http, url: &str, id: &str) -> Result<Extracted> {
 
 async fn compilation_list(http: &Http, cid: &str, season: Option<String>) -> Result<Extracted> {
     let entries_of = |html: &str| -> Vec<Entry> {
-        let re = regex::Regex::new(&format!(r#"<a\b[^>]+\bhref=["']/watch/{}/(\d+)["']"#, regex::escape(cid))).expect("re");
+        let re = crate::extract::util::regex_cached(&format!(r#"<a\b[^>]+\bhref=["']/watch/{}/(\d+)["']"#, regex::escape(cid))).expect("re");
         re.captures_iter(html)
             .map(|c| Entry { url: format!("http://www.ivi.ru/watch/{cid}/{}", &c[1]), id: Some(c[1].to_string()), ..Default::default() })
             .collect()
@@ -122,7 +122,7 @@ async fn compilation_list(http: &Http, cid: &str, season: Option<String>) -> Res
     let title = meta(&page, &["title"]).or_else(|| search_html(&page, &[r"<title>([^<]+)"])).unwrap_or_else(|| id.clone());
     let mut entries = Vec::new();
     let seasons: Vec<String> = if season.is_none() {
-        let re = regex::Regex::new(&format!(r#"<a href="/watch/{}/season(\d+)"#, regex::escape(cid))).expect("re");
+        let re = crate::extract::util::regex_cached(&format!(r#"<a href="/watch/{}/season(\d+)"#, regex::escape(cid))).expect("re");
         re.captures_iter(&page).map(|c| c[1].to_string()).collect()
     } else {
         Vec::new()

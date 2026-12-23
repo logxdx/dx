@@ -6,7 +6,6 @@
 use super::common::search;
 use crate::extract::util::{html_unescape, json_ld, jstr, meta, parse_duration, url_join};
 use crate::extract::{Entry, ExtractError, Extracted, Format, Http, Media, Playlist, Result};
-use regex::Regex;
 use serde_json::{json, Value};
 
 const BASE: &str = "https://www.cda.pl";
@@ -18,11 +17,11 @@ enum Kind {
 }
 
 fn kind(url: &str) -> Option<Kind> {
-    let v = Regex::new(r"^https?://(?:(?:(?:www|m)\.)?cda\.pl/video|ebd\.cda\.pl/[0-9]+x[0-9]+)/([0-9a-z]+)").ok()?;
+    let v = crate::extract::util::regex_cached(r"^https?://(?:(?:(?:www|m)\.)?cda\.pl/video|ebd\.cda\.pl/[0-9]+x[0-9]+)/([0-9a-z]+)").ok()?;
     if let Some(c) = v.captures(url) {
         return Some(Kind::Video(c[1].to_string()));
     }
-    let f = Regex::new(r"^https?://(?:(?:www|m)\.)?cda\.pl/([\w-]+)/folder/(\d+)").ok()?;
+    let f = crate::extract::util::regex_cached(r"^https?://(?:(?:www|m)\.)?cda\.pl/([\w-]+)/folder/(\d+)").ok()?;
     let c = f.captures(url)?;
     Some(Kind::Folder(c[1].to_string(), c[2].to_string()))
 }
@@ -161,18 +160,18 @@ async fn video(http: &Http, id: &str, url: &str) -> Result<Extracted> {
     if page.contains("Ten film jest dostępny dla użytkowników premium") {
         return Err(ExtractError::login("CDA: this film is for CDA Premium users (use --cookies from a premium account)"));
     }
-    if Regex::new(r"niedostępn[ey] w(?:&nbsp;|\s+)Twoim kraju\s*<").map(|r| r.is_match(&page)).unwrap_or(false) {
+    if crate::extract::util::regex_cached(r"niedostępn[ey] w(?:&nbsp;|\s+)Twoim kraju\s*<").map(|r| r.is_match(&page)).unwrap_or(false) {
         return Err(ExtractError::new("GEO_BLOCKED", "CDA: this video is not available in your country (try --proxy)"));
     }
     let mut adult = false;
-    if Regex::new(r#"<button[^>]+name="[^"]*age_confirm[^"]*""#).map(|r| r.is_match(&page)).unwrap_or(false) {
+    if crate::extract::util::regex_cached(r#"<button[^>]+name="[^"]*age_confirm[^"]*""#).map(|r| r.is_match(&page)).unwrap_or(false) {
         page = page_with_cookie(http, &final_url, Some("age_confirm")).await?.1;
         adult = true;
     }
     let mut formats = Vec::new();
     let mut duration = None;
     formats_of(http, &page, id, &mut formats, &mut duration).await;
-    let btn = Regex::new(r#"<a[^>]+data-quality="[^"]+"[^>]+href="([^"]+)"[^>]+class="quality-btn"[^>]*>([0-9]+p)"#).ok();
+    let btn = crate::extract::util::regex_cached(r#"<a[^>]+data-quality="[^"]+"[^>]+href="([^"]+)"[^>]+class="quality-btn"[^>]*>([0-9]+p)"#).ok();
     let links: Vec<(String, String)> = btn.map(|r| r.captures_iter(&page).map(|c| (c[1].to_string(), c[2].to_string())).collect()).unwrap_or_default();
     for (href, res) in links {
         if formats.iter().any(|f| f.format_id == res) {
@@ -213,7 +212,7 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
         Kind::Video(id) => video(http, &id, url).await,
         Kind::Folder(channel, id) => {
             let (_, page) = http.get_text(url, &[]).await?;
-            let re = Regex::new(r#"<a[^>]+href="/video/([0-9a-z]+)""#).unwrap();
+            let re = crate::extract::util::regex_cached(r#"<a[^>]+href="/video/([0-9a-z]+)""#).unwrap();
             let mut entries: Vec<Entry> = Vec::new();
             for n in 1..=200 {
                 let p = match http.get_text(&format!("{BASE}/{channel}/folder/{id}/vfilm/{n}"), &[]).await {

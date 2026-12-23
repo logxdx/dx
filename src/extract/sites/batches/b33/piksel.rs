@@ -9,7 +9,7 @@ use serde_json::Value;
 
 /// (ref id, id).
 fn parts(url: &str) -> Option<(Option<String>, String)> {
-    let re = regex::Regex::new(
+    let re = crate::extract::util::regex_cached(
         r"^https?://(?:(?:player\.(?:olympusattelecom|vibebyvista)|(?:api|player)\.multicastmedia|(?:api-ovp|player)\.piksel)\.(?:com|tech)|(?:mz-edge\.stream\.co|movie-s\.nhk\.or)\.jp|vidego\.baltimorecity\.gov)/v/(?:refid/([^/]+)/prefid/)?([\w-]+)",
     )
     .ok()?;

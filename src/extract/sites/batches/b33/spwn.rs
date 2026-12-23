@@ -26,11 +26,11 @@ fn kind(url: &str) -> Option<Kind> {
     if let Some(ev) = cap(r"^https?://spwn\.jp/events/([^/?#]+)", url, "") {
         return Some(Kind::Event(ev, query_param(url, "vid").filter(|v| !v.is_empty())));
     }
-    if let Some(c) = regex::Regex::new(r"^https?://spwn\.jp/streams/(\w+)\?(?:[^#]+&)?crewBrandSlug=(\w+)").ok()?.captures(url) {
+    if let Some(c) = crate::extract::util::regex_cached(r"^https?://spwn\.jp/streams/(\w+)\?(?:[^#]+&)?crewBrandSlug=(\w+)").ok()?.captures(url) {
         let plan = query_param(url, "planContentId")?;
         return Some(Kind::Crew(c[1].to_string(), c[2].to_string(), plan));
     }
-    let c = regex::Regex::new(r"^https?://crew\.spwn\.jp/(\w+)/contents/(\w+)").ok()?.captures(url)?;
+    let c = crate::extract::util::regex_cached(r"^https?://crew\.spwn\.jp/(\w+)/contents/(\w+)").ok()?.captures(url)?;
     Some(Kind::Crew(c[2].to_string(), c[1].to_string(), c[2].to_string()))
 }
 
@@ -64,8 +64,8 @@ fn sv(fields: &Value, key: &str) -> Option<String> {
 }
 
 fn clean(s: &str) -> String {
-    let t = regex::Regex::new(r"(?i)<br\s*/?>").map(|r| r.replace_all(s, "\n").into_owned()).unwrap_or_default();
-    let t = regex::Regex::new(r"<[^>]+>").map(|r| r.replace_all(&t, "").into_owned()).unwrap_or_default();
+    let t = crate::extract::util::regex_cached(r"(?i)<br\s*/?>").map(|r| r.replace_all(s, "\n").into_owned()).unwrap_or_default();
+    let t = crate::extract::util::regex_cached(r"<[^>]+>").map(|r| r.replace_all(&t, "").into_owned()).unwrap_or_default();
     crate::extract::util::html_unescape(t.trim())
 }
 

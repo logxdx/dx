@@ -176,7 +176,7 @@ async fn video(http: &Http, url: &str, ty: Option<String>, id: &str) -> Result<E
             drm = true;
             continue;
         }
-        let u = regex::Regex::new(r"//staragvod(\d)").unwrap().replace(&u, "//staragvodweb$1").into_owned();
+        let u = crate::extract::util::regex_cached(r"//staragvod(\d)").unwrap().replace(&u, "//staragvodweb$1").into_owned();
         let ext = url_ext(&u).unwrap_or_default();
         let mut f = if tags.contains("package:hls") || ext == "m3u8" {
             Format::hls(&format!("hls-{n}"), &u)

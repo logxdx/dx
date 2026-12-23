@@ -4,7 +4,6 @@
 use super::common::search;
 use crate::extract::util::{date_from_unix, jnum, jstr};
 use crate::extract::{ExtractError, Extracted, Format, Http, Media, Result};
-use regex::Regex;
 use serde_json::Value;
 
 #[derive(Debug, PartialEq)]
@@ -14,10 +13,10 @@ enum Kind {
 }
 
 fn kind(url: &str) -> Option<Kind> {
-    if let Some(c) = Regex::new(r"^https?://(?:www\.)?bt\.no/spesial/vestlendingen/#!/(\d+)").ok()?.captures(url) {
+    if let Some(c) = crate::extract::util::regex_cached(r"^https?://(?:www\.)?bt\.no/spesial/vestlendingen/#!/(\d+)").ok()?.captures(url) {
         return Some(Kind::Vestlendingen(c[1].to_string()));
     }
-    Regex::new(r"^https?://(?:www\.)?bt\.no/(?:[^/]+/)+[^/]+-\d+\.html").ok()?.is_match(url).then_some(Kind::Article)
+    crate::extract::util::regex_cached(r"^https?://(?:www\.)?bt\.no/(?:[^/]+/)+[^/]+-\d+\.html").ok()?.is_match(url).then_some(Kind::Article)
 }
 
 pub fn matches(url: &str) -> bool {
@@ -35,7 +34,7 @@ fn svp_formats(data: &Value) -> Vec<Format> {
     if let Some(m) = jstr(s, &["mp4"]) {
         mp4.push(m);
     }
-    let dims = Regex::new(r"(\d+)_(\d+)_(\d+)").unwrap();
+    let dims = crate::extract::util::regex_cached(r"(\d+)_(\d+)_(\d+)").unwrap();
     for u in mp4 {
         if out.iter().any(|f: &Format| f.url == u) {
             continue;

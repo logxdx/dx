@@ -16,7 +16,6 @@
 use crate::extract::util::{date_from_unix, enc, host, html_unescape, jnum, jstr, ju64, path_parts, query_param, unix_from_iso};
 use crate::extract::{Entry, ExtractError, Extracted, Format, Http, Media, Playlist, Result, Thumbnail};
 use crate::extract::ws;
-use regex::Regex;
 use serde_json::{json, Value};
 
 const FRONTEND: [(&str, &str); 2] = [("X-Frontend-ID", "6"), ("X-Frontend-Version", "0")];
@@ -39,7 +38,7 @@ enum Page {
 }
 
 fn cap1(re: &str, s: &str) -> Option<String> {
-    Regex::new(re).ok()?.captures(s)?.get(1).map(|m| m.as_str().to_string())
+    crate::extract::util::regex_cached(re).ok()?.captures(s)?.get(1).map(|m| m.as_str().to_string())
 }
 
 fn page(url: &str) -> Option<Page> {
@@ -68,7 +67,7 @@ fn page(url: &str) -> Option<Page> {
     if let Some(id) = cap1(r"^https?://(?:sp\.)?live2?\.nicovideo\.jp/(?:watch|gate)/(lv\d+)", url) {
         return Some(Page::Live(id));
     }
-    if let Some(c) = Regex::new(r"^https?://ch\.nicovideo\.jp/([\w-]+)/video/?(continuation|member|pay|so\d{8})?(?:[/?#]|$)").ok()?.captures(url) {
+    if let Some(c) = crate::extract::util::regex_cached(r"^https?://ch\.nicovideo\.jp/([\w-]+)/video/?(continuation|member|pay|so\d{8})?(?:[/?#]|$)").ok()?.captures(url) {
         return Some(Page::Channel(c[1].to_string(), false, c.get(2).map(|m| m.as_str().to_string()).filter(|s| s.starts_with("so"))));
     }
     cap1(r"^https?://ch\.nicovideo\.jp/search/([^/?#]+)", url).map(|q| Page::Channel(q, true, None))
@@ -153,7 +152,7 @@ fn search_ids(page: &str) -> (Vec<Entry>, bool) {
             }
         }
     }
-    let ids: Vec<Entry> = Regex::new(r#"data-video-id=["']?([^"' >]+)"#)
+    let ids: Vec<Entry> = crate::extract::util::regex_cached(r#"data-video-id=["']?([^"' >]+)"#)
         .unwrap()
         .captures_iter(page)
         .map(|c| Entry { url: format!("https://www.nicovideo.jp/watch/{}", &c[1]), id: Some(c[1].to_string()), ..Default::default() })
@@ -198,7 +197,7 @@ async fn search(http: &Http, url: &str, kind: &str, q: &str) -> Result<Extracted
 /// A channel page's video links (`<a class="watchLink" href=...>`).
 fn channel_links(page: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for c in Regex::new(r#"<a\b[^>]*\bclass="[^"]*\bwatchLink\b[^"]*"[^>]*>"#).unwrap().find_iter(page) {
+    for c in crate::extract::util::regex_cached(r#"<a\b[^>]*\bclass="[^"]*\bwatchLink\b[^"]*"[^>]*>"#).unwrap().find_iter(page) {
         if let Some(h) = cap1(r#"\bhref="([^"]+)""#, c.as_str()) {
             let h = html_unescape(&h);
             if h.starts_with("http") && !out.contains(&h) {
@@ -398,7 +397,7 @@ async fn keep_seat(mut sock: ws::Ws, interval: u64) {
 
 /// The `data-props` JSON of the live page's `<script id="embedded-data">`.
 fn embedded_data(page: &str) -> Option<Value> {
-    let tag = Regex::new(r#"<script[^>]+id="embedded-data"[^>]*>"#).ok()?.find(page)?;
+    let tag = crate::extract::util::regex_cached(r#"<script[^>]+id="embedded-data"[^>]*>"#).ok()?.find(page)?;
     let raw = cap1(r#"data-props="([^"]*)""#, tag.as_str())?;
     serde_json::from_str(&html_unescape(&raw)).ok()
 }
@@ -411,7 +410,7 @@ fn live_thumbnails(program: &Value) -> Vec<Thumbnail> {
             Value::Object(o) => {
                 for (k, u) in o {
                     let Some(u) = u.as_str().filter(|u| u.starts_with("http")) else { continue };
-                    let wh = Regex::new(r"(\d+)x(\d+)").unwrap().captures(k).map(|c| (c[1].parse().ok(), c[2].parse().ok()));
+                    let wh = crate::extract::util::regex_cached(r"(\d+)x(\d+)").unwrap().captures(k).map(|c| (c[1].parse().ok(), c[2].parse().ok()));
                     let (width, height) = wh.unwrap_or((None, None));
                     out.push(Thumbnail { url: u.to_string(), width, height });
                 }
@@ -510,7 +509,7 @@ async fn live(http: &Http, url: &str, id: &str) -> Result<Extracted> {
         title,
         extractor: "niconico:live".into(),
         webpage_url: if url.contains("live.nicovideo.jp") { page_url.clone() } else { url.to_string() },
-        description: jstr(program, &["description"]).map(|d| html_unescape(&Regex::new(r"<[^>]+>").unwrap().replace_all(&d, ""))),
+        description: jstr(program, &["description"]).map(|d| html_unescape(&crate::extract::util::regex_cached(r"<[^>]+>").unwrap().replace_all(&d, ""))),
         channel: jstr(sg, &["name"]),
         channel_id: jstr(sg, &["id"]),
         uploader: jstr(program, &["supplier", "name"]),

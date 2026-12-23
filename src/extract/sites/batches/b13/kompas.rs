@@ -8,7 +8,7 @@ use crate::extract::{ExtractError, Extracted, Format, Http, Media, Result};
 use serde_json::Value;
 
 fn ids(url: &str) -> Option<(String, String)> {
-    let re = regex::Regex::new(r"^https?://video\.kompas\.com/\w+/(\d+)/([\w-]+)").ok()?;
+    let re = crate::extract::util::regex_cached(r"^https?://video\.kompas\.com/\w+/(\d+)/([\w-]+)").ok()?;
     let c = re.captures(url)?;
     Some((c[1].to_string(), c[2].to_string()))
 }

@@ -23,7 +23,7 @@ fn video_urls(page: &str) -> Option<Value> {
 
 /// Height and bitrate from an MP4 name like `..._720p_2628.mp4`.
 fn height_tbr(u: &str) -> (Option<u32>, Option<f64>) {
-    let re = regex::Regex::new(r"_(\d+)p_(\d+)\.mp4").unwrap();
+    let re = crate::extract::util::regex_cached(r"_(\d+)p_(\d+)\.mp4").unwrap();
     match re.captures(u) {
         Some(c) => (c[1].parse().ok(), c[2].parse().ok()),
         None => (None, None),

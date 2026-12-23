@@ -9,7 +9,7 @@ const API: &str = "https://api.whowatch.tv/lives";
 
 /// (`archives` or `viewer`, id).
 fn parse(url: &str) -> Option<(String, String)> {
-    let re = regex::Regex::new(r"^https?://whowatch\.tv/(archives|viewer)/(\d+)").ok()?;
+    let re = crate::extract::util::regex_cached(r"^https?://whowatch\.tv/(archives|viewer)/(\d+)").ok()?;
     let c = re.captures(url)?;
     Some((c[1].to_string(), c[2].to_string()))
 }

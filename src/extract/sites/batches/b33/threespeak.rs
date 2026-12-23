@@ -16,7 +16,7 @@ enum Kind {
 }
 
 fn kind(url: &str) -> Option<Kind> {
-    if let Some(c) = regex::Regex::new(r"^https?://(?:www\.)?3speak\.tv/watch\?v=([^/&#]+)/([^/$&#?]+)").ok()?.captures(url) {
+    if let Some(c) = crate::extract::util::regex_cached(r"^https?://(?:www\.)?3speak\.tv/watch\?v=([^/&#]+)/([^/$&#?]+)").ok()?.captures(url) {
         return Some(Kind::Watch(c[1].to_string(), c[2].to_string()));
     }
     cap(r"^https?://(?:www\.)?3speak\.tv/user/([^/$&?#]+)", url, "").map(Kind::User)

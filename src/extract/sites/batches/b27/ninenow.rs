@@ -12,7 +12,7 @@ const BRIGHTCOVE: &str = "http://players.brightcove.net/4460760524001/default_de
 
 /// (display id, `clip` or `episode`).
 fn parse(url: &str) -> Option<(String, String)> {
-    let re = regex::Regex::new(r"^https?://(?:www\.)?9now\.com\.au/(?:[^/?#]+/){2}((clip|episode)-[^/?#]+)").ok()?;
+    let re = crate::extract::util::regex_cached(r"^https?://(?:www\.)?9now\.com\.au/(?:[^/?#]+/){2}((clip|episode)-[^/?#]+)").ok()?;
     let c = re.captures(url)?;
     Some((c[1].to_string(), c[2].to_string()))
 }

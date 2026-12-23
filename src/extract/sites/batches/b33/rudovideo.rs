@@ -8,7 +8,7 @@ use crate::extract::{ExtractError, Extracted, Format, Http, Media, Result};
 
 /// (kind, id).
 fn parts(url: &str) -> Option<(String, String)> {
-    let c = regex::Regex::new(r"^https?://rudo\.video/(vod|podcast|live)/([^/?&#]+)").ok()?.captures(url)?;
+    let c = crate::extract::util::regex_cached(r"^https?://rudo\.video/(vod|podcast|live)/([^/?&#]+)").ok()?.captures(url)?;
     Some((c[1].to_string(), c[2].to_string()))
 }
 

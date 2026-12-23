@@ -5,12 +5,11 @@
 use super::common::search;
 use crate::extract::util::{date_from_unix, jnum, jstr, unix_from_iso, url_join};
 use crate::extract::{Chapter, ExtractError, Extracted, Format, Http, Media, Protocol, Result, Subtitle, Thumbnail};
-use regex::Regex;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
 fn video_id(url: &str) -> Option<String> {
-    Regex::new(r"^https?://(?:www\.)?3sat\.de/(?:[^/?#]+/)*([^/?#&]+)\.html").ok()?.captures(url).map(|c| c[1].to_string())
+    crate::extract::util::regex_cached(r"^https?://(?:www\.)?3sat\.de/(?:[^/?#]+/)*([^/?#&]+)\.html").ok()?.captures(url).map(|c| c[1].to_string())
 }
 
 pub fn matches(url: &str) -> bool {
@@ -19,7 +18,7 @@ pub fn matches(url: &str) -> bool {
 
 /// `16:9` as a width/height ratio.
 fn aspect(s: &str) -> Option<f64> {
-    let c = Regex::new(r"^(\d+):(\d+)").ok()?.captures(s)?;
+    let c = crate::extract::util::regex_cached(r"^(\d+):(\d+)").ok()?.captures(s)?;
     Some(c[1].parse::<f64>().ok()? / c[2].parse::<f64>().ok()?)
 }
 
@@ -35,7 +34,7 @@ fn iso3(lang: &str) -> String {
 
 /// Formats and subtitles of a PTMD document.
 fn ptmd(p: &Value, ratio: Option<f64>) -> (Vec<Format>, BTreeMap<String, Vec<Subtitle>>) {
-    let tbr_re = Regex::new(r"_(\d+)k_").unwrap();
+    let tbr_re = crate::extract::util::regex_cached(r"_(\d+)k_").unwrap();
     let mut seen: Vec<String> = Vec::new();
     let mut formats = Vec::new();
     for prio in p["priorityList"].as_array().into_iter().flatten() {
@@ -134,7 +133,7 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
     }
     let mut thumbnails: Vec<Thumbnail> = Vec::new();
     if let Some(l) = content["teaserImageRef"]["layouts"].as_object() {
-        let dim = Regex::new(r"^(\d+)x(\d+)$").unwrap();
+        let dim = crate::extract::util::regex_cached(r"^(\d+)x(\d+)$").unwrap();
         for (k, v) in l {
             let Some(u) = v.as_str().filter(|u| u.starts_with("http")) else { continue };
             let c = dim.captures(k);

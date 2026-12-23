@@ -96,7 +96,7 @@ enum Known {
 
 /// yt-dlp's `https?://(?:www\.)?(?:a|b|...)`, matched at the start of the link.
 fn list_re(list: &[&str]) -> Regex {
-    Regex::new(&format!(r"^https?://(?:www\.)?(?:{})", list.join("|"))).expect("known-site list")
+    crate::extract::util::regex_cached(&format!(r"^https?://(?:www\.)?(?:{})", list.join("|"))).expect("known-site list")
 }
 
 fn known(url: &str) -> Option<Known> {
@@ -115,7 +115,7 @@ fn known(url: &str) -> Option<Known> {
 
 /// RTL+ podcasts are not DRM-protected (yt-dlp's negative lookahead).
 fn podcast_exception(url: &str) -> bool {
-    Regex::new(r"^https?://(?:www\.)?plus\.rtl\.de/podcast/").map(|r| r.is_match(url)).unwrap_or(false)
+    crate::extract::util::regex_cached(r"^https?://(?:www\.)?plus\.rtl\.de/podcast/").map(|r| r.is_match(url)).unwrap_or(false)
 }
 
 /// Batches tried after this one, which win over the known-unsupported lists if they port one of these sites.

@@ -6,7 +6,6 @@
 
 use crate::extract::util::{date_from_unix, jstr};
 use crate::extract::{Entry, ExtractError, Extracted, Format, Http, Media, Playlist, Result, Subtitle};
-use regex::Regex;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -19,10 +18,10 @@ enum Kind {
 }
 
 fn kind(url: &str) -> Option<Kind> {
-    if let Some(c) = Regex::new(r"^https?://(?:www\.)?sonyliv\.com/shows/[^/?#&]+-(\d{10})/?(?:$|[?#])").ok()?.captures(url) {
+    if let Some(c) = crate::extract::util::regex_cached(r"^https?://(?:www\.)?sonyliv\.com/shows/[^/?#&]+-(\d{10})/?(?:$|[?#])").ok()?.captures(url) {
         return Some(Kind::Series(c[1].to_string()));
     }
-    let re = Regex::new(r"^(?:sonyliv:|https?://(?:www\.)?sonyliv\.com/(?:s(?:how|port)s/[^/]+|movies|clip|trailer|music-videos)/[^/?#&]+-)(\d+)").ok()?;
+    let re = crate::extract::util::regex_cached(r"^(?:sonyliv:|https?://(?:www\.)?sonyliv\.com/(?:s(?:how|port)s/[^/]+|movies|clip|trailer|music-videos)/[^/?#&]+-)(\d+)").ok()?;
     re.captures(url).map(|c| Kind::Video(c[1].to_string()))
 }
 

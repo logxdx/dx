@@ -6,7 +6,6 @@
 
 use crate::extract::util::{date_from_iso, enc, jstr};
 use crate::extract::{Entry, ExtractError, Extracted, Format, Http, Media, Playlist, Result};
-use regex::Regex;
 use serde_json::Value;
 
 const API: &str = "https://www.jiosaavn.com/api.php";
@@ -32,7 +31,7 @@ fn kind(url: &str) -> Option<Kind> {
         (r"/(?:s/playlist/(?:[^/?#]+/){2}|featured/[^/?#]+/)([^/?#]+)", |c| Kind::Playlist(c[1].to_string())),
         (r"/artist/[^/?#]+/([^/?#]+)", |c| Kind::Artist(c[1].to_string())),
     ];
-    pats.iter().find_map(|(p, f)| Regex::new(&format!("{base}{p}")).ok()?.captures(url).map(|c| f(&c)))
+    pats.iter().find_map(|(p, f)| crate::extract::util::regex_cached(&format!("{base}{p}")).ok()?.captures(url).map(|c| f(&c)))
 }
 
 pub fn matches(url: &str) -> bool {
@@ -172,7 +171,7 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
             let pid = format!("{show}-{season}");
             let (_, html) = http.get_text(url, &[]).await?;
             // The page data holds `new Date(...)` values, which aren't JSON.
-            let html = Regex::new(r"new Date\([^)]*\)").unwrap().replace_all(&html, "null");
+            let html = crate::extract::util::regex_cached(r"new Date\([^)]*\)").unwrap().replace_all(&html, "null");
             let init = super::common::js_after(&html, r"window\.__INITIAL_DATA__\s*=").ok_or_else(|| ExtractError::parse("JioSaavn: no page data"))?;
             let sv = &init["showView"];
             let show_id = jstr(sv, &["current_id"]).ok_or_else(|| ExtractError::parse("JioSaavn: no show id"))?;

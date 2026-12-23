@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 const QUERY: &str = "query GetVideoAndComments($id: String!) {\n    getVideo(id: $id) {\n        streamUrl\n        directUrl\n        unlisted\n        live\n        tags {\n            name\n        }\n        title\n        summary\n        playCount\n        largeImage\n        videoDuration\n        channel {\n            _id\n            title\n        }\n        createdAt\n    }\n}";
 
 fn video_id(url: &str) -> Option<String> {
-    if !regex::Regex::new(r"^https?://(?:www\.)?banned\.video/watch\?").ok()?.is_match(url) {
+    if !crate::extract::util::regex_cached(r"^https?://(?:www\.)?banned\.video/watch\?").ok()?.is_match(url) {
         return None;
     }
     query_param(url, "id").filter(|i| i.len() == 24 && i.chars().all(|c| c.is_ascii_hexdigit()))

@@ -15,7 +15,7 @@ fn playlist_id(url: &str) -> Option<String> {
     if media_id(url).is_some() {
         return None;
     }
-    let re = regex::Regex::new(r"^https?://[a-z]+\.le\.com/([a-z]+)/([a-z0-9_]+)").ok()?;
+    let re = crate::extract::util::regex_cached(r"^https?://[a-z]+\.le\.com/([a-z]+)/([a-z0-9_]+)").ok()?;
     let c = re.captures(url)?;
     (!c[1].starts_with("video")).then(|| c[2].to_string())
 }
@@ -121,7 +121,7 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
 
 async fn playlist(http: &Http, url: &str, pid: &str) -> Result<Extracted> {
     let (_, page) = http.get_text(url, &[]).await?;
-    let re = regex::Regex::new(r#"<a[^>]+href="http://www\.letv\.com/ptv/vplay/(\d+)\.html"#).expect("valid regex");
+    let re = crate::extract::util::regex_cached(r#"<a[^>]+href="http://www\.letv\.com/ptv/vplay/(\d+)\.html"#).expect("valid regex");
     let mut seen = Vec::new();
     for c in re.captures_iter(&page) {
         if !seen.contains(&c[1].to_string()) {

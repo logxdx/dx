@@ -24,7 +24,7 @@ fn files(video: &Value) -> Vec<(String, Option<u32>)> {
     urls.sort();
     urls.dedup();
     let filesh = video["filesh"].as_object().cloned().unwrap_or_default();
-    let height_re = regex::Regex::new(r"\.(\d{3,4})\.mp4(?:\?|$)").unwrap();
+    let height_re = crate::extract::util::regex_cached(r"\.(\d{3,4})\.mp4(?:\?|$)").unwrap();
     let mut out = Vec::new();
     for u in urls {
         let mut height = height_re.captures(&u).and_then(|c| c[1].parse::<u32>().ok());

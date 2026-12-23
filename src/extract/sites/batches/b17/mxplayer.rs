@@ -5,7 +5,6 @@
 
 use crate::extract::util::{host, url_join, url_ext};
 use crate::extract::{Entry, ExtractError, Extracted, Format, Http, Media, Playlist, Result, Thumbnail};
-use regex::Regex;
 use serde_json::Value;
 
 const BASE: &str = "https://www.mxplayer.in";
@@ -21,7 +20,7 @@ enum Kind {
 
 fn kind(url: &str) -> Option<Kind> {
     let b = r"^https?://(?:www\.)?mxplayer\.in/";
-    let re = |p: &str| Regex::new(&format!("{b}{p}")).ok();
+    let re = |p: &str| crate::extract::util::regex_cached(&format!("{b}{p}")).ok();
     if let Some(c) = re(r"detail/(episode|movie|season|shorts|tvshow)/([0-9a-f]{32})(?:[/?#]|$)")?.captures(url) {
         return Some(Kind::Redirect(c[1].to_string(), c[2].to_string()));
     }
@@ -53,13 +52,13 @@ async fn mxs(http: &Http, url: &str) -> Result<Value> {
             "MX Player: this title has moved to Prime Video, which is DRM-protected and which dx doesn't download",
         ));
     }
-    if let Some(c) = Regex::new(r#"(?s)class="[^"]*\bsub-message\b[^"]*"[^>]*>(.*?)</"#).unwrap().captures(&html) {
+    if let Some(c) = crate::extract::util::regex_cached(r#"(?s)class="[^"]*\bsub-message\b[^"]*"[^>]*>(.*?)</"#).unwrap().captures(&html) {
         let msg = super::common::clean_html(&c[1]);
         if !msg.is_empty() {
             return Err(ExtractError::new("GEO_BLOCKED", format!("MX Player: {msg}")));
         }
     }
-    crate::extract::util::json_after_re(&html, &Regex::new(r"window\.__mxs__\s*=").unwrap()).ok_or_else(|| ExtractError::parse("MX Player: no page data"))
+    crate::extract::util::json_after_re(&html, &crate::extract::util::regex_cached(r"window\.__mxs__\s*=").unwrap()).ok_or_else(|| ExtractError::parse("MX Player: no page data"))
 }
 
 fn clean(v: &Value) -> Option<String> {

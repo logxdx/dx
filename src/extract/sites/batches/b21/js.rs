@@ -173,7 +173,7 @@ fn close_of(c: &[char], start: usize) -> Option<usize> {
 
 /// Nuxt 2's payload `window.<name>=(function(a,b,...){return {...}}(1,"x",...))` as JSON, its variables filled in.
 pub fn nuxt_payload(page: &str, name: &str) -> Option<serde_json::Value> {
-    let re = regex::Regex::new(r"Object\.create\(null(?:,(\{.+?\}))?\)").ok()?;
+    let re = crate::extract::util::regex_cached(r"Object\.create\(null(?:,(\{.+?\}))?\)").ok()?;
     let fixed = re.replace_all(page, |c: &regex::Captures| c.get(1).map(|m| m.as_str().to_string()).unwrap_or_else(|| "null".into()));
     let marker = format!("{name}=(function(");
     let at = fixed.find(&marker)? + marker.len();

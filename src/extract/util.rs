@@ -534,6 +534,25 @@ pub fn abs_url(u: &str) -> String {
     }
 }
 
+/// `Regex::new` with the compiled pattern kept: helpers that take their pattern as an argument (and the link matchers
+/// that call them on every `claims`) compile each one once instead of on every call. A clone shares the compiled
+/// program. Patterns built from page data could pile up, so the cache starts over past 4096 of them.
+pub fn regex_cached(pat: &str) -> std::result::Result<Regex, regex::Error> {
+    static CACHE: OnceLock<std::sync::Mutex<std::collections::HashMap<String, Regex>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(r) = cache.lock().ok().and_then(|c| c.get(pat).cloned()) {
+        return Ok(r);
+    }
+    let r = Regex::new(pat)?;
+    if let Ok(mut c) = cache.lock() {
+        if c.len() >= 4096 {
+            c.clear();
+        }
+        c.insert(pat.to_string(), r.clone());
+    }
+    Ok(r)
+}
+
 /// The bytes of a `data:[<type>][;base64],<data>` link (RFC 2397); None for any other link. An extractor uses one
 /// for content it builds itself (ADN's decrypted subtitles), which is read here instead of being requested.
 pub fn data_url(url: &str) -> Option<Vec<u8>> {

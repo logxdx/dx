@@ -59,7 +59,7 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
         }
         return Err(ExtractError::unavailable(format!("OnDemandKorea: {msg}")));
     };
-    let re720 = regex::Regex::new(r"_720(p?)\.m3u8").expect("valid regex");
+    let re720 = crate::extract::util::regex_cached(r"_720(p?)\.m3u8").expect("valid regex");
     let mut formats = Vec::new();
     for (i, l) in links(r).into_iter().enumerate() {
         let hi = re720.replace(&l, "_1080${1}.m3u8").into_owned();

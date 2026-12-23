@@ -16,7 +16,7 @@ pub fn matches(url: &str) -> bool {
 }
 
 fn clean(s: &str) -> String {
-    let t = regex::Regex::new(r"<[^>]+>").map(|r| r.replace_all(s, " ").into_owned()).unwrap_or_default();
+    let t = crate::extract::util::regex_cached(r"<[^>]+>").map(|r| r.replace_all(s, " ").into_owned()).unwrap_or_default();
     crate::extract::util::html_unescape(t.split_whitespace().collect::<Vec<_>>().join(" ").trim())
 }
 

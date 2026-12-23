@@ -4,7 +4,6 @@
 
 use crate::extract::util::{date_from_unix, html_unescape, json_ld, meta, parse_duration, unix_from_iso};
 use crate::extract::{Entry, ExtractError, Extracted, Format, Http, Media, Playlist, Result};
-use regex::Regex;
 
 #[derive(Debug, PartialEq)]
 enum Kind {
@@ -13,7 +12,7 @@ enum Kind {
 }
 
 fn kind(url: &str) -> Option<Kind> {
-    let re = Regex::new(r"^https?://video\.kenh14\.vn/(playlist/|video/)?[\w-]+-([0-9]+)\.chn(?:[?#]|$)").ok()?;
+    let re = crate::extract::util::regex_cached(r"^https?://video\.kenh14\.vn/(playlist/|video/)?[\w-]+-([0-9]+)\.chn(?:[?#]|$)").ok()?;
     let c = re.captures(url)?;
     let id = c[2].to_string();
     Some(if c.get(1).map(|m| m.as_str()) == Some("playlist/") { Kind::Playlist(id) } else { Kind::Video(id) })
@@ -25,14 +24,14 @@ pub fn matches(url: &str) -> bool {
 
 /// The value of attribute `name` in the tag `tag`.
 fn attr(tag: &str, name: &str) -> Option<String> {
-    let re = Regex::new(&format!(r#"(?s)\s{}\s*=\s*(?:"([^"]*)"|'([^']*)')"#, regex::escape(name))).ok()?;
+    let re = crate::extract::util::regex_cached(&format!(r#"(?s)\s{}\s*=\s*(?:"([^"]*)"|'([^']*)')"#, regex::escape(name))).ok()?;
     let c = re.captures(tag)?;
     Some(html_unescape(c.get(1).or(c.get(2))?.as_str()))
 }
 
 /// The inner HTML of the first element whose class list holds `class` (no nested element of the same tag).
 fn by_class(html: &str, class: &str) -> Option<String> {
-    let re = Regex::new(&format!(r#"(?s)<([a-zA-Z0-9]+)[^>]*\sclass="(?:[^"]*\s)?{}(?:\s[^"]*)?"[^>]*>(.*?)</"#, regex::escape(class))).ok()?;
+    let re = crate::extract::util::regex_cached(&format!(r#"(?s)<([a-zA-Z0-9]+)[^>]*\sclass="(?:[^"]*\s)?{}(?:\s[^"]*)?"[^>]*>(.*?)</"#, regex::escape(class))).ok()?;
     let c = re.captures(html)?;
     Some(c[2].to_string())
 }
@@ -46,7 +45,7 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
 
 async fn video(http: &Http, url: &str, id: &str) -> Result<Extracted> {
     let (_, html) = http.get_text(url, &[]).await?;
-    let tag = Regex::new(r#"<[a-zA-Z]+\s[^<>]*type="VideoStream"[^<>]*>"#).unwrap().find(&html).map(|m| m.as_str().to_string());
+    let tag = crate::extract::util::regex_cached(r#"<[a-zA-Z]+\s[^<>]*type="VideoStream"[^<>]*>"#).unwrap().find(&html).map(|m| m.as_str().to_string());
     let tag = tag.ok_or_else(|| ExtractError::unavailable("Kenh14: no video on this page"))?;
     let direct = attr(&tag, "data-vid").filter(|v| !v.is_empty()).ok_or_else(|| ExtractError::unavailable("Kenh14: no video link"))?;
     let file = direct.strip_prefix("kenh14cdn.com/").unwrap_or(&direct);
@@ -99,7 +98,7 @@ async fn playlist(http: &Http, url: &str, id: &str) -> Result<Extracted> {
         .or_else(|| ld["name"].as_str().map(html_unescape))
         .unwrap_or_else(|| id.to_string());
     let mut seen = std::collections::HashSet::new();
-    let entries = Regex::new(r#"<[a-zA-Z]+\s[^<>]*class="(?:[^"]*\s)?video-item(?:\s[^"]*)?"[^<>]*>"#)
+    let entries = crate::extract::util::regex_cached(r#"<[a-zA-Z]+\s[^<>]*class="(?:[^"]*\s)?video-item(?:\s[^"]*)?"[^<>]*>"#)
         .unwrap()
         .find_iter(&html)
         .filter_map(|m| attr(m.as_str(), "data-id"))

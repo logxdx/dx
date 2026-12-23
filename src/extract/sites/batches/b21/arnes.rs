@@ -3,12 +3,11 @@
 
 use crate::extract::util::{date_from_unix, jnum, jstr, unix_from_iso};
 use crate::extract::{ExtractError, Extracted, Format, Http, Media, Result};
-use regex::Regex;
 
 const BASE: &str = "https://video.arnes.si";
 
 fn video_id(url: &str) -> Option<String> {
-    Regex::new(r"^https?://video\.arnes\.si/(?:[a-z]{2}/)?(?:watch|embed|api/(?:asset|public/video))/([0-9a-zA-Z]{12})")
+    crate::extract::util::regex_cached(r"^https?://video\.arnes\.si/(?:[a-z]{2}/)?(?:watch|embed|api/(?:asset|public/video))/([0-9a-zA-Z]{12})")
         .ok()?
         .captures(url)
         .map(|c| c[1].to_string())

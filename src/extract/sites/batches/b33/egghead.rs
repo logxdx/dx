@@ -13,7 +13,7 @@ enum Kind {
 }
 
 fn kind(url: &str) -> Option<Kind> {
-    let re = regex::Regex::new(r"^https?://(?:app\.)?egghead\.io/(?:(?:api/v1/)?(lessons)|(?:course|playlist)s)/([^/?#&]+)").ok()?;
+    let re = crate::extract::util::regex_cached(r"^https?://(?:app\.)?egghead\.io/(?:(?:api/v1/)?(lessons)|(?:course|playlist)s)/([^/?#&]+)").ok()?;
     let c = re.captures(url)?;
     let id = c[2].to_string();
     Some(if c.get(1).is_some() { Kind::Lesson(id) } else { Kind::Course(id) })

@@ -17,8 +17,8 @@ pub fn matches(url: &str) -> bool {
 
 /// Album intro HTML as plain text.
 fn clean_html(s: &str) -> String {
-    let s = regex::Regex::new(r"(?i)<br\s*/?>").map(|r| r.replace_all(s, "\n").into_owned()).unwrap_or_else(|_| s.to_string());
-    let s = regex::Regex::new(r"<[^>]+>").map(|r| r.replace_all(&s, "").into_owned()).unwrap_or(s);
+    let s = crate::extract::util::regex_cached(r"(?i)<br\s*/?>").map(|r| r.replace_all(s, "\n").into_owned()).unwrap_or_else(|_| s.to_string());
+    let s = crate::extract::util::regex_cached(r"<[^>]+>").map(|r| r.replace_all(&s, "").into_owned()).unwrap_or(s);
     crate::extract::util::html_unescape(s.trim())
 }
 

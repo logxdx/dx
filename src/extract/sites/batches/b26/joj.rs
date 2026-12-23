@@ -5,7 +5,6 @@
 use super::common::{captures, media, og_title, search};
 use crate::extract::util::{html_title, json_after_re, jstr};
 use crate::extract::{ExtractError, Extracted, Format, Http, Result};
-use regex::Regex;
 
 const VALID: &str = r"^https?://media\.joj\.sk/embed/([^/?#^]+)";
 
@@ -14,7 +13,7 @@ pub fn matches(url: &str) -> bool {
 }
 
 fn height_of(s: &str) -> Option<u32> {
-    let c = Regex::new(r"(\d+)[pP]|(pal)\.").ok()?.captures(s)?;
+    let c = crate::extract::util::regex_cached(r"(\d+)[pP]|(pal)\.").ok()?.captures(s)?;
     if c.get(2).is_some() {
         return Some(576);
     }
@@ -25,7 +24,7 @@ fn height_of(s: &str) -> Option<u32> {
 fn page_formats(html: &str) -> Vec<Format> {
     let Some(raw) = search(html, &[r"(?s)(?:src|bitrates)\s*=\s*(\{.+?\});"]) else { return Vec::new() };
     let json = raw.replace('\'', "\"");
-    let json = Regex::new(r#"([{,]\s*)([A-Za-z_]\w*)\s*:"#).unwrap().replace_all(&json, "$1\"$2\":").into_owned();
+    let json = crate::extract::util::regex_cached(r#"([{,]\s*)([A-Za-z_]\w*)\s*:"#).unwrap().replace_all(&json, "$1\"$2\":").into_owned();
     let v: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
     v["mp4"]
         .as_array()
@@ -43,7 +42,7 @@ fn page_formats(html: &str) -> Vec<Format> {
 
 /// The files of the old `Video.php` playlist (`<file path=... id=... label=...>`).
 fn playlist_formats(xml: &str) -> Vec<Format> {
-    let tag = Regex::new(r"<file\b([^>]*)>").unwrap();
+    let tag = crate::extract::util::regex_cached(r"<file\b([^>]*)>").unwrap();
     let attr = |t: &str, n: &str| search(t, &[&format!(r#"\b{n}="([^"]*)""#)]);
     tag.captures_iter(xml)
         .filter_map(|c| {
@@ -63,7 +62,7 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
     if html.contains("<title>Just a moment...</title>") {
         return Err(ExtractError::blocked("media.joj.sk"));
     }
-    let title = json_after_re(&html, &Regex::new(r"videoTitle\s*:").unwrap())
+    let title = json_after_re(&html, &crate::extract::util::regex_cached(r"videoTitle\s*:").unwrap())
         .and_then(|v| jstr(&v, &[]))
         .or_else(|| search(&html, &[r#"videoTitle\s*:\s*["']([^"']+)["']"#]))
         .or_else(|| html_title(&html))

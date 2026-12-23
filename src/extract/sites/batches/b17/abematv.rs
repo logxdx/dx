@@ -7,7 +7,6 @@
 
 use crate::extract::util::{date_from_unix, html_unescape, meta};
 use crate::extract::{Entry, ExtractError, Extracted, Format, Http, Media, Playlist, Result};
-use regex::Regex;
 use serde_json::{json, Value};
 
 const SECRET: &[u8] = b"v+Gjs=25Aw5erR!J8ZuvRrCx*rGswhB&qdHd_SYerEWdU&a?3DzN9BRbp5KwY4hEmcj5#fykMjJ=AuWz5GSMY-d@H7DMEh3M@9n2G552Us$$k9cD=3TxwWe86!x#Zyhe";
@@ -21,10 +20,10 @@ enum Kind {
 }
 
 fn kind(url: &str) -> Option<Kind> {
-    if let Some(c) = Regex::new(r"^https?://abema\.tv/video/title/([^?/#]+)/?(?:\?(?:[^#]+&)?s=([^&#]+))?").ok()?.captures(url) {
+    if let Some(c) = crate::extract::util::regex_cached(r"^https?://abema\.tv/video/title/([^?/#]+)/?(?:\?(?:[^#]+&)?s=([^&#]+))?").ok()?.captures(url) {
         return Some(Kind::Title(c[1].to_string(), c.get(2).map(|m| m.as_str().to_string())));
     }
-    let c = Regex::new(r"^https?://abema\.tv/(now-on-air|video/episode|channels/.+?/slots)/([^?/#]+)").ok()?.captures(url)?;
+    let c = crate::extract::util::regex_cached(r"^https?://abema\.tv/(now-on-air|video/episode|channels/.+?/slots)/([^?/#]+)").ok()?.captures(url)?;
     let ty = c[1].rsplit('/').next().unwrap_or("").to_string();
     Some(Kind::Video(ty, c[2].to_string()))
 }

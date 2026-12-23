@@ -3,19 +3,18 @@
 
 use crate::extract::util::{abs_url, html_unescape, meta, url_ext};
 use crate::extract::{ExtractError, Extracted, Format, Http, Media, Result};
-use regex::Regex;
 
 pub fn matches(url: &str) -> bool {
     video_id(url).is_some()
 }
 
 fn video_id(url: &str) -> Option<String> {
-    let re = Regex::new(r"^https?://(?:tv|www)\.biobiochile\.cl/(?:notas|noticias)/(?:[^/]+/)+([^/?#]+)\.shtml").ok()?;
+    let re = crate::extract::util::regex_cached(r"^https?://(?:tv|www)\.biobiochile\.cl/(?:notas|noticias)/(?:[^/]+/)+([^/?#]+)\.shtml").ok()?;
     re.captures(url).map(|c| c[1].to_string())
 }
 
 fn grab(html: &str, re: &str) -> Option<String> {
-    Regex::new(re).ok()?.captures(html).map(|c| html_unescape(c[1].trim())).filter(|s| !s.is_empty())
+    crate::extract::util::regex_cached(re).ok()?.captures(html).map(|c| html_unescape(c[1].trim())).filter(|s| !s.is_empty())
 }
 
 pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {

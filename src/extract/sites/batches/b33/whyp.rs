@@ -8,7 +8,7 @@ use serde_json::Value;
 
 /// (numeric id if the link has one, slug).
 fn parts(url: &str) -> Option<(Option<String>, String)> {
-    let c = regex::Regex::new(r"^https?://(?:www\.)?whyp\.it/tracks/(?:(\d{5,})/)?([^/?#]+)").ok()?.captures(url)?;
+    let c = crate::extract::util::regex_cached(r"^https?://(?:www\.)?whyp\.it/tracks/(?:(\d{5,})/)?([^/?#]+)").ok()?.captures(url)?;
     Some((c.get(1).map(|m| m.as_str().to_string()), c[2].to_string()))
 }
 

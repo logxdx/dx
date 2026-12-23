@@ -4,7 +4,6 @@
 
 use crate::extract::util::{jnum, jpath, jstr, query_param};
 use crate::extract::{Entry, ExtractError, Extracted, Format, Http, Media, Playlist, Result};
-use regex::Regex;
 use serde_json::Value;
 
 const API_EPISODE: &str = "https://tube.tugraz.at/search/episode.json";
@@ -17,7 +16,7 @@ enum Kind {
 }
 
 fn is_uuid(s: &str) -> bool {
-    Regex::new(r"^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$").map(|r| r.is_match(s)).unwrap_or(false)
+    crate::extract::util::regex_cached(r"^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$").map(|r| r.is_match(s)).unwrap_or(false)
 }
 
 fn kind(url: &str) -> Option<Kind> {

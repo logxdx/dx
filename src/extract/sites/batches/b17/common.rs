@@ -4,13 +4,12 @@
 
 use crate::extract::util::json_at;
 use crate::extract::Http;
-use regex::Regex;
 use serde_json::Value;
 
 /// The JavaScript object or array literal that starts right after the first match of `marker` (a regex), read as JSON:
 /// first as is, then through [`js_to_json`] (unquoted keys, single quotes, `undefined`, trailing commas).
 pub fn js_after(text: &str, marker: &str) -> Option<Value> {
-    let m = Regex::new(marker).ok()?.find(text)?;
+    let m = crate::extract::util::regex_cached(marker).ok()?.find(text)?;
     if let Some(v) = json_at(text, m.end()) {
         return Some(v);
     }
@@ -193,7 +192,7 @@ pub fn js_to_json(js: &str) -> String {
 
 /// The `__NEXT_DATA__` JSON of a Next.js page.
 pub fn next_data(html: &str) -> Option<Value> {
-    let m = Regex::new(r#"<script[^>]+id=["']__NEXT_DATA__["'][^>]*>"#).ok()?.find(html)?;
+    let m = crate::extract::util::regex_cached(r#"<script[^>]+id=["']__NEXT_DATA__["'][^>]*>"#).ok()?.find(html)?;
     json_at(html, m.end())
 }
 
@@ -303,8 +302,8 @@ pub fn uuid4() -> String {
 
 /// Text with tags removed and entities decoded, whitespace collapsed (yt-dlp's `clean_html`).
 pub fn clean_html(s: &str) -> String {
-    let s = Regex::new(r"(?i)<br\s*/?>").unwrap().replace_all(s, "\n");
-    let s = Regex::new(r"(?s)<[^>]+>").unwrap().replace_all(&s, "");
+    let s = crate::extract::util::regex_cached(r"(?i)<br\s*/?>").unwrap().replace_all(s, "\n");
+    let s = crate::extract::util::regex_cached(r"(?s)<[^>]+>").unwrap().replace_all(&s, "");
     let s = crate::extract::util::html_unescape(&s);
     s.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join("\n").trim().to_string()
 }

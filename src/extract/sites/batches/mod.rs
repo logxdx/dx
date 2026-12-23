@@ -51,6 +51,11 @@ pub fn claims(url: &str) -> bool {
     b01::claims(url) || b02::claims(url) || b03::claims(url) || b04::claims(url) || b05::claims(url) || b06::claims(url) || b07::claims(url) || b08::claims(url) || b09::claims(url) || b10::claims(url) || b11::claims(url) || b12::claims(url) || b13::claims(url) || b14::claims(url) || b15::claims(url) || b16::claims(url) || b17::claims(url) || b18::claims(url) || b19::claims(url) || b20::claims(url) || b21::claims(url) || b22::claims(url) || b23::claims(url) || b24::claims(url) || b25::claims(url) || b26::claims(url) || b27::claims(url) || b28::claims(url) || b29::claims(url) || b30::claims(url) || b31::claims(url) || b32::claims(url) || b33::claims(url) || b34::claims(url) || b35::claims(url) || b36::claims(url) || b37::claims(url) || b38::claims(url) || b39::claims(url) || b40::claims(url)
 }
 
+/// Every batch's `claims`, for compiling their link patterns side by side (`sites::claims` on its first call).
+pub const ALL_CLAIMS: &[fn(&str) -> bool] = &[
+    b01::claims, b02::claims, b03::claims, b04::claims, b05::claims, b06::claims, b07::claims, b08::claims, b09::claims, b10::claims, b11::claims, b12::claims, b13::claims, b14::claims, b15::claims, b16::claims, b17::claims, b18::claims, b19::claims, b20::claims, b21::claims, b22::claims, b23::claims, b24::claims, b25::claims, b26::claims, b27::claims, b28::claims, b29::claims, b30::claims, b31::claims, b32::claims, b33::claims, b34::claims, b35::claims, b36::claims, b37::claims, b38::claims, b39::claims, b40::claims,
+];
+
 /// The first batch that takes `url` extracts it.
 pub async fn extract(http: &Http, url: &str) -> Option<Result<Extracted>> {
     if b01::claims(url) {

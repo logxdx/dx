@@ -4,10 +4,9 @@
 use super::common::search;
 use crate::extract::util::{date_from_unix, jnum, jstr};
 use crate::extract::{ExtractError, Extracted, Format, Http, Media, Result};
-use regex::Regex;
 
 fn display_id(url: &str) -> Option<String> {
-    Regex::new(r"^https?://player\.radiozet\.pl/Podcasty/.*?/(.+)").ok()?.captures(url).map(|c| c[1].to_string())
+    crate::extract::util::regex_cached(r"^https?://player\.radiozet\.pl/Podcasty/.*?/(.+)").ok()?.captures(url).map(|c| c[1].to_string())
 }
 
 pub fn matches(url: &str) -> bool {

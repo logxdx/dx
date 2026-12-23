@@ -15,7 +15,6 @@
 use super::common::{search, search_all};
 use crate::extract::util::{date_from_unix, html_unescape, jnum, jstr, meta, path_parts, url_join};
 use crate::extract::{Entry, ExtractError, Extracted, Format, Http, Media, Playlist, Result, Subtitle};
-use regex::Regex;
 use serde_json::{json, Value};
 
 const API: &str = "https://npo.nl/start/api/domain";
@@ -38,11 +37,11 @@ enum Kind {
 }
 
 fn is_prid(s: &str) -> bool {
-    Regex::new(r"^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*_[A-Z0-9]*\d[A-Z0-9]*$").map(|r| r.is_match(s)).unwrap_or(false)
+    crate::extract::util::regex_cached(r"^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*_[A-Z0-9]*\d[A-Z0-9]*$").map(|r| r.is_match(s)).unwrap_or(false)
 }
 
 fn re_match(p: &str, url: &str) -> bool {
-    Regex::new(p).map(|r| r.is_match(url)).unwrap_or(false)
+    crate::extract::util::regex_cached(p).map(|r| r.is_match(url)).unwrap_or(false)
 }
 
 fn kind(url: &str) -> Option<Kind> {
@@ -77,7 +76,7 @@ fn kind(url: &str) -> Option<Kind> {
     if re_match(r"^https?://(?:www\.)?anderetijden\.nl/programma/(?:[^/]+/)+[^/?#&]+", url) {
         return Some(Kind::List("anderetijden"));
     }
-    let legacy = Regex::new(
+    let legacy = crate::extract::util::regex_cached(
         r"^https?://(?:www\.)?(?:npo\.nl/(?:[^/]+/)*|(?:ntr|npostart)\.nl/(?:[^/]+/){2,}|omroepwnl\.nl/video/fragment/[^/]+__|(?:zapp|npo3)\.nl/(?:[^/]+/){2,})([^/?#]+)",
     )
     .ok()?;

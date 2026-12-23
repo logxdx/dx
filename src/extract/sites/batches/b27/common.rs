@@ -3,12 +3,11 @@
 //! the rudo.video player (copied from batch 17).
 
 use crate::extract::util::{html_unescape, json_at};
-use regex::Regex;
 use serde_json::Value;
 
 /// The first capture group of the first pattern in `pats` that matches `text`.
 pub fn search(text: &str, pats: &[&str]) -> Option<String> {
-    pats.iter().find_map(|p| Regex::new(p).ok()?.captures(text).and_then(|c| c.get(1)).map(|m| m.as_str().to_string()))
+    pats.iter().find_map(|p| crate::extract::util::regex_cached(p).ok()?.captures(text).and_then(|c| c.get(1)).map(|m| m.as_str().to_string()))
 }
 
 /// Like [`search`], HTML entities decoded and trimmed.
@@ -18,25 +17,25 @@ pub fn search_html(text: &str, pats: &[&str]) -> Option<String> {
 
 /// Does `re` match `s`?
 pub fn is_match(re: &str, s: &str) -> bool {
-    Regex::new(re).map(|r| r.is_match(s)).unwrap_or(false)
+    crate::extract::util::regex_cached(re).map(|r| r.is_match(s)).unwrap_or(false)
 }
 
 /// The named group `group` (or else the first group) of `re` in `s`.
 pub fn cap(re: &str, s: &str, group: &str) -> Option<String> {
-    let c = Regex::new(re).ok()?.captures(s)?;
+    let c = crate::extract::util::regex_cached(re).ok()?.captures(s)?;
     c.name(group).or_else(|| c.get(1)).map(|m| m.as_str().to_string())
 }
 
 /// The `__NEXT_DATA__` JSON of a Next.js page.
 pub fn next_data(html: &str) -> Option<Value> {
-    let m = Regex::new(r#"<script[^>]+id=["']__NEXT_DATA__["'][^>]*>"#).ok()?.find(html)?;
+    let m = crate::extract::util::regex_cached(r#"<script[^>]+id=["']__NEXT_DATA__["'][^>]*>"#).ok()?.find(html)?;
     json_at(html, m.end())
 }
 
 /// The JavaScript object or array literal that starts right after the first match of `marker` (a regex), read as JSON:
 /// first as is, then through [`js_to_json`] (unquoted keys, single quotes, `undefined`, trailing commas).
 pub fn js_after(text: &str, marker: &str) -> Option<Value> {
-    let m = Regex::new(marker).ok()?.find(text)?;
+    let m = crate::extract::util::regex_cached(marker).ok()?.find(text)?;
     if let Some(v) = json_at(text, m.end()) {
         return Some(v);
     }
@@ -265,7 +264,7 @@ pub fn hls_variants(master: &str, base: &str) -> Vec<(String, Option<u32>, Optio
         if let Some(attrs) = line.strip_prefix("#EXT-X-STREAM-INF:") {
             let (w, h) = match cap(r"RESOLUTION=(\d+)x(\d+)", attrs, "") {
                 Some(_) => {
-                    let c = Regex::new(r"RESOLUTION=(\d+)x(\d+)").ok().and_then(|r| r.captures(attrs));
+                    let c = crate::extract::util::regex_cached(r"RESOLUTION=(\d+)x(\d+)").ok().and_then(|r| r.captures(attrs));
                     (c.as_ref().and_then(|c| c[1].parse().ok()), c.as_ref().and_then(|c| c[2].parse().ok()))
                 }
                 None => (None, None),
@@ -283,7 +282,7 @@ pub fn hls_variants(master: &str, base: &str) -> Vec<(String, Option<u32>, Optio
 
 /// The page's React Server Components payload (`self.__next_f.push([1, "..."])` pieces), decoded and joined.
 pub fn next_flight(html: &str) -> String {
-    let Ok(re) = Regex::new(r#"self\.__next_f\.push\(\[1,\s*("(?:[^"\\]|\\.)*")\]\)"#) else { return String::new() };
+    let Ok(re) = crate::extract::util::regex_cached(r#"self\.__next_f\.push\(\[1,\s*("(?:[^"\\]|\\.)*")\]\)"#) else { return String::new() };
     re.captures_iter(html).filter_map(|c| serde_json::from_str::<String>(&c[1]).ok()).collect()
 }
 
@@ -292,7 +291,7 @@ pub async fn rudo_video(http: &crate::extract::Http, rudo: &str, referer: &str) 
     use crate::extract::util::{abs_url, meta, url_ext};
     use crate::extract::{ExtractError, Format, Media};
     let grab = |html: &str, re: &str| -> Option<String> {
-        Regex::new(re).ok()?.captures(html).map(|c| html_unescape(c[1].trim())).filter(|s| !s.is_empty())
+        crate::extract::util::regex_cached(re).ok()?.captures(html).map(|c| html_unescape(c[1].trim())).filter(|s| !s.is_empty())
     };
     let rid = rudo.trim_end_matches('/').rsplit('/').next().unwrap_or_default().to_string();
     let (_, page) = http.get_text(rudo, &[("Referer", referer)]).await?;

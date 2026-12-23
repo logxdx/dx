@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 const QUERY: &str = "query AssetWatch($assetId: ID!) {\n    assetV2(id: $assetId) {\n        ...Asset\n        episodes {\n            ...Asset\n        }\n    }\n}\nfragment Asset on AssetV2 {\n    id\n    name\n    description\n    descriptionLong\n    year\n    contentTypes\n    directors\n    mainCast\n    productionCountries\n    duration\n    episodeNumber\n    seasonNumber\n    seriesName\n    medias {\n        type\n        url\n    }\n    thumbnail16x9 {\n        ...ImageDetails\n    }\n    thumbnail2x3 {\n        ...ImageDetails\n    }\n    thumbnail16x9WithTitle {\n        ...ImageDetails\n    }\n    thumbnail2x3WithTitle {\n        ...ImageDetails\n    }\n}\nfragment ImageDetails on AssetImage {\n    id\n    url\n}";
 
 fn media_id(url: &str) -> Option<String> {
-    let c = regex::Regex::new(r"^https?://(?:www\.)?playsuisse\.ch/(?:watch|detail)/(?:[^#]*[?&]episodeId=)?([0-9]+)").ok()?.captures(url)?;
+    let c = crate::extract::util::regex_cached(r"^https?://(?:www\.)?playsuisse\.ch/(?:watch|detail)/(?:[^#]*[?&]episodeId=)?([0-9]+)").ok()?.captures(url)?;
     Some(c[1].to_string())
 }
 

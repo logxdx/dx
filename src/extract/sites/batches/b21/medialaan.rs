@@ -7,10 +7,9 @@
 use super::common::{clean, search};
 use crate::extract::util::{date_from_unix, jnum, jstr};
 use crate::extract::{ExtractError, Extracted, Format, Http, Media, Result};
-use regex::Regex;
 
 fn parse(url: &str) -> Option<String> {
-    let re = Regex::new(
+    let re = crate::extract::util::regex_cached(
         r"^https?://(?:(?:embed\.)?mychannels.video/embed/|embed\.mychannels\.video/(?:s(?:dk|cript)/)?production/|(?:www\.)?(?:(?:7sur7|demorgen|hln|joe|qmusic)\.be|(?:[abe]d|bndestem|destentor|gelderlander|pzc|tubantia|volkskrant)\.nl)/videos?/(?:[^/?#]+/)*[^/?&#]+(?:-|~p))(\d+)",
     )
     .ok()?;
@@ -34,7 +33,7 @@ fn brand_of(url: &str) -> String {
 }
 
 fn resolution(q: &str) -> (Option<u32>, Option<u32>) {
-    if let Some(c) = Regex::new(r"^(\d+)x(\d+)$").ok().and_then(|r| r.captures(q)) {
+    if let Some(c) = crate::extract::util::regex_cached(r"^(\d+)x(\d+)$").ok().and_then(|r| r.captures(q)) {
         return (c[1].parse().ok(), c[2].parse().ok());
     }
     (None, q.strip_suffix('p').and_then(|h| h.parse().ok()))

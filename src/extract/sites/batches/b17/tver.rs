@@ -5,7 +5,6 @@
 
 use crate::extract::util::{date_from_unix, jstr, unix_from_iso};
 use crate::extract::{Entry, ExtractError, Extracted, Http, Playlist, Result};
-use regex::Regex;
 use serde_json::Value;
 
 const HEADERS: [(&str, &str); 3] = [("x-tver-platform-type", "web"), ("Origin", "https://tver.jp"), ("Referer", "https://tver.jp/")];
@@ -19,10 +18,10 @@ enum Kind {
 }
 
 fn kind(url: &str) -> Option<Kind> {
-    if let Some(c) = Regex::new(r"^https?://(?:www\.)?tver\.jp/olympic/milanocortina2026/(live|video)/play/(\w+)").ok()?.captures(url) {
+    if let Some(c) = crate::extract::util::regex_cached(r"^https?://(?:www\.)?tver\.jp/olympic/milanocortina2026/(live|video)/play/(\w+)").ok()?.captures(url) {
         return Some(Kind::Olympic(c[1].to_string(), c[2].to_string()));
     }
-    let c = Regex::new(r"^https?://(?:www\.)?tver\.jp/(?:(lp|corner|series|episodes?|feature)/)+([a-zA-Z0-9]+)").ok()?.captures(url)?;
+    let c = crate::extract::util::regex_cached(r"^https?://(?:www\.)?tver\.jp/(?:(lp|corner|series|episodes?|feature)/)+([a-zA-Z0-9]+)").ok()?.captures(url)?;
     Some(Kind::Page(c[1].to_string(), c[2].to_string()))
 }
 
@@ -66,7 +65,7 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
                 id
             } else {
                 let (_, html) = http.get_text(url, &[]).await?;
-                let re = Regex::new(r#"canonical"\s*href="(https?://tver\.jp/[^"]+)"|&link=(https?://tver\.jp/[^?&]+)[?&]"#).unwrap();
+                let re = crate::extract::util::regex_cached(r#"canonical"\s*href="(https?://tver\.jp/[^"]+)"|&link=(https?://tver\.jp/[^?&]+)[?&]"#).unwrap();
                 let c = re.captures(&html).ok_or_else(|| ExtractError::unavailable("TVer: this page points at no episode"))?;
                 let target = c.get(1).or(c.get(2)).map(|m| m.as_str().to_string()).unwrap_or_default();
                 match kind(&target) {

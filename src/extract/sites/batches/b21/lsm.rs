@@ -6,7 +6,6 @@ use super::common::{clean, item_link, search, split_item};
 use super::js::{js_to_json, nuxt_payload};
 use crate::extract::util::{date_from_unix, jnum, jstr, query_param, unix_from_iso, url_join};
 use crate::extract::{Entry, ExtractError, Extracted, Format, Http, Media, Playlist, Result};
-use regex::Regex;
 use serde_json::Value;
 
 #[derive(Debug, PartialEq)]
@@ -18,7 +17,7 @@ enum Kind {
 
 fn kind(url: &str) -> Option<Kind> {
     let url = url.split('#').next().unwrap_or(url);
-    let lr = Regex::new(
+    let lr = crate::extract::util::regex_cached(
         r"^https?://(?:(?:latvijasradio|lr1|lr2|klasika|lr4|naba|radioteatris)\.lsm|pieci)\.lv/[^/?#]+/(?:pleijeris|embed)/?\?(?:[^#]+&)?(?:show|id)=\d+",
     )
     .ok()?;
@@ -27,11 +26,11 @@ fn kind(url: &str) -> Option<Kind> {
         let id = ["show", "id"].iter().filter_map(|k| query_param(url, k)).find(|v| v.parse::<u64>().is_ok_and(|n| n > 0))?;
         return Some(Kind::LrEmbed(id));
     }
-    if let Some(c) = Regex::new(r"^https?://ltv\.lsm\.lv/embed\?(?:[^#]+&)?c=([^#&]+)").ok()?.captures(url) {
+    if let Some(c) = crate::extract::util::regex_cached(r"^https?://ltv\.lsm\.lv/embed\?(?:[^#]+&)?c=([^#&]+)").ok()?.captures(url) {
         let id = url::form_urlencoded::parse(format!("c={}", &c[1]).as_bytes()).next().map(|(_, v)| v.into_owned())?;
         return Some(Kind::LtvEmbed(id));
     }
-    let c = Regex::new(r"^https?://replay\.lsm\.lv/[^/?#]+/(?:skaties/|klausies/)?(?:ieraksts|statja)/[^/?#]+/(\d+)").ok()?.captures(url)?;
+    let c = crate::extract::util::regex_cached(r"^https?://replay\.lsm\.lv/[^/?#]+/(?:skaties/|klausies/)?(?:ieraksts|statja)/[^/?#]+/(\d+)").ok()?.captures(url)?;
     Some(Kind::Replay(c[1].to_string()))
 }
 
@@ -41,7 +40,7 @@ pub fn matches(url: &str) -> bool {
 
 /// The player options and the media list of `LR.audio.Player(..., {options}, {media});`.
 fn lr_player(page: &str) -> Option<(Value, Value)> {
-    let c = Regex::new(r"LR\.audio\.Player\s*\([^{]*(\{.*?\}),(\{.*\})\);").ok()?.captures(page)?;
+    let c = crate::extract::util::regex_cached(r"LR\.audio\.Player\s*\([^{]*(\{.*?\}),(\{.*\})\);").ok()?.captures(page)?;
     let player = serde_json::from_str(&js_to_json(&c[1])).unwrap_or(Value::Null);
     let media = serde_json::from_str(&js_to_json(&c[2])).ok()?;
     Some((player, media))

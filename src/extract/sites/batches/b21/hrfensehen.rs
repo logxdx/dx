@@ -4,11 +4,10 @@
 use super::common::{loose_ts, search};
 use crate::extract::util::{date_from_unix, html_unescape, jnum, jstr, meta};
 use crate::extract::{ExtractError, Extracted, Format, Http, Media, Result, Subtitle};
-use regex::Regex;
 use serde_json::Value;
 
 fn video_id(url: &str) -> Option<String> {
-    Regex::new(r"^https?://www\.(?:hr-fernsehen|hessenschau)\.de/.*,video-([0-9]{6})\.html").ok()?.captures(url).map(|c| c[1].to_string())
+    crate::extract::util::regex_cached(r"^https?://www\.(?:hr-fernsehen|hessenschau)\.de/.*,video-([0-9]{6})\.html").ok()?.captures(url).map(|c| c[1].to_string())
 }
 
 pub fn matches(url: &str) -> bool {
@@ -16,7 +15,7 @@ pub fn matches(url: &str) -> bool {
 }
 
 fn formats(loader: &Value) -> Vec<Format> {
-    let quality = Regex::new(r"([0-9]{3,4})x([0-9]{3,4})-([0-9]{2})p-([0-9]{3,4})kbit").unwrap();
+    let quality = crate::extract::util::regex_cached(r"([0-9]{3,4})x([0-9]{3,4})-([0-9]{2})p-([0-9]{3,4})kbit").unwrap();
     let mut out = Vec::new();
     for m in loader["mediaCollection"]["streams"][0]["media"].as_array().into_iter().flatten() {
         let Some(u) = jstr(m, &["url"]) else { continue };

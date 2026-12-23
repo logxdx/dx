@@ -32,7 +32,7 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
 
 /// The attributes of the first tag matching `tag_re`.
 fn attrs(tag: &str) -> std::collections::HashMap<String, String> {
-    let re = regex::Regex::new(r#"([\w-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')"#).expect("re");
+    let re = crate::extract::util::regex_cached(r#"([\w-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')"#).expect("re");
     re.captures_iter(tag)
         .map(|c| (c[1].to_ascii_lowercase(), html_unescape(c.get(2).or(c.get(3)).map(|m| m.as_str()).unwrap_or(""))))
         .collect()

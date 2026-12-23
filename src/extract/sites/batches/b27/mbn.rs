@@ -15,7 +15,7 @@ pub fn matches(url: &str) -> bool {
 
 /// A quality's playlist link as the whole-stream manifest the auth endpoint signs.
 fn manifest(u: &str) -> String {
-    regex::Regex::new(r"/(?:chunk|play)list(?:_pd\d+)?\.m3u8").map(|r| r.replace(u, "/manifest.m3u8").into_owned()).unwrap_or_else(|_| u.to_string())
+    crate::extract::util::regex_cached(r"/(?:chunk|play)list(?:_pd\d+)?\.m3u8").map(|r| r.replace(u, "/manifest.m3u8").into_owned()).unwrap_or_else(|_| u.to_string())
 }
 
 pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {

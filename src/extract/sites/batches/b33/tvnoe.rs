@@ -14,7 +14,7 @@ pub fn matches(url: &str) -> bool {
 }
 
 fn text(html_frag: &str) -> String {
-    let t = regex::Regex::new(r"<[^>]+>").map(|r| r.replace_all(html_frag, " ").into_owned()).unwrap_or_default();
+    let t = crate::extract::util::regex_cached(r"<[^>]+>").map(|r| r.replace_all(html_frag, " ").into_owned()).unwrap_or_default();
     html_unescape(&t.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
@@ -53,7 +53,7 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
     }
     let h1 = cap(r"(?s)<h1[^>]*>(.*?)</h1>", &html, "").map(|t| text(&t)).filter(|t| !t.is_empty());
     let h2 = cap(r"(?s)<h2[^>]*>(.*?)</h2>", &html, "").map(|t| text(&t)).filter(|t| !t.is_empty());
-    let release = regex::Regex::new(r"Premiéra:\s*(?:<[^>]+>\s*)*(\d{1,2})\.(\d{1,2})\.(\d{4})")
+    let release = crate::extract::util::regex_cached(r"Premiéra:\s*(?:<[^>]+>\s*)*(\d{1,2})\.(\d{1,2})\.(\d{4})")
         .ok()
         .and_then(|r| r.captures(&html))
         .and_then(|c| Some(format!("{}{:02}{:02}", &c[3], c[2].parse::<u32>().ok()?, c[1].parse::<u32>().ok()?)));
