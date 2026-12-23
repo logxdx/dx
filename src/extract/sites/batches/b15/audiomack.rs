@@ -108,7 +108,7 @@ async fn formats(http: &Http, song_id: &str, album_id: Option<&str>) -> Result<V
         }
         let ext = crate::extract::util::url_ext(&u).unwrap_or_else(|| "mp3".into());
         let codec = if ext == "mp3" { "mp3" } else { "aac" };
-        let id = if hq { "hq" } else { "mp3" };
+        let id = if hq { "hq" } else { "std" };
         let mut f = Format::http(id, &u, &ext).audio_only(codec);
         f.preference = Some(if hq { 1 } else { 0 });
         if path.contains("/hq/") || hq && ext != "mp3" {

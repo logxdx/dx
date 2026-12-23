@@ -2,6 +2,7 @@
 //! the HLS master from the player's `video/play_url` (a signed path on `video.beeg.com`; older files list per-height
 //! HLS links in `hls_resources` instead).
 
+use super::common::get_status;
 use crate::extract::util::{date_from_unix, host, jnum, jstr, path_parts, unix_from_iso};
 use crate::extract::{ExtractError, Extracted, Format, Http, Media, Result};
 use serde_json::Value;
@@ -60,10 +61,13 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
     let file = &v["file"];
     let fact = first_fact(&v);
     let mut formats = Vec::new();
-    if let Ok((_, text)) = http.get_text(&format!("https://store.externulls.com/video/play_url/{id}"), &[("Referer", "https://beeg.com/")]).await {
+    let mut refusal = None;
+    if let Ok((status, _, text)) = get_status(http, &format!("https://store.externulls.com/video/play_url/{id}"), &[("Referer", "https://beeg.com/")]).await {
         let path = text.trim().trim_matches('"').replace("\\/", "/");
-        if !path.is_empty() && path.contains(".m3u8") && !path.starts_with('<') {
+        if status < 400 && path.contains(".m3u8") && !path.starts_with('<') {
             formats.push(Format::hls("hls", &format!("https://video.beeg.com/{}", path.trim_start_matches('/'))));
+        } else if status >= 400 {
+            refusal = serde_json::from_str::<Value>(&text).ok().and_then(|v| jstr(&v, &["message"]));
         }
     }
     if formats.is_empty() {
@@ -71,7 +75,10 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
         formats = resource_formats(res);
     }
     if formats.is_empty() {
-        return Err(ExtractError::unavailable("Beeg gave no stream for this video"));
+        return Err(ExtractError::unavailable(match refusal {
+            Some(m) => format!("Beeg: {m}"),
+            None => "Beeg gave no stream for this video".into(),
+        }));
     }
     let ts = jstr(&fact, &["fc_created"]).and_then(|t| unix_from_iso(&t));
     Ok(Extracted::Video(Media {

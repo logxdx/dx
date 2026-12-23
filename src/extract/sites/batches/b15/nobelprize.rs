@@ -46,7 +46,7 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
         f = Format::hls("hls", &src);
     }
     // The JSON-LD's name/description are unfilled template slots (`$vid_title`); the microdata has the real ones.
-    let title = meta(&html, &["caption"])
+    let title = meta(&html, &["caption"]).map(|t| t.trim().to_string())
         .or_else(|| jstr(&ld, &["name"]).filter(|n| !n.starts_with('$')))
         .unwrap_or_else(|| id.clone());
     let ts = jstr(&ld, &["uploadDate"]).and_then(|d| unix_from_iso(&d));

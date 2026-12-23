@@ -34,11 +34,17 @@ fn room(url: &str) -> Option<String> {
 pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
     let name = room(url).ok_or_else(|| ExtractError::unsupported(url))?;
     let api = format!("https://www.cam4.com/rest/v1.0/profile/{name}/streamInfo");
-    let (status, info) = match http.get_json_status(&api, &[("Referer", "https://www.cam4.com/")]).await {
-        Ok(x) => x,
-        // An offline room answers 204 with no body.
-        Err(e) if e.code == "EXTRACT_FAILED" => (204, serde_json::Value::Null),
-        Err(e) => return Err(e),
+    // CAM4's API drops about every other fresh connection; a couple of retries get through.
+    let mut tries = 0;
+    let (status, info) = loop {
+        tries += 1;
+        match http.get_json_status(&api, &[("Referer", "https://www.cam4.com/")]).await {
+            Ok(x) => break x,
+            // An offline room answers 204 with no body.
+            Err(e) if e.code == "EXTRACT_FAILED" => break (204, serde_json::Value::Null),
+            Err(e) if e.code == "NETWORK" && tries < 4 => continue,
+            Err(e) => return Err(e),
+        }
     };
     if status == 404 {
         return Err(ExtractError::unavailable(format!("CAM4: no room named {name}")));
