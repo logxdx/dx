@@ -292,6 +292,15 @@ pub async fn extract(http: &Http, url: &str) -> Result<Extracted> {
     extract_video(http, url, embedder).await
 }
 
+/// The inline `window.playerConfig` of a player page, when it holds the files.
+fn inline_player_config(html: &str) -> Option<Value> {
+    let at = html.find("window.playerConfig")?;
+    let rest = &html[at..];
+    let start = rest.find('{')?;
+    let cfg = serde_json::Deserializer::from_str(&rest[start..]).into_iter::<Value>().next()?.ok()?;
+    cfg["request"]["files"].is_object().then_some(cfg)
+}
+
 async fn extract_video(http: &Http, url: &str, embedder: Option<String>) -> Result<Extracted> {
     if video_ref(url).is_none() && list_ref(url).is_some() {
         return extract_list(http, url).await;
@@ -314,10 +323,24 @@ async fn extract_video(http: &Http, url: &str, embedder: Option<String>) -> Resu
         None => match config_url_from_api(http, &id, hash.as_deref()).await {
             Ok((cfg_url, api)) => (http.get_json(&cfg_url, &[]).await?, api),
             // An embed-only or private-link video: the player config, as the embedding page would load it.
-            Err(e) => match http.get_json(&player_cfg(), &[("Referer", embedder.as_deref().unwrap_or("https://vimeo.com/"))]).await {
-                Ok(c) => (c, Value::Null),
-                Err(_) => return Err(e),
-            },
+            Err(e) => {
+                let referer = embedder.as_deref().unwrap_or("https://vimeo.com/");
+                match http.get_json(&player_cfg(), &[("Referer", referer)]).await {
+                    Ok(c) => (c, Value::Null),
+                    // Vimeo now refuses both the API and `/config` for many embed-only videos; the player page itself
+                    // (as the embedding page loads it) still carries the config inline.
+                    Err(_) => {
+                        let mut page = format!("https://player.vimeo.com/video/{id}");
+                        if let Some(h) = &hash {
+                            page += &format!("?h={h}");
+                        }
+                        match http.get_text(&page, &[("Referer", referer)]).await.ok().and_then(|(_, html)| inline_player_config(&html)) {
+                            Some(c) => (c, Value::Null),
+                            None => return Err(e),
+                        }
+                    }
+                }
+            }
         },
     };
     let video = &config["video"];
@@ -413,6 +436,15 @@ mod tests {
         assert_eq!(l("https://vimeo.com/showcase/3253534/video/119195465"), None);
         assert_eq!(l("https://vimeo.com/features"), None);
         assert_eq!(l("https://vimeo.com/56015672"), None);
+    }
+
+    #[test]
+    fn inline_config_of_a_player_page() {
+        let page = r#"<script>window.playerConfig = {"request":{"files":{"hls":{"cdns":{"a":{"url":"https://v/m.m3u8"}},"default_cdn":"a"}}},"video":{"id":1,"title":"T {x}"}}; var y = 2;</script>"#;
+        let c = super::inline_player_config(page).unwrap();
+        assert_eq!(c["video"]["title"], "T {x}");
+        assert!(super::inline_player_config(r#"<script>window.playerConfig = {"request":{}};</script>"#).is_none());
+        assert!(super::inline_player_config("<html></html>").is_none());
     }
 
     #[test]

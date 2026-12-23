@@ -19,7 +19,7 @@ pub fn is_challenge(body: &str) -> bool {
     let head: String = body.chars().take(6000).collect::<String>().to_ascii_lowercase();
     head.contains("<title>just a moment...</title>")
         || head.contains("<title>access denied</title>")
-        || head.contains("challenges.cloudflare.com")
+        || head.contains("_cf_chl_opt")
         || head.contains("captcha-delivery.com")
 }
 
