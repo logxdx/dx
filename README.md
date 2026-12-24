@@ -4,8 +4,8 @@
 
 dx is one Rust binary that downloads from video sites, HLS/DASH streams, torrents, magnet links, HTTP, FTP/FTPS,
 SFTP and Metalink. It does the everyday jobs of **yt-dlp** and **aria2c**, takes most of their flags, and serves
-aria2's JSON-RPC. It is built for scripts and AI agents: every call prints exactly one JSON object. dx is an internal
-tool, meant for internal use.
+aria2's JSON-RPC. It prints plain text that people and agents read alike, and one JSON object when you add `--json`.
+dx is an internal tool, meant for internal use.
 
 - **1,018 site extractors**, native Rust ports of every working yt-dlp extractor (Shahid is the one left out), plus a
   generic scan that finds the video in any other page.
@@ -206,8 +206,8 @@ dx takes yt-dlp's and aria2c's flag names. Where the two disagree, the table say
 | --- | --- |
 | `-j`, `--dump-json` | One info JSON per video, with yt-dlp's field names. |
 | `-J`, `--dump-single-json` | One JSON for the whole link, playlists included. |
-| `-F`, `--list-formats` | Format table on stderr, JSON on stdout. |
-| `--list-subs` | Subtitle table on stderr, JSON on stdout. |
+| `-F`, `--list-formats` | Format table (with `--json`: the formats as JSON on stdout, the table on stderr). |
+| `--list-subs` | Subtitle table (with `--json`: JSON on stdout, the table on stderr). |
 | `-g`, `--get-url` | The media links. |
 | `--print TEMPLATE` | Print a yt-dlp template per video. |
 | `--print-to-file TEMPLATE FILE` | Append the template's line to `FILE` (itself a template), and still download. |
@@ -283,7 +283,8 @@ dx takes yt-dlp's and aria2c's flag names. Where the two disagree, the table say
 | --- | --- |
 | `--checksum ALG=HEX` | Check the finished file: `md5`, `sha-1`, `sha-256` or `sha-512`. |
 | `--timeout SECS` | Stop after this long (exit code 3). A live recording ends a little before, to join its tracks in time. |
-| `--progress SECS` | One JSON progress line on stderr every `SECS`. Default 5; `0` turns it off. |
+| `--progress SECS` | A progress line on stderr every `SECS`. Default 5; `0` turns it off. |
+| `--json` | JSON output: one object on stdout, one JSON line per event on stderr. |
 | `--state DIR` | Where resume state is kept. Default `$DX_STATE`, else `~/.local/state/dx`. |
 | `--keep-state` | Keep the state after a success. |
 | `--as KIND` | Treat the links as `torrent`, `file`, `stream`, `site`, `ftp`, `sftp` or `metalink`. |
@@ -326,6 +327,19 @@ Downloads left unfinished come back when the server restarts.
 
 ## Output
 
+By default dx prints plain text:
+
+```
+$ dx 'https://www.youtube.com/watch?v=2j84O33hnts'
+Downloaded: Haikyu!! Most Iconic Volleyball Moments Compilation (67.2 MiB, format 399+251, in 5s)
+  /home/me/Haikyu!! Most Iconic Volleyball Moments Compilation [2j84O33hnts].mkv
+```
+
+A failure reads `Failed: <link or title>` with the reason and its code (below) on the next line, and the exit code
+says the same. Progress goes to stderr as `name  45%  31.7 MiB of 70.5 MiB  12.3 MiB/s  3s left`.
+
+With `--json`:
+
 - **stdout:** exactly one JSON object.
   - Success: `{"ok":true,"kind","id","name","folder","files":[absolute paths],"bytes","secs",…}`. Site downloads add
     yt-dlp's info fields (`title`, `uploader`, `duration`, `format_id`, …). With `-x` there is an `audio` object; after
@@ -338,7 +352,7 @@ Downloads left unfinished come back when the server restarts.
       `NOT_LIVE`, `EXTRACTOR_FAILED`, `UNSUPPORTED_URL`;
     - after the download: `POSTPROCESS_FAILED` (the downloaded file stays and is listed), `EXEC_FAILED`, `AUDIO_FAILED`;
     - the call itself: `USAGE`, `TIMEOUT`.
-- **stderr:** with `--progress N`, one JSON progress line every N seconds.
+- **stderr:** one JSON line per event: progress every `--progress` seconds, waits and notices.
 
 ## Speed against aria2c
 

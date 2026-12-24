@@ -11,6 +11,7 @@ mod filter;
 mod flow;
 mod metalink;
 mod mux;
+mod out;
 mod post;
 mod run;
 mod serve;
@@ -55,6 +56,7 @@ fn main() -> ExitCode {
             .try_init();
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
+    out::set_json(args.iter().any(|a| a == "--json"));
     let outcome = match args::parse_args(&args) {
         Err(msg) if msg.is_empty() => {
             print!("{USAGE}");
@@ -62,12 +64,16 @@ fn main() -> ExitCode {
         }
         Err(msg) => {
             eprintln!("dx: {msg}. Run `dx --help` for usage.");
+            if !out::json() {
+                return ExitCode::from(2);
+            }
             Outcome::fail(2, "USAGE", msg)
         }
         Ok(o) => run(o),
     };
-    if !outcome.value.is_null() {
-        println!("{}", outcome.value);
+    let text = out::result(&outcome.value);
+    if !text.is_empty() {
+        println!("{text}");
     }
     ExitCode::from(outcome.code)
 }
@@ -730,7 +736,7 @@ fn extract_waiting(ctx: &Ctx, url: &str) -> extract::Result<Extracted> {
             Err(e) if flow::not_yet(e) => {
                 let secs = flow::random_between(min as f64, max.unwrap_or(min).max(min) as f64).max(1.0);
                 if ctx.o.progress != Some(0) {
-                    eprintln!("{}", json!({"event": "wait_for_video", "input": url, "secs": secs.round(), "reason": e.message}));
+                    out::event(&json!({"event": "wait_for_video", "input": url, "secs": secs.round(), "reason": e.message}));
                 }
                 std::thread::sleep(std::time::Duration::from_secs_f64(secs));
             }
@@ -919,7 +925,7 @@ fn choose_checked(ctx: &Ctx, media: &mut Media) -> Result<Pick, String> {
             None => return Ok(pick),
             Some(i) => {
                 if o.progress != Some(0) {
-                    eprintln!("{}", json!({"event": "format_unavailable", "format_id": media.formats[i].format_id}));
+                    out::event(&json!({"event": "format_unavailable", "format_id": media.formats[i].format_id}));
                 }
                 // Hidden from every selector, as yt-dlp drops a format that fails its test.
                 media.formats[i].preference = Some(-1000);
@@ -1049,13 +1055,21 @@ fn media_job(ctx: &mut Ctx, engine: &Arc<MaglevEngine>, mut media: Media, input:
         return Produced::Done(json!({"ok": false, "code": e.code, "message": e.message, "input": input, "title": media.title}));
     }
     if o.list_formats {
-        ctx.printed.push(json!({"id": media.id, "title": media.title, "formats": media.formats}));
-        eprintln!("{}", format_table(&media));
+        if out::json() {
+            ctx.printed.push(json!({"id": media.id, "title": media.title, "formats": media.formats}));
+            eprintln!("{}", format_table(&media));
+        } else {
+            ctx.printed.push(Value::String(format!("{}\n{}", media.title, format_table(&media).trim_end())));
+        }
         return Produced::Done(json!({"ok": true, "input": input}));
     }
     if o.list_subs {
-        ctx.printed.push(flow::subs_json(&media));
-        eprint!("{}", flow::subs_table(&media));
+        if out::json() {
+            ctx.printed.push(flow::subs_json(&media));
+            eprint!("{}", flow::subs_table(&media));
+        } else {
+            ctx.printed.push(Value::String(flow::subs_table(&media).trim_end().to_string()));
+        }
         return Produced::Done(json!({"ok": true, "input": input}));
     }
     let pick = match choose_checked(ctx, &mut media) {

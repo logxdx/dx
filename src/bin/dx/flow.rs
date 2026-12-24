@@ -159,7 +159,7 @@ pub fn pause_before_download(o: &Opts) {
     let Some(min) = o.sleep_interval.filter(|s| *s > 0.0) else { return };
     let secs = random_between(min, o.max_sleep_interval.unwrap_or(min).max(min));
     if o.progress != Some(0) {
-        eprintln!("{}", json!({"event": "sleep", "secs": (secs * 100.0).round() / 100.0}));
+        crate::out::event(&json!({"event": "sleep", "secs": (secs * 100.0).round() / 100.0}));
     }
     std::thread::sleep(Duration::from_secs_f64(secs));
 }

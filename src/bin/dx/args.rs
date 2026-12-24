@@ -240,7 +240,7 @@ pub enum Existing {
 
 pub const USAGE: &str = "\
 dx: download anything. Torrents, magnets, file links (HTTP, FTP/FTPS, SFTP, mirrors, Metalink), HLS/DASH streams
-and video sites, in Rust. Every call prints one JSON object on stdout.
+and video sites, in Rust. Prints plain text; with --json, one JSON object on stdout and JSON lines on stderr.
 
 USAGE
   dx [get] <link>... [options]    Download and wait until done
@@ -346,7 +346,7 @@ PLAYLISTS AND FILTERS (yt-dlp)
 
 INFO (no download)
   -j, --dump-json   one JSON per video     -J, --dump-single-json   one JSON for the whole link
-  -F, --list-formats   --list-subs (tables on stderr, JSON on stdout)   -g, --get-url   --print TEMPLATE
+  -F, --list-formats   --list-subs (tables; JSON with --json)   -g, --get-url   --print TEMPLATE
   -s, --simulate   --skip-download
   --print-to-file TEMPLATE FILE   Append the template's line to FILE (a template too); still downloads
 
@@ -401,7 +401,8 @@ TORRENTS
 
 CONTROL
   --checksum ALG=HEX           md5, sha-1, sha-256, sha-512 of the finished file
-  --timeout SECS   --progress SECS (stderr NDJSON, default 5, 0 = off)
+  --timeout SECS   --progress SECS (a progress line on stderr every SECS, default 5, 0 = off)
+  --json           JSON output: one object on stdout, one JSON line per event on stderr
   --state DIR   --keep-state   --as KIND
   --on-download-complete CMD   Run CMD (no shell) with aria2's arguments: id, number of files, first file
   --on-download-error CMD      The same for a failed download
@@ -712,6 +713,8 @@ pub fn parse_args(args: &[String]) -> Result<Opts, String> {
             "--progress" => o.progress = Some(num(&val(&mut it)?, &flag)?),
             "--state" => o.state = Some(PathBuf::from(val(&mut it)?)),
             "--keep-state" => o.keep_state = true,
+            // Read in `main` before parsing, so usage errors are printed the same way.
+            "--json" => {}
             "--jobs" | "--max-concurrent-downloads" => o.jobs = Some(num(&val(&mut it)?, &flag)?),
             "--checksum" => o.checksum = Some(val(&mut it)?),
             "--seed-ratio" => o.seed_ratio = Some(num(&val(&mut it)?, &flag)?),

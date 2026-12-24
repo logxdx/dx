@@ -562,7 +562,7 @@ impl Runner {
                 "eta": (total > 0 && run.bps > 0.0).then(|| ((total - done.min(total)) as f64 / run.bps) as i64),
             });
             if show {
-                eprintln!("{}", progress_line(t, &item, started));
+                crate::out::event(&progress_line(t, &item, started));
             }
             t.last = Some(item);
             if !run.handle.is_finished() {
@@ -700,7 +700,7 @@ impl Runner {
                 continue;
             };
             if show {
-                eprintln!("{}", progress_line(t, &item, started));
+                crate::out::event(&progress_line(t, &item, started));
             }
             if std::env::var_os("DX_TIMING").is_some() && t.last.as_ref().map(|l| &l["state"]) != Some(&item["state"]) {
                 eprintln!("timing: {} {} at {:?}", t.id, item["state"], t.added.elapsed());
@@ -995,7 +995,7 @@ fn live_job(engine: Arc<MaglevEngine>, url: String, opts: String, out: PathBuf, 
                 while !d2.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(500));
                     if t0.elapsed().as_millis() % 5000 < 500 {
-                        eprintln!("{}", json!({"live": true, "recorded_bytes": b2.load(Ordering::Relaxed), "secs": t0.elapsed().as_secs()}));
+                        crate::out::event(&json!({"live": true, "recorded_bytes": b2.load(Ordering::Relaxed), "secs": t0.elapsed().as_secs()}));
                     }
                 }
             })
